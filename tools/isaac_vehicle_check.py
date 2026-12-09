@@ -26,6 +26,7 @@ parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
 parser.add_argument("--num_envs", type=int, default=1024)
 parser.add_argument("--only", choices=["all", "throughput", "hover", "steps"], default="all")
 parser.add_argument("--steps", type=int, default=300, help="env steps for the throughput run")
+parser.add_argument("--airframe", choices=["x500", "iris"], default="x500")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 app = AppLauncher(args).app
@@ -35,7 +36,7 @@ import torch  # noqa: E402
 
 from dn_core.config import REPO_ROOT  # noqa: E402
 from dn_sim.isaac.quad_isaac import DNQuadEnv, DNQuadEnvCfg, hover_command  # noqa: E402
-from dn_sim.vehicle.airframe import VehicleConfig  # noqa: E402
+from dn_sim.vehicle.airframe import VehicleConfig, pegasus_iris  # noqa: E402
 from dn_sim.vehicle.px4_like import PX4LikeQuad  # noqa: E402
 from dn_sim.vehicle.sysid import compare_fits, fit_fopdt, record_step_response, step_metrics  # noqa: E402
 
@@ -101,7 +102,7 @@ def step_responses(env: DNQuadEnv) -> dict:
 
 
 def main():
-    vc = VehicleConfig()
+    vc = VehicleConfig(airframe=pegasus_iris()) if args.airframe == "iris" else VehicleConfig()
     vc.randomization.enabled = False
     cfg = DNQuadEnvCfg()
     cfg.scene.num_envs = args.num_envs

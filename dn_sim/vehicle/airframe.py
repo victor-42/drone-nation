@@ -28,6 +28,14 @@ class AirframeParams:
     drag_quadratic: tuple[float, float, float] = (0.05, 0.05, 0.08)  # N / (m/s)^2, placeholder
     angular_drag: tuple[float, float, float] = (0.002, 0.002, 0.005)  # N m / (rad/s), rotor drag; placeholder
     radius: float = 0.38                                  # horizontal footprint incl. props (m)
+    # ESC/motor map from the normalised motor command u in [0, 1] to rotor speed:
+    #   omega = esc_omega_scale * u + esc_omega_offset  (Pegasus/Gazebo SITL convention), thrust = k omega^2.
+    # esc_omega_scale = 0 means thrust linear in u (thrust = u * max_motor_thrust), i.e. what PX4 assumes
+    # with THR_MDL_FAC = 0.
+    esc_omega_scale: float = 0.0
+    esc_omega_offset: float = 0.0
+    # yaw-moment coefficient PX4's control allocation assumes (CA_ROTORi_KM); None = the physical one
+    alloc_moment_constant: float | None = None
 
     @property
     def max_motor_thrust(self) -> float:
@@ -37,15 +45,39 @@ class AirframeParams:
     def thrust_to_weight(self) -> float:
         return 4 * self.max_motor_thrust / (self.mass * 9.81)
 
+    def hover_command(self, mass: float | None = None) -> float:
+        """Normalised motor command u that holds hover for the given mass (physical, incl. ESC map)."""
+        m = self.mass if mass is None else mass
+        if self.esc_omega_scale > 0:
+            omega = (m * 9.81 / 4 / self.motor_constant) ** 0.5
+            return (omega - self.esc_omega_offset) / self.esc_omega_scale
+        return m * 9.81 / 4 / self.max_motor_thrust
+
     @property
     def hover_thrust(self) -> float:
         """Normalised collective thrust that holds hover (what PX4 calls MPC_THR_HOVER)."""
+        if self.esc_omega_scale > 0:
+            return self.hover_command()
         per_motor = self.mass * 9.81 / 4 / self.max_motor_thrust
         k = self.thrust_model_factor
         if k <= 1e-9:
             return per_motor
         # solve (1-k) u + k u^2 = per_motor
         return (-(1 - k) + ((1 - k) ** 2 + 4 * k * per_motor) ** 0.5) / (2 * k)
+
+
+def pegasus_iris() -> AirframeParams:
+    """3DR Iris as simulated by Pegasus v5.1 (Tier 2): body mass/inertia from iris.usd, Pegasus
+    QuadraticThrustCurve (k = 8.54858e-6, rolling moment 1e-6 * omega^2, omega = 1000 u + 100, max 1100 rad/s,
+    no motor lag), LinearDrag (0.5, 0.3, 0) in the body frame, rotor positions from PX4's
+    10015_gazebo-classic_iris (CA_ROTORi_PX/PY, KM 0.05). Values dumped by tools/pegasus_sysid."""
+    return AirframeParams(
+        name="pegasus_iris", mass=1.5, inertia=(0.029125, 0.029125, 0.055225),
+        rotor_xy=((0.1515, -0.245), (-0.1515, 0.1875), (0.1515, 0.245), (-0.1515, -0.1875)),
+        rotor_dir=(1.0, 1.0, -1.0, -1.0), motor_constant=8.54858e-06, moment_constant=1e-6 / 8.54858e-06,
+        max_rot_velocity=1100.0, motor_tau_up=1e-3, motor_tau_down=1e-3,
+        drag_linear=(0.5, 0.3, 0.0), drag_quadratic=(0.0, 0.0, 0.0), angular_drag=(0.0, 0.0, 0.0),
+        radius=0.35, esc_omega_scale=1000.0, esc_omega_offset=100.0, alloc_moment_constant=0.05)
 
 
 @dataclass

@@ -27,6 +27,7 @@ from dn_sim.vehicle.torch_math import (
     quat_normalize,
     quat_rotate,
     quat_rotate_inv,
+    quat_shortest_arc,
     wrap_to_pi,
     yaw_of,
 )
@@ -49,14 +50,17 @@ class PX4LikeQuad:
         xy = torch.tensor(af.rotor_xy, **kw)
         dirs = torch.tensor(af.rotor_dir, **kw)
         # effectiveness: [thrust, tau_x, tau_y, tau_z] = B @ f   (f = per-motor thrust, N)
+        # B: physics (plant). B_alloc: what PX4's control allocation assumes (CA_ROTORi_KM may differ).
         self.B = torch.stack([torch.ones(4, **kw), xy[:, 1], -xy[:, 0], -dirs * af.moment_constant])
-        self.B_inv = torch.linalg.inv(self.B)
+        km_alloc = af.moment_constant if af.alloc_moment_constant is None else af.alloc_moment_constant
+        self.B_alloc = torch.stack([torch.ones(4, **kw), xy[:, 1], -xy[:, 0], -dirs * km_alloc])
+        self.B_inv = torch.linalg.inv(self.B_alloc)
         self.f_max = af.max_motor_thrust
         # torque produced by a normalised torque command of 1, following PX4's
         # ControlAllocationPseudoInverse::normalizeControlAllocationMatrix: each torque column of the mix
         # matrix (pinv of the effectiveness w.r.t. normalised motor commands) is divided by
         # sqrt(||col||^2 / (n_nonzero / 2)).  (X frame: roll/pitch 2*sqrt(2)*arm*f_max.)
-        mix = torch.linalg.pinv(self.B * self.f_max)                 # (4 motors, 4 axes)
+        mix = torch.linalg.pinv(self.B_alloc * self.f_max)                 # (4 motors, 4 axes)
         cols = mix[:, 1:]
         nnz = (cols.abs() > 1e-9).sum(dim=0).clamp_min(1).to(dtype)
         self.tau_max = 1.0 / torch.sqrt((cols ** 2).sum(dim=0) / (nnz / 2))
@@ -64,7 +68,12 @@ class PX4LikeQuad:
         self.kp_vel = torch.tensor([g.vel_xy_p, g.vel_xy_p, g.vel_z_p], **kw)
         self.ki_vel = torch.tensor([g.vel_xy_i, g.vel_xy_i, g.vel_z_i], **kw)
         self.kd_vel = torch.tensor([g.vel_xy_d, g.vel_xy_d, g.vel_z_d], **kw)
-        self.kp_att = torch.tensor([g.att_roll_p, g.att_pitch_p, g.att_yaw_p * g.yaw_weight], **kw)
+        # PX4 AttitudeControl::setProportionalGain: the yaw gain is divided by the yaw weight, because the
+        # yaw part of the attitude target is itself scaled by the weight (reduced-attitude mixing below);
+        # for small errors the yaw rate setpoint is MC_YAW_P * yaw error.
+        self.yaw_w = min(max(g.yaw_weight, 0.0), 1.0)
+        self.kp_att = torch.tensor([g.att_roll_p, g.att_pitch_p,
+                                    g.att_yaw_p / self.yaw_w if self.yaw_w > 1e-4 else g.att_yaw_p], **kw)
         self.kp_rate = torch.tensor([g.rate_rp_p, g.rate_rp_p, g.rate_yaw_p], **kw)
         self.ki_rate = torch.tensor([g.rate_rp_i, g.rate_rp_i, g.rate_yaw_i], **kw)
         self.kd_rate = torch.tensor([g.rate_rp_d, g.rate_rp_d, g.rate_yaw_d], **kw)
@@ -131,7 +140,7 @@ class PX4LikeQuad:
         self.drag_lin[ids] = torch.tensor(af.drag_linear, **self._kw) * ds[:, None]
         self.drag_quad[ids] = torch.tensor(af.drag_quadratic, **self._kw) * ds[:, None]
         self.ang_drag[ids] = torch.tensor(af.angular_drag, **self._kw) * ds[:, None]
-        true_hover = self.mass[ids] * G / (4 * self.f_max)
+        true_hover = self._true_hover(self.mass[ids])
         self.hover_thrust_est[ids] = (true_hover + he).clamp(0.1, 0.9)
         self.delay_steps[ids] = (delay / self.dt).round().long().clamp(0, self.max_delay_steps - 1)
 
@@ -150,7 +159,7 @@ class PX4LikeQuad:
         # PX4's hover-thrust estimator has converged by the time a mission starts: preload the
         # vertical integrator so the controller's hover-thrust error is compensated at t=0.
         self.vel_int[ids] = 0
-        true_hover = self.mass[ids] * G / (4 * self.f_max)
+        true_hover = self._true_hover(self.mass[ids])
         self.vel_int[ids, 2] = G * (true_hover / self.hover_thrust_est[ids] - 1.0) / self.ki_vel[2]
         self.vel_prev[ids] = self.vel[ids]
         self.rate_int[ids] = 0
@@ -250,7 +259,23 @@ class PX4LikeQuad:
         self.q_sp = bodyz_yaw_to_quat(body_z, yaw_target)
 
     def _attitude_loop(self):
-        q_err = quat_mul(quat_conj(self.quat), self.q_sp)
+        """PX4 AttitudeControl::update: prioritise tilt (reduced attitude), then add a yaw_w fraction of the
+        remaining yaw rotation, quaternion error, P gain per axis, plus yaw-rate feed-forward."""
+        ez_w = torch.zeros(self.n, 3, **self._kw)
+        ez_w[:, 2] = 1.0
+        e_z = quat_rotate(self.quat, ez_w)
+        e_z_d = quat_rotate(self.q_sp, ez_w)
+        qd_red = quat_mul(quat_shortest_arc(e_z, e_z_d), self.quat)
+        degenerate = (qd_red[:, 1].abs() > 1 - 1e-5) | (qd_red[:, 2].abs() > 1 - 1e-5)
+        q_mix = quat_mul(quat_conj(qd_red), self.q_sp)
+        q_mix = torch.where(q_mix[:, :1] < 0, -q_mix, q_mix)
+        w = q_mix[:, 0].clamp(-1.0, 1.0)
+        z = q_mix[:, 3].clamp(-1.0, 1.0)
+        yaw_part = torch.zeros(self.n, 4, **self._kw)
+        yaw_part[:, 0] = torch.cos(self.yaw_w * torch.acos(w))
+        yaw_part[:, 3] = torch.sin(self.yaw_w * torch.asin(z))
+        qd = torch.where(degenerate[:, None], self.q_sp, quat_mul(qd_red, yaw_part))
+        q_err = quat_mul(quat_conj(self.quat), qd)
         q_err = torch.where(q_err[:, :1] < 0, -q_err, q_err)
         e = 2.0 * q_err[:, 1:]
         rate_sp = self.kp_att * e
@@ -269,27 +294,41 @@ class PX4LikeQuad:
         return out.clamp(-1.0, 1.0)
 
     def _allocate(self, thrust_n: torch.Tensor, torque_n: torch.Tensor) -> torch.Tensor:
-        """Normalised collective thrust + torques -> per-motor thrust (N). Yaw is sacrificed first,
-        then collective thrust is shifted (airmode-like), then clipped."""
+        """Normalised collective thrust + torques -> per-motor thrust (N), PX4-like desaturation:
+        roll/pitch first (collective shifted to fit, airmode-like), then as much yaw torque as still fits
+        (yaw is scaled down, not dropped), finally clipped."""
         T = thrust_n * 4 * self.f_max
         tau = torque_n * self.tau_max
-        wrench = torch.cat([T[:, None], tau], dim=1)
-        f = wrench @ self.B_inv.T
-        bad = ((f < 0) | (f > self.f_max)).any(dim=1)
-        if bad.any():
-            w2 = wrench.clone()
-            w2[:, 3] = 0.0
-            f_noyaw = w2 @ self.B_inv.T
-            f = torch.where(bad[:, None], f_noyaw, f)
-            lo = f.min(dim=1).values
-            hi = f.max(dim=1).values
-            shift = torch.where(lo < 0, -lo, torch.where(hi > self.f_max, self.f_max - hi, torch.zeros_like(lo)))
-            f = f + shift[:, None]
-        return f.clamp(0.0, self.f_max)
+        w_rp = torch.cat([T[:, None], tau[:, :2], torch.zeros_like(T)[:, None]], dim=1)
+        f_rp = w_rp @ self.B_inv.T                                       # (N,4) without yaw
+        lo, hi = f_rp.min(dim=1).values, f_rp.max(dim=1).values
+        shift = torch.where(lo < 0, -lo, torch.where(hi > self.f_max, self.f_max - hi, torch.zeros_like(lo)))
+        f_rp = f_rp + shift[:, None]
+        f_y = tau[:, 2:3] * self.B_inv[:, 3][None, :]                    # (N,4) yaw contribution
+        room_up = (self.f_max - f_rp).clamp_min(0.0)
+        room_dn = f_rp.clamp_min(0.0)
+        lim = torch.where(f_y > 0, room_up / f_y.clamp_min(1e-9),
+                          torch.where(f_y < 0, room_dn / (-f_y).clamp_min(1e-9), torch.full_like(f_y, 1e9)))
+        scale = lim.min(dim=1).values.clamp(0.0, 1.0)
+        return (f_rp + scale[:, None] * f_y).clamp(0.0, self.f_max)
 
     # ------------------------------------------------------------------ plant
+    def _true_hover(self, mass: torch.Tensor) -> torch.Tensor:
+        """Normalised collective command that really holds hover (through the ESC map, if any)."""
+        af = self.cfg.airframe
+        if af.esc_omega_scale > 0:
+            omega = torch.sqrt(mass * G / 4 / af.motor_constant)
+            return (omega - af.esc_omega_offset) / af.esc_omega_scale
+        return mass * G / (4 * self.f_max)
+
     def _motor_wrench(self, f_cmd: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """First-order motor lag, then body force (thrust + drag) and torque (rotors - angular drag)."""
+        """ESC map + first-order motor lag, then body force (thrust + drag) and torque (rotors - angular
+        drag). `f_cmd` is the allocator's per-motor thrust; PX4 outputs u = f_cmd / f_max."""
+        af = self.cfg.airframe
+        if af.esc_omega_scale > 0:
+            u = f_cmd / self.f_max
+            omega = (af.esc_omega_scale * u + af.esc_omega_offset).clamp(0.0, af.max_rot_velocity)
+            f_cmd = af.motor_constant * omega ** 2
         tau = torch.where(f_cmd > self.motor_f, self.tau_up[:, None], self.tau_down[:, None])
         self.motor_f = self.motor_f + (f_cmd - self.motor_f) * (self.dt / tau).clamp(max=1.0)
         wrench = self.motor_f @ self.B.T                                    # (N,4)
