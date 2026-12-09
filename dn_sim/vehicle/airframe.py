@@ -186,12 +186,19 @@ def aos7_gains() -> PX4Gains:
     return PX4Gains(**AOS7_GAINS)
 
 
-# filled in by the tuning (ADR 0009); keep in sync with 22002_dn_aos7 (tests/test_px4_airframe.py)
+# Model-based tune (tools/tune_px4_gains.py, ADR 0009); identical to configs/px4/airframes/22002_dn_aos7
+# (tests/test_px4_airframe.py). Fields not listed keep the PX4 v1.14 defaults of PX4Gains.
 AOS7_GAINS: dict = {
+    # rate loop: ~6x the X500's angular authority per normalised torque -> P/D scaled down ~6x
     "rate_rp_p": 0.025, "rate_rp_i": 0.035, "rate_rp_d": 0.0008,
-    "att_roll_p": 6.5, "att_pitch_p": 6.5,
+    "rate_yaw_p": 0.2, "rate_yaw_i": 0.1, "rate_yaw_d": 0.0,
+    # attitude: PX4 default roll/pitch P; slightly stiffer yaw (rise 0.38 s, no overshoot)
+    "att_roll_p": 6.5, "att_pitch_p": 6.5, "att_yaw_p": 3.5,
+    # velocity: vx rise ~0.42 s, overshoot ~2 %, ~15 deg tilt for a 1 m/s step
     "vel_xy_p": 3.0, "vel_xy_i": 0.4, "vel_xy_d": 0.1, "vel_z_p": 4.0, "vel_z_i": 2.0, "vel_z_d": 0.0,
+    # indoor limits
     "tilt_max_deg": 35.0, "vel_xy_max": 3.0, "vel_z_max_up": 1.0, "vel_z_max_down": 1.0,
+    "thr_min": 0.08, "thr_max": 1.0,
 }
 
 
