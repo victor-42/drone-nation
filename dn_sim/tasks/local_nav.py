@@ -8,9 +8,18 @@ the Isaac task only has to swap the scene/physics/sensor backend.
 
 Task: fly from a random start to a sub-goal <= 5 m away (path distance) through
 cluttered rooms and between walking people, without collisions, while the yaw
-follows an externally given schedule (face goal / fixed / spinning): the camera
+follows an externally given schedule (face goal / fixed / spinning): the sensor
 heading is not the policy's to choose (PLAN §2), so the policy must use the 360
 deg ego-motion-compensated range memory.
+
+Sensing (ADR 0010): the range-sensor RIG of dn_core.sensor_rig (default: AOS 7 EVO - front Arducam ToF,
+left/right/back VL53L5CX 8x8), every zone-centre ray of the policy sensors (`rig.selected()`) ray-cast each
+control step from the sensor's own mount position, with per-ray min/max range, noise
+sigma_base + sigma_rel*d (+ sigma_quad*d^2) and per-zone dropouts. Per-sensor frame rates are not simulated
+(every sensor delivers a frame each 20 Hz step; the ToF/VL53 run at 15-30 Hz). Up/down single-point ranges
+(`rig.auxiliary()`) are cast too and exposed as `extras["aux_ranges"]` / `env.aux_ranges` (PX4 height /
+ceiling), never in the policy observation. `rig_preset="x500_d435"` restores the old single forward camera
+(ablation).
 
 Privileged critic inputs (never in the actor obs): true 2D ranges in 16
 directions, Dijkstra cost-to-go, nearest dynamic actor state, true clearance.
@@ -31,6 +40,7 @@ from dn_core.grid import GridSpec, max_pool
 from dn_core.planning.distance import DistanceField, clearance_map, grid_graph
 from dn_core.planning.envelope import FlightEnvelope
 from dn_core.schemas import LocalNavSchema
+from dn_core.sensor_rig import SensorRigConfig, mount_rotation, rig_config, rig_rays
 from dn_sim.scenes.indoor import IndoorSceneGenerator, SceneConfig, seeds_for_split
 from dn_sim.vehicle.airframe import VehicleConfig
 from dn_sim.vehicle.px4_like import PX4LikeQuad, ReducedVelocityModel
@@ -38,21 +48,6 @@ from dn_sim.vehicle.torch_math import quat_rotate, quat_rotate_inv
 
 N_PRIV_RAYS = 16
 PRIVILEGED_DIM = N_PRIV_RAYS + 1 + 5 + 1   # ranges, cost-to-go, nearest actor (rel pos, vel, dist), clearance
-
-
-@dataclass
-class LocalNavCameraConfig:
-    n_az: int = 16
-    n_el: int = 8
-    hfov_deg: float = 87.0
-    vfov_deg: float = 58.0
-    mount_pitch_deg: float = -15.0
-    max_range: float = 5.0
-    min_range: float = 0.28
-    sigma_base: float = 0.005
-    sigma_z2: float = 0.004
-    hole_prob: float = 0.03
-    ray_step: float = 0.05
 
 
 @dataclass
@@ -79,7 +74,10 @@ class LocalNavConfig:
     scene: SceneConfig = field(default_factory=lambda: SceneConfig(num_dynamic_actors=(0, 2)))
     envelope: FlightEnvelope = field(default_factory=FlightEnvelope)
     schema: LocalNavSchema = field(default_factory=LocalNavSchema)
-    camera: LocalNavCameraConfig = field(default_factory=LocalNavCameraConfig)
+    rig: SensorRigConfig = field(default_factory=SensorRigConfig)   # range sensors (ADR 0008/0010)
+    rig_preset: str = ""                  # "" = use `rig`; "aos7" | "x500_d435" (old forward camera, ablation)
+    ray_step: float = 0.05                # ray-march step of the sensor model (m)
+    sense_aux: bool = True                # also cast the up/down single-point ranges (env.aux_ranges)
     reward: LocalNavRewardConfig = field(default_factory=LocalNavRewardConfig)
     vehicle_model: str = "reduced"        # reduced | px4_like
     vehicle: VehicleConfig = field(default_factory=VehicleConfig)
@@ -124,7 +122,7 @@ class LocalNavEnv:
         self.tgen = torch.Generator(device=self.device).manual_seed(c.seed)
         self._build_scenes()
         self._build_episode_pool()
-        self._build_camera()
+        self._build_rig()
         if c.vehicle_model == "px4_like":
             self.vehicle = PX4LikeQuad(c.vehicle, self.n, device=self.device, seed=c.seed)
             if c.cuda_graph:
@@ -137,7 +135,7 @@ class LocalNavEnv:
         rm = self.schema.range_map
         # same window as LocalObstacleMemory: every frame with stamp >= now - memory_s
         self.mem_frames = int(math.floor(rm.memory_s / c.control_dt + 1e-9)) + 1
-        R = self.cam_dirs.shape[0]
+        R = self.ray_dirs.shape[0]
         self.mem_pts = torch.zeros(self.n, self.mem_frames, R, 3, **self.kw)
         self.mem_valid = torch.zeros(self.n, self.mem_frames, R, dtype=torch.bool, device=self.device)
         self.mem_idx = 0
@@ -211,18 +209,47 @@ class LocalNavEnv:
                 if (i * self.res) ** 2 + (j * self.res) ** 2 <= r * r]
         self.body_offsets = torch.tensor(offs, dtype=torch.long, device=self.device)
 
-    def _build_camera(self):
-        c = self.cfg.camera
-        az = torch.linspace(math.radians(c.hfov_deg) / 2, -math.radians(c.hfov_deg) / 2, c.n_az)
-        el = torch.linspace(math.radians(c.vfov_deg) / 2, -math.radians(c.vfov_deg) / 2, c.n_el)
-        ee, aa = torch.meshgrid(el, az, indexing="ij")
-        d = torch.stack([torch.cos(ee) * torch.cos(aa), torch.cos(ee) * torch.sin(aa), torch.sin(ee)], -1).reshape(-1, 3)
-        p = math.radians(-c.mount_pitch_deg)
-        rp = torch.tensor([[math.cos(p), 0, math.sin(p)], [0, 1, 0], [-math.sin(p), 0, math.cos(p)]])
-        self.cam_dirs = (d @ rp.T).to(**self.kw)          # in the body frame (FLU), mount pitch applied
-        self.cam_az = aa.reshape(-1).to(**self.kw)         # ray angles in the camera frame
-        self.cam_el = ee.reshape(-1).to(**self.kw)
-        self.cam_ts = torch.arange(c.ray_step, c.max_range + 1e-6, c.ray_step, **self.kw)
+    def _build_rig(self):
+        """Zone-centre rays of the policy sensors (body frame) + per-ray / per-sensor properties."""
+        c = self.cfg
+        self.rig = rig_config(c.rig_preset) if c.rig_preset else c.rig
+        self.sensors = self.rig.selected()
+        if not self.sensors:
+            raise ValueError("sensor rig: no sensor selected for the local policy")
+        rr = rig_rays(self.sensors)
+        t = lambda k: torch.tensor(rr[k], **self.kw)   # noqa: E731
+        self.ray_dirs = t("dirs")                                  # (R,3) body frame, mount applied
+        self.ray_sensor = torch.tensor(rr["sensor"], dtype=torch.long, device=self.device)
+        self.ray_min, self.ray_max = t("min_range"), t("max_range")
+        self.ray_sigma_base, self.ray_sigma_rel, self.ray_sigma_quad = t("sigma_base"), t("sigma_rel"), t("sigma_quad")
+        self.ray_hole = t("hole_prob")
+        counts = [s.n_zones for s in self.sensors]
+        self.sensor_start = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(int).tolist()
+        self.sensor_offset = torch.tensor(np.array([s.position for s in self.sensors], dtype=float), **self.kw)
+        self.sensor_rot = torch.tensor(np.stack([mount_rotation(s) for s in self.sensors]), **self.kw)  # sensor->body
+        self.sensor_ts = [torch.arange(c.ray_step, s.max_range + 1e-6, c.ray_step, **self.kw) for s in self.sensors]
+        self.aux_sensors = self.rig.auxiliary() if c.sense_aux else []
+        if self.aux_sensors:
+            ra = rig_rays(self.aux_sensors)
+            self.aux_dirs = torch.tensor(ra["dirs"], **self.kw)
+            self.aux_offset = torch.tensor(ra["offset"], **self.kw)
+            self.aux_ts = torch.arange(c.ray_step, max(s.max_range for s in self.aux_sensors) + 1e-6, c.ray_step,
+                                       **self.kw)
+            self.aux_spec = {k: torch.tensor(ra[k], **self.kw) for k in ("min_range", "max_range", "sigma_base",
+                                                                          "sigma_rel", "sigma_quad", "hole_prob")}
+        R = self.ray_dirs.shape[0]
+        # last measurement of every policy ray (for tests / the deployable pipeline): noisy range along the ray
+        # (max_range if nothing was hit), surface hit, zone not dropped out
+        self.meas_dist = torch.zeros(self.n, R, **self.kw)
+        self.meas_hit = torch.zeros(self.n, R, dtype=torch.bool, device=self.device)
+        self.meas_valid = torch.zeros(self.n, R, dtype=torch.bool, device=self.device)
+        # up/down ranges (NaN = no valid return), names in self.aux_names
+        self.aux_names = [s.name for s in self.aux_sensors]
+        self.aux_ranges = torch.full((self.n, len(self.aux_sensors)), float("nan"), **self.kw)
+
+    @property
+    def sensor_names(self) -> list[str]:
+        return [s.name for s in self.sensors]
 
     # ------------------------------------------------------------------ geometry lookups
     def _cell(self, xy: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -476,6 +503,8 @@ class LocalNavEnv:
 
         self._sense()
         extras = {"time_outs": time_out, "risk_labels": risk}
+        if self.aux_sensors:
+            extras["aux_ranges"] = self.aux_ranges.clone()     # up/down ranges (before auto-reset), not policy obs
         if done.any():
             ids = torch.nonzero(done).squeeze(1)
             # terminal observation for value bootstrapping of time-outs (before the auto-reset)
@@ -537,26 +566,42 @@ class LocalNavEnv:
         return horiz + (self.goal[:, 2] - pos[:, 2]).abs()
 
     # ------------------------------------------------------------------ sensing
+    def _noisy(self, dist, hit, sigma_base, sigma_rel, sigma_quad, hole):
+        noise = torch.randn(dist.shape, generator=self.tgen, **self.kw) * (sigma_base + sigma_rel * dist
+                                                                          + sigma_quad * dist ** 2)
+        dist = torch.where(hit, dist + noise, dist)
+        valid_ray = torch.rand(dist.shape, generator=self.tgen, **self.kw) >= hole
+        return dist, valid_ray
+
     def _sense(self, ids: torch.Tensor | None = None, fresh: bool = False):
-        """Ray-cast the depth camera for envs `ids` (all if None), update their point memory and range
+        """Ray-cast the range-sensor rig for envs `ids` (all if None), update their point memory and range
         history. `fresh=True` (after a reset): overwrite the current frame slot and fill the whole
         history with the new range map instead of pushing it."""
-        c = self.cfg.camera
         all_ids = torch.arange(self.n, device=self.device)
         ids = all_ids if ids is None else ids
         if len(ids) == 0:
             return
+        B = len(ids)
         pos = self.vehicle.pos[ids]
         quat = self.vehicle.quat[ids]
-        dirs = quat_rotate(quat[:, None, :].expand(-1, self.cam_dirs.shape[0], -1),
-                           self.cam_dirs[None].expand(len(ids), -1, -1))          # full attitude
-        dist = self._raycast(pos, dirs, self.cam_ts, self.t[ids], ids)
-        hit = dist < self.cam_ts[-1] - 1e-6
-        noise = torch.randn(dist.shape, generator=self.tgen, **self.kw) * (c.sigma_base + c.sigma_z2 * dist ** 2)
-        dist = torch.where(hit, dist + noise, dist)
-        valid_ray = torch.rand(dist.shape, generator=self.tgen, **self.kw) >= c.hole_prob
-        valid = hit & (dist >= c.min_range) & valid_ray
-        pts = pos[:, None, :] + dirs * dist[..., None]
+        R = self.ray_dirs.shape[0]
+        dirs = quat_rotate(quat[:, None, :].expand(-1, R, -1), self.ray_dirs[None].expand(B, -1, -1))  # full attitude
+        origins = pos[:, None, :] + quat_rotate(quat[:, None, :].expand(-1, len(self.sensors), -1),
+                                                self.sensor_offset[None].expand(B, -1, -1))         # (B,S,3)
+        t = self.t[ids]
+        dist = torch.empty(B, R, **self.kw)
+        ray_origin = torch.empty(B, R, 3, **self.kw)
+        for k in range(len(self.sensors)):
+            a0, a1 = self.sensor_start[k], self.sensor_start[k] + self.sensors[k].n_zones
+            dist[:, a0:a1] = self._raycast(origins[:, k], dirs[:, a0:a1], self.sensor_ts[k], t, ids)
+            ray_origin[:, a0:a1] = origins[:, k, None, :]
+        hit = dist < self.ray_max - 1e-6
+        dist = torch.where(hit, dist, self.ray_max.expand_as(dist))
+        dist, valid_ray = self._noisy(dist, hit, self.ray_sigma_base, self.ray_sigma_rel, self.ray_sigma_quad,
+                                      self.ray_hole)
+        valid = hit & (dist >= self.ray_min) & valid_ray
+        self.meas_dist[ids], self.meas_hit[ids], self.meas_valid[ids] = dist, hit, valid_ray
+        pts = ray_origin + dirs * dist[..., None]
         if not fresh:
             self._clear_memory(ids, pos, quat, dist, valid_ray)
             slot = self.mem_idx
@@ -572,35 +617,45 @@ class LocalNavEnv:
         else:
             hist = self.range_hist[ids]
             self.range_hist[ids] = torch.cat([rm[:, None], hist[:, :-1]], dim=1)
+        if self.aux_sensors:
+            self._sense_aux(ids, pos, quat, t)
+
+    def _sense_aux(self, ids, pos, quat, t):
+        """Up/down single-point ranges (TF-Luna / MTF-01): NaN where no valid return. Not in the policy obs."""
+        B, A = len(ids), self.aux_dirs.shape[0]
+        q = quat[:, None, :].expand(-1, A, -1)
+        dirs = quat_rotate(q, self.aux_dirs[None].expand(B, -1, -1))
+        org = pos[:, None, :] + quat_rotate(q, self.aux_offset[None].expand(B, -1, -1))
+        sp = self.aux_spec
+        out = torch.empty(B, A, **self.kw)
+        for j in range(A):
+            out[:, j] = self._raycast(org[:, j], dirs[:, j:j + 1], self.aux_ts, t, ids)[:, 0]
+        hit = out < sp["max_range"] - 1e-6
+        out, valid_ray = self._noisy(out, hit, sp["sigma_base"], sp["sigma_rel"], sp["sigma_quad"], sp["hole_prob"])
+        ok = hit & valid_ray & (out >= sp["min_range"])
+        self.aux_ranges[ids] = torch.where(ok, out, torch.full_like(out, float("nan")))
 
     def _clear_memory(self, ids, pos, quat, dist, valid_ray, tol: float = 0.2):
-        """Drop memory points that the new frame sees through: the nearest (valid) ray, within half a ray
-        spacing of the point's bearing, measured clearly beyond it. (The real camera is dense, so its
-        LocalObstacleMemory uses a fixed small cone; here the cone is the sparse sim ray spacing.)"""
-        c = self.cfg.camera
-        P = self.mem_pts[ids].reshape(len(ids), -1, 3)
-        rel = P - pos[:, None, :]
-        # world -> body -> camera (undo the mount pitch)
-        b = quat_rotate_inv(quat[:, None, :].expand(-1, rel.shape[1], -1), rel)
-        p = math.radians(-c.mount_pitch_deg)
-        cx = math.cos(p) * b[..., 0] - math.sin(p) * b[..., 2]
-        cz = math.sin(p) * b[..., 0] + math.cos(p) * b[..., 2]
-        cy = b[..., 1]
-        r = rel.norm(dim=-1)
-        az = torch.atan2(cy, cx)
-        el = torch.atan2(cz, torch.sqrt(cx ** 2 + cy ** 2))
-        ha, hv = math.radians(c.hfov_deg) / 2, math.radians(c.vfov_deg) / 2
-        ia = torch.round((ha - az) / (2 * ha) * (c.n_az - 1)).long()
-        ie = torch.round((hv - el) / (2 * hv) * (c.n_el - 1)).long()
-        inside = (cx > 0) & (ia >= 0) & (ia < c.n_az) & (ie >= 0) & (ie < c.n_el)
-        ray = ie.clamp(0, c.n_el - 1) * c.n_az + ia.clamp(0, c.n_az - 1)
-        half_az = 2 * ha / max(1, c.n_az - 1) / 2 + 1e-6
-        half_el = 2 * hv / max(1, c.n_el - 1) / 2 + 1e-6
-        close = ((az - self.cam_az[ray]).abs() <= half_az) & ((el - self.cam_el[ray]).abs() <= half_el)
-        ray_d = torch.gather(dist, 1, ray)
-        ray_ok = torch.gather(valid_ray, 1, ray)
-        see_through = inside & close & ray_ok & (ray_d > r + tol)
-        self.mem_valid[ids] &= ~see_through.reshape(len(ids), self.mem_frames, -1)
+        """Drop memory points that this frame sees through, per sensor: the point lies inside a zone of the
+        sensor (sensor frame from the sensor's own origin, zone = centre ray +- half the zone width) whose
+        valid return is > the point's distance + tol. Same rule as LocalObstacleMemory (zone mode)."""
+        B = len(ids)
+        P = self.mem_pts[ids].reshape(B, -1, 3)
+        b = quat_rotate_inv(quat[:, None, :].expand(-1, P.shape[1], -1), P - pos[:, None, :])     # body frame
+        see = torch.zeros(B, P.shape[1], dtype=torch.bool, device=self.device)
+        for k, s in enumerate(self.sensors):
+            cs = (b - self.sensor_offset[k]) @ self.sensor_rot[k]                                # sensor frame
+            ha, hv = math.radians(s.hfov_deg) / 2, math.radians(s.vfov_deg) / 2
+            az = torch.atan2(cs[..., 1], cs[..., 0])
+            el = torch.atan2(cs[..., 2], torch.sqrt(cs[..., 0] ** 2 + cs[..., 1] ** 2))
+            ia = torch.floor((ha - az) / (2 * ha / s.n_az)).long()
+            ie = torch.floor((hv - el) / (2 * hv / s.n_el)).long()
+            inside = (cs[..., 0] > 0) & (ia >= 0) & (ia < s.n_az) & (ie >= 0) & (ie < s.n_el)
+            ray = self.sensor_start[k] + ie.clamp(0, s.n_el - 1) * s.n_az + ia.clamp(0, s.n_az - 1)
+            ray_d = torch.gather(dist, 1, ray)
+            ray_ok = torch.gather(valid_ray, 1, ray)
+            see |= inside & ray_ok & (ray_d > cs.norm(dim=-1) + tol)
+        self.mem_valid[ids] &= ~see.reshape(B, self.mem_frames, -1)
 
     def _bin_memory(self, ids, pos, yaw) -> torch.Tensor:
         rm = self.schema.range_map
