@@ -28,6 +28,15 @@ env:
       drag_scale: [0.0, 2.0]
   scene:
     num_dynamic_actors: [0, 0]
+  # Dense penalties must stay well below the crash penalty over the discount horizon (~100 steps), else
+  # ending the episode early (diving out of the flight volume) is optimal - which the first run
+  # (20261209-184718_p3_main) learned with the default weights (clearance -0.5, collision -10).
+  reward:
+    collision: -25.0
+    clearance: -0.2
+    smooth: -0.02
+    time: -0.005
+    actor_clearance: -0.5
 ppo:
   rollout_steps: 32
   minibatches: 4

@@ -81,6 +81,7 @@ class PX4LikeQuad:
         self.rate_max = torch.tensor([math.radians(g.rate_max_rp_deg)] * 2 + [math.radians(g.rate_max_yaw_deg)], **kw)
         self.tilt_max = math.radians(g.tilt_max_deg)
 
+        self._g_vec = torch.tensor([0.0, 0.0, G], **kw)
         self.dt = cfg.physics_dt
         self.max_delay_steps = int(round(max(cfg.command_delay_s, cfg.randomization.command_delay_s[1]) / self.dt)) + 1
         self.act_delay_steps = int(round(cfg.actuator_delay_s / self.dt))
@@ -185,9 +186,86 @@ class PX4LikeQuad:
         yaw_sp: (N,) or None; NaN entries mean "use yaw_rate_sp" (PX4 TrajectorySetpoint semantics)."""
         n_sub = max(1, int(round(duration / self.dt)))
         cmd = self.make_command(vel_sp, yaw_sp, yaw_rate_sp)
+        if self._graph_enabled:
+            self._step_graph(cmd, n_sub)
+            return
         for _ in range(n_sub):
             force_b, torque_b = self.control_substep(cmd)
             self._integrate(force_b, torque_b)
+
+    # ------------------------------------------------------------------ CUDA graph (optional, cuda only)
+    _GRAPH_STATE = ("pos", "vel", "quat", "omega", "motor_f", "vel_int", "vel_prev", "rate_int", "omega_prev",
+                    "q_sp", "thrust_n_sp", "rate_sp", "yaw_rate_ff")
+    _graph_enabled = False
+
+    def enable_cuda_graph(self) -> bool:
+        """Replay `step` (all physics sub-steps of one control step) as a captured CUDA graph: the model is
+        launch-bound (~150 small kernels per 2 ms sub-step). Same arithmetic as the eager path (tested).
+        State tensors become fixed buffers updated in place; reset()/sample_params() keep working (they
+        write in place). Only for the built-in integrator (not with Isaac's external PhysX state)."""
+        if self.device.type != "cuda":
+            return False
+        for a in self._GRAPH_STATE:
+            setattr(self, a, getattr(self, a).clone().contiguous())
+        self._fixed = {a: getattr(self, a) for a in self._GRAPH_STATE}
+        self._buf_idx_t = torch.tensor(self.buf_idx, device=self.device)
+        self._act_idx_t = torch.tensor(self.act_idx, device=self.device)
+        self._static_cmd = torch.zeros(self.n, 6, **self._kw)
+        self._graphs: dict = {}
+        self._graph_enabled = True
+        return True
+
+    def _control_substep_t(self, cmd: torch.Tensor, vel_loop: bool):
+        """control_substep with device-side ring-buffer indices (graph-capturable)."""
+        self.cmd_buf.index_copy_(0, self._buf_idx_t.view(1), cmd[None])
+        read = (self._buf_idx_t - self.delay_steps) % self.max_delay_steps
+        delayed = self.cmd_buf[read, torch.arange(self.n, device=self.device)]
+        self._buf_idx_t.add_(1).remainder_(self.max_delay_steps)
+        if vel_loop:
+            self._velocity_loop(delayed, self.dt * self.cfg.velocity_loop_decimation)
+        self._attitude_loop()
+        torque_n = self._rate_loop()
+        f_cmd = self._allocate(self.thrust_n_sp, torque_n)
+        if self.act_delay_steps > 0:
+            self.act_buf.index_copy_(0, self._act_idx_t.view(1), f_cmd[None])
+            self._act_idx_t.add_(1).remainder_(self.act_delay_steps + 1)
+            f_cmd = self.act_buf.index_select(0, self._act_idx_t.view(1))[0]
+        return self._motor_wrench(f_cmd)
+
+    def _graph_body(self, n_sub: int, parity: int):
+        dec = self.cfg.velocity_loop_decimation
+        for k in range(n_sub):
+            force_b, torque_b = self._control_substep_t(self._static_cmd, (parity + k) % dec == 0)
+            self._integrate(force_b, torque_b)
+        for a in self._GRAPH_STATE:
+            self._fixed[a].copy_(getattr(self, a))
+            setattr(self, a, self._fixed[a])
+
+    def _step_graph(self, cmd: torch.Tensor, n_sub: int):
+        dec = self.cfg.velocity_loop_decimation
+        key = (n_sub, self.step_count % dec)
+        self._static_cmd.copy_(cmd)
+        if key not in self._graphs:
+            snap = {a: t.clone() for a, t in self._fixed.items()}
+            snap_b = (self.cmd_buf.clone(), self.act_buf.clone(), self._buf_idx_t.clone(), self._act_idx_t.clone())
+            s = torch.cuda.Stream(self.device)
+            s.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(s):
+                for _ in range(2):                       # warm-up (cuBLAS handles, allocator)
+                    self._graph_body(n_sub, key[1])
+            torch.cuda.current_stream(self.device).wait_stream(s)
+            for a, t in snap.items():                    # undo the warm-up
+                self._fixed[a].copy_(t)
+            self.cmd_buf.copy_(snap_b[0])
+            self.act_buf.copy_(snap_b[1])
+            self._buf_idx_t.copy_(snap_b[2])
+            self._act_idx_t.copy_(snap_b[3])
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                self._graph_body(n_sub, key[1])
+            self._graphs[key] = g
+        self._graphs[key].replay()
+        self.step_count += n_sub
 
     def make_command(self, vel_sp: torch.Tensor, yaw_sp: torch.Tensor | None = None,
                      yaw_rate_sp: torch.Tensor | None = None) -> torch.Tensor:
@@ -242,7 +320,7 @@ class PX4LikeQuad:
         self.vel_prev = self.vel.clone()
         acc = self.kp_vel * err + self.ki_vel * self.vel_int - self.kd_vel * vel_dot
         # thrust direction (specific force) and tilt limit
-        f = acc + torch.tensor([0.0, 0.0, G], **self._kw)
+        f = acc + self._g_vec
         f[:, 2] = f[:, 2].clamp_min(0.1 * G)
         fxy = f[:, :2].norm(dim=1)
         max_xy = f[:, 2] * math.tan(self.tilt_max)

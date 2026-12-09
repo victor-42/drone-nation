@@ -99,6 +99,7 @@ class LocalNavConfig:
     goals_per_scene: int = 32
     start_candidates: int = 256
     pool_max_dist: float = 8.0
+    cuda_graph: bool = True               # px4_like on cuda: replay the physics sub-steps as a CUDA graph
 
 
 # Config fields that may change while the env is running (curriculum stages). Everything else is
@@ -123,6 +124,8 @@ class LocalNavEnv:
         self._build_camera()
         if c.vehicle_model == "px4_like":
             self.vehicle = PX4LikeQuad(c.vehicle, self.n, device=self.device, seed=c.seed)
+            if c.cuda_graph:
+                self.vehicle.enable_cuda_graph()
         elif c.vehicle_model == "reduced":
             self.vehicle = ReducedVelocityModel(self.n, device=self.device, seed=c.seed,
                                                 tau_scale=0.3 if c.vehicle.randomization.enabled else 0.0)
