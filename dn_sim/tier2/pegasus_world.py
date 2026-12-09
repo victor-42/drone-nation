@@ -96,37 +96,57 @@ class ParamMultirotor(Multirotor):
             backend.update(dt)
 
 
+ROTOR_LINK_MASS = 1e-3          # kg: Iris rotor links are visual only (thrust is applied on the body)
+ROTOR_LINK_INERTIA = 1e-7       # kg m^2 (diagonal)
+
+
 def set_vehicle_mass(vehicle: Multirotor, spec: PegasusVehicleSpec) -> dict:
-    """Body mass = spec mass - rotor links; body inertia = spec inertia - the rotor links' parallel-axis
-    contribution about the body origin (they are articulation links at the Iris rotor positions: 4 x 5 g at
-    ~0.25 m is ~30 % of the AOS 7's roll inertia, negligible for the X500). Returns what was set."""
+    """Make the articulation's total mass / inertia equal to the spec. The Iris rotor links are articulation
+    links without a MassAPI, so PhysX gives them a mass from their geometry (~20 g each at ~0.25 m: that
+    doubled the AOS 7's roll/yaw inertia in the first gate run). They get an explicit 1 g mass, and the body
+    mass / inertia are reduced by the rotor links' mass and parallel-axis contribution about the body origin.
+    Returns what was set."""
     from pxr import Gf, Usd, UsdGeom, UsdPhysics
     stage = omni.usd.get_context().get_stage()
     cache = UsdGeom.XformCache()
     body, rotors = None, []
     for prim in Usd.PrimRange(stage.GetPrimAtPath(vehicle._stage_prefix)):
-        if prim.HasAPI(UsdPhysics.MassAPI):
+        if prim.HasAPI(UsdPhysics.RigidBodyAPI) or prim.HasAPI(UsdPhysics.MassAPI):
             if str(prim.GetPath()).endswith("/body"):
                 body = prim
             else:
                 rotors.append(prim)
-    t_body = cache.GetLocalToWorldTransform(body)
-    inv = t_body.GetInverse()
-    rotor_mass, d_inertia = 0.0, np.zeros(3)
+    inv = cache.GetLocalToWorldTransform(body).GetInverse()
+    rotor_mass, d_inertia, links = 0.0, np.zeros(3), []
     for r in rotors:
-        api = UsdPhysics.MassAPI(r)
-        m = float(api.GetMassAttr().Get() or 0.0)
+        api = UsdPhysics.MassAPI.Apply(r)
+        api.CreateMassAttr().Set(ROTOR_LINK_MASS)
+        api.CreateDiagonalInertiaAttr().Set(Gf.Vec3f(ROTOR_LINK_INERTIA, ROTOR_LINK_INERTIA, ROTOR_LINK_INERTIA))
         p = np.array(inv.Transform(cache.GetLocalToWorldTransform(r).ExtractTranslation()))
-        own = np.array(api.GetDiagonalInertiaAttr().Get() or (0.0, 0.0, 0.0), dtype=float)
-        rotor_mass += m
-        d_inertia += m * np.array([p[1] ** 2 + p[2] ** 2, p[0] ** 2 + p[2] ** 2, p[0] ** 2 + p[1] ** 2]) + own
-    inertia = np.maximum(np.array(spec.inertia) - d_inertia, 0.2 * np.array(spec.inertia))
-    api = UsdPhysics.MassAPI(body)
-    api.GetMassAttr().Set(spec.mass - rotor_mass)
-    api.GetDiagonalInertiaAttr().Set(Gf.Vec3f(*map(float, inertia)))
+        rotor_mass += ROTOR_LINK_MASS
+        d_inertia += ROTOR_LINK_MASS * np.array([p[1] ** 2 + p[2] ** 2, p[0] ** 2 + p[2] ** 2, p[0] ** 2 + p[1] ** 2]) \
+            + ROTOR_LINK_INERTIA
+        links.append({"path": str(r.GetPath()), "pos_body": p.tolist()})
+    inertia = np.array(spec.inertia) - d_inertia
+    api = UsdPhysics.MassAPI.Apply(body)
+    api.CreateMassAttr().Set(spec.mass - rotor_mass)
+    api.CreateDiagonalInertiaAttr().Set(Gf.Vec3f(*map(float, inertia)))
     return {"body_mass": spec.mass - rotor_mass, "body_inertia": inertia.tolist(), "rotor_mass": rotor_mass,
-            "rotor_inertia_contribution": d_inertia.tolist(), "total_mass": spec.mass,
+            "rotor_inertia_contribution": d_inertia.tolist(), "rotor_links": links, "total_mass": spec.mass,
             "total_inertia": list(spec.inertia)}
+
+
+def physx_mass_report(vehicle: Multirotor) -> list[dict]:
+    """Mass / principal moments of every articulation link as PhysX sees them (call after a few steps)."""
+    dc = vehicle.get_dc_interface()
+    art = dc.get_articulation(vehicle._stage_prefix)
+    out = []
+    for i in range(dc.get_articulation_body_count(art)):
+        b = dc.get_articulation_body(art, i)
+        pr = dc.get_rigid_body_properties(b)
+        out.append({"name": dc.get_rigid_body_name(b), "mass": float(pr.mass),
+                    "moment": [float(pr.moment.x), float(pr.moment.y), float(pr.moment.z)]})
+    return out
 
 
 def spawn_vehicle(name: str, stage_path: str, vehicle_id: int, position, yaw: float, *, px4_dir: str,

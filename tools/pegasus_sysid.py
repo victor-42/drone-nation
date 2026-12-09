@@ -45,7 +45,7 @@ from scipy.spatial.transform import Rotation  # noqa: E402
 
 from dn_core.config import REPO_ROOT  # noqa: E402
 from dn_sim.tier2.mavlink_offboard import Offboard  # noqa: E402
-from dn_sim.tier2.pegasus_world import spawn_vehicle  # noqa: E402
+from dn_sim.tier2.pegasus_world import physx_mass_report, spawn_vehicle  # noqa: E402
 
 HOVER_Z = 1.5
 SEG = 4.0                    # s per step segment
@@ -100,6 +100,12 @@ def main():
         step += 1
         sim_t = step * physics_dt
         ob.poll()
+        if step == 10:
+            try:
+                params["physx_links"] = physx_mass_report(vehicle)
+                print("[pegasus_sysid] physx links", params["physx_links"], flush=True)
+            except Exception as err:  # noqa: BLE001
+                params["physx_links"] = repr(err)
         st = vehicle.state
         yaw = Rotation.from_quat(st.attitude).as_euler("ZYX")[0]
         z = st.position[2]

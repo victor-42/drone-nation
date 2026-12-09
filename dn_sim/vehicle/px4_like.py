@@ -164,7 +164,9 @@ class PX4LikeQuad:
         self.omega[ids] = 0
         hover_f = (self.mass[ids] * G / 4)[:, None].expand(k, 4)
         self.motor_f[ids] = hover_f
-        self.act_buf[:, ids] = self.motor_f[ids]
+        # the actuator pipeline holds allocator commands (thrust the allocator *assumes*, u * f_max): with an ESC
+        # map the hover command is u_hover * f_max, not the physical hover thrust m g / 4
+        self.act_buf[:, ids] = (self._true_hover(self.mass[ids]) * self.f_max)[:, None].expand(k, 4)
         # PX4's hover-thrust estimator has converged by the time a mission starts: preload the
         # vertical integrator so the controller's hover-thrust error is compensated at t=0.
         self.vel_int[ids] = 0
