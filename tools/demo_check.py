@@ -31,7 +31,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--url", default="http://127.0.0.1:8080")
 ap.add_argument("--steps", default="takeoff,manual,offboard,goto,switch,takeover,search,land")
 ap.add_argument("--goal", default=None, help="x,y in the PX4 local frame for the goto step (default: auto)")
-args = ap.parse_args()
+args, _unknown = ap.parse_known_args()
 URL = args.url
 T0 = time.time()
 timeline: list[dict] = []
