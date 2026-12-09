@@ -1,0 +1,333 @@
+"""Demo stack logic (dn_demo): PX4 modes, MAVLink GCS link, depth wire format, module manager, autonomy
+core in closed loop on a generated scene (kinematic vehicle, Tier-1 depth model). No ROS / Isaac / PX4."""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from dn_core.interfaces import StateEstimate
+from dn_demo import px4_modes
+from dn_demo.sensing import TIER1_CAMERA, pack_depth, shift_depth, tier1_depth_camera_config, unpack_depth
+from dn_sim.sensors.depth import DepthCamera
+
+
+def test_px4_mode_codes():
+    for name, (main, sub) in px4_modes.MODES.items():
+        cm = px4_modes.encode(main, sub)
+        assert px4_modes.mode_name(cm) == name
+        assert px4_modes.set_mode_params(name) == (1.0, float(main), float(sub))
+    assert px4_modes.is_offboard(px4_modes.encode(6))
+    assert px4_modes.mode_name(px4_modes.encode(3, 1)) == "Position"     # orbit sub-mode shown as Position
+    with pytest.raises(ValueError):
+        px4_modes.set_mode_params("Warp")
+
+
+def test_tier1_camera_copy_matches_training_env():
+    pytest.importorskip("torch")
+    from dataclasses import asdict
+
+    from dn_sim.tasks.local_nav import LocalNavCameraConfig
+    ref = asdict(LocalNavCameraConfig())
+    assert {k: ref[k] for k in TIER1_CAMERA} == TIER1_CAMERA
+
+
+def test_depth_wire_format_roundtrip(small_scene):
+    cam = DepthCamera(tier1_depth_camera_config())
+    d = cam.capture(small_scene, np.array([*small_scene.start_position[:2], 1.3]), 0.3, stamp=5.0,
+                    rng=np.random.default_rng(0))
+    local = shift_depth(d, [1.0, 2.0, 0.07])
+    back = unpack_depth(pack_depth(local), 5.0)
+    assert np.allclose(back.points, local.points, atol=1e-5) and np.array_equal(back.hit, local.hit)
+    assert np.allclose(back.origin, np.asarray(d.origin) - [1.0, 2.0, 0.07], atol=1e-5)
+
+
+# ---------------------------------------------------------------------------------------- GCS link
+class _FakeConn:
+    """Captures what the GCS sends (decoded by a second MAVLink parser) and feeds it PX4 messages."""
+
+    def __init__(self):
+        from pymavlink.dialects.v20 import common as mav
+        self.dialect = mav
+        self.out = bytearray()
+        self.inbox: list = []
+
+        class _W:
+            def __init__(s, buf):
+                s.buf = buf
+
+            def write(s, b):
+                s.buf.extend(b)
+        self.mav = mav.MAVLink(_W(self.out), srcSystem=255, srcComponent=190)
+        self.px4 = mav.MAVLink(_W(bytearray()), srcSystem=1, srcComponent=1)
+
+    def recv_match(self, blocking=False):
+        return self.inbox.pop(0) if self.inbox else None
+
+    def feed(self, msg):
+        msg.pack(self.px4)              # sets header (source system/component)
+        self.inbox.append(self.px4.decode(msg.get_msgbuf()))
+
+    def sent(self):
+        parser = self.dialect.MAVLink(None)
+        msgs = parser.parse_buffer(bytes(self.out)) or []
+        self.out.clear()
+        return msgs
+
+
+@pytest.fixture
+def gcs():
+    pytest.importorskip("pymavlink")
+    from dn_demo.gcs_link import GcsLink
+    t = [100.0]
+    conn = _FakeConn()
+    link = GcsLink(conn=conn, clock=lambda: t[0])
+    return link, conn, t
+
+
+def _heartbeat(conn, main, sub=0, armed=False):
+    m = conn.dialect
+    conn.feed(m.MAVLink_heartbeat_message(m.MAV_TYPE_QUADROTOR, m.MAV_AUTOPILOT_PX4,
+                                          (128 if armed else 0) | 1, px4_modes.encode(main, sub),
+                                          m.MAV_STATE_ACTIVE, 3))
+
+
+def test_gcs_decodes_px4_telemetry(gcs):
+    link, conn, t = gcs
+    m = conn.dialect
+    _heartbeat(conn, 4, 3, armed=True)
+    conn.feed(m.MAVLink_local_position_ned_message(0, 1.0, 2.0, -1.3, 0.1, 0.2, -0.3))
+    conn.feed(m.MAVLink_attitude_message(0, 0.1, -0.05, math.pi / 2, 0, 0, 0))   # facing east
+    conn.feed(m.MAVLink_statustext_message(4, b"Preflight Fail: ekf2 missing data"))
+    conn.feed(m.MAVLink_command_ack_message(m.MAV_CMD_COMPONENT_ARM_DISARM, m.MAV_RESULT_DENIED))
+    link.poll()
+    s = link.snapshot()
+    assert s["connected"] and s["armed"] and s["mode"] == "Hold"
+    assert s["position_enu"] == pytest.approx([2.0, 1.0, 1.3]) and s["velocity_enu"] == pytest.approx([0.2, 0.1, 0.3])
+    assert s["yaw_enu"] == pytest.approx(0.0, abs=1e-6) and s["heading_deg"] == pytest.approx(90.0)
+    assert s["status_text"][-1]["severity"] == "WARNING" and "ekf2" in s["status_text"][-1]["text"]
+    assert s["acks"][-1] == {"t": s["acks"][-1]["t"], "command": "COMPONENT_ARM_DISARM", "result": "DENIED"}
+    t[0] += 10.0                    # no heartbeat for 10 s -> link lost
+    link.poll()
+    assert not link.snapshot()["connected"]
+
+
+def test_gcs_commands_and_manual_control(gcs):
+    link, conn, t = gcs
+    m = conn.dialect
+    _heartbeat(conn, 3)
+    conn.feed(m.MAVLink_global_position_int_message(0, 0, 0, 500_000, 1_300, 0, 0, 0, 0))
+    link.poll()
+    link.tick()
+    sent = conn.sent()
+    assert sent[0].get_type() == "HEARTBEAT" and sent[0].type == m.MAV_TYPE_GCS
+    assert sent[1].get_type() == "MANUAL_CONTROL" and (sent[1].x, sent[1].z) == (0, 500)   # neutral sticks
+    link.set_sticks(0.5, -0.25, 0.8, 2.0)         # r is clipped
+    t[0] += 0.06
+    link.tick()
+    mc = conn.sent()[0]
+    assert (mc.x, mc.y, mc.z, mc.r) == (500, -250, 800, 1000)
+    t[0] += 0.6                                   # browser went quiet -> neutral, still streaming
+    link.tick()
+    mc = [x for x in conn.sent() if x.get_type() == "MANUAL_CONTROL"][0]
+    assert (mc.x, mc.y, mc.z, mc.r) == (0, 0, 500, 0)
+    link.arm()
+    link.set_mode("Offboard")
+    link.takeoff(1.3)
+    link.disarm(force=True)
+    link.set_param("MIS_TAKEOFF_ALT", 1.3)
+    cmds = conn.sent()
+    arm, mode, tko, disarm, param = cmds
+    assert arm.command == m.MAV_CMD_COMPONENT_ARM_DISARM and arm.param1 == 1
+    assert mode.command == m.MAV_CMD_DO_SET_MODE and (mode.param1, mode.param2, mode.param3) == (1, 6, 0)
+    assert tko.command == m.MAV_CMD_NAV_TAKEOFF and tko.param7 == pytest.approx(500.0 - 1.3 + 1.3)
+    assert disarm.param1 == 0 and disarm.param2 == 21196
+    assert param.get_type() == "PARAM_SET" and param.param_id == "MIS_TAKEOFF_ALT"
+    assert [e["text"] for e in link.snapshot()["events"]][-3:] == ["takeoff to 1.3 m", "force disarm",
+                                                                   "param MIS_TAKEOFF_ALT = 1.3"]
+
+
+# ---------------------------------------------------------------------------------------- modules
+def _fake_run(tmp_path, monkeypatch, name="unit", export=True):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("onnxruntime")
+    from dn_core.schemas import LocalNavSchema
+    from dn_learning.export import export_onnx
+    from dn_learning.infra import RunLogger
+    from dn_learning.models import LocalNavActorCritic
+    from dn_learning.train_local_nav import TrainLocalNavConfig
+    from dn_sim.tasks.local_nav import PRIVILEGED_DIM
+    monkeypatch.setenv("DN_RUNS_DIR", str(tmp_path))
+    lg = RunLogger("local_nav", name, TrainLocalNavConfig(), tensorboard=False)
+    for i in range(3):
+        lg.log({"ep/success": 0.1 * i}, i)
+    torch.manual_seed(0)
+    sch = LocalNavSchema()
+    pol = LocalNavActorCritic(sch, sch.obs_dim + PRIVILEGED_DIM, hidden=32)
+    if export:
+        export_onnx(pol, lg.dir / "exports" / "it000002.onnx")
+    lg.set_status("running", iteration=2)
+    lg.close()
+    return lg.dir
+
+
+def test_module_catalogue_and_policy_loading(tmp_path, monkeypatch):
+    from dn_demo.modules import list_avoidance, load_avoidance
+    run_dir = _fake_run(tmp_path, monkeypatch)
+    ids = [m.id for m in list_avoidance()]
+    assert ids[:4] == ["none", "straight_shield", "vfh", "policy:latest"]
+    assert any(i.endswith("it000002.onnx") for i in ids)
+    rt, path = load_avoidance("policy:latest")
+    assert path == run_dir / "exports" / "it000002.onnx"
+    from dn_core.schemas import LocalNavSchema
+    a = rt.act(np.zeros(LocalNavSchema().obs_dim, dtype=np.float32))
+    assert a.shape == (3,) and np.all(np.abs(a) <= 1)
+    with pytest.raises(FileNotFoundError):
+        load_avoidance("policy:does-not-exist")
+    with pytest.raises(ValueError):
+        load_avoidance("teleport")
+
+
+def test_checkpoint_only_run_goes_through_exporter(tmp_path, monkeypatch):
+    from dn_demo.modules import load_avoidance
+    run_dir = _fake_run(tmp_path, monkeypatch, export=False)
+    (run_dir / "ckpt" / "final.pt").write_bytes(b"x")
+    called = []
+
+    def exporter(p):
+        called.append(p)
+        raise RuntimeError("no torch here")
+    with pytest.raises(RuntimeError, match="no torch"):
+        load_avoidance("policy:latest", exporter=exporter)
+    assert called == [run_dir / "ckpt" / "final.pt"]
+
+
+# ---------------------------------------------------------------------------------------- closed loop
+def _fly(core, scene, offset, steps, clock, dt=0.05, start=None, plan_every=10, yaw0=0.0):
+    """Kinematic closed loop: PX4 tracks the velocity setpoint with a first-order lag; depth from the
+    Tier-1 camera model at the true pose; everything the core sees is in the local frame (scene - offset)."""
+    from scipy.ndimage import distance_transform_edt
+
+    from dn_core.planning.envelope import FlightEnvelope
+    cam = DepthCamera(tier1_depth_camera_config())
+    rng = np.random.default_rng(1)
+    pos = np.array(start, dtype=float)
+    vel, yaw = np.zeros(3), yaw0
+    occ = FlightEnvelope().blocking(scene.height)
+    edt = distance_transform_edt(~occ) * scene.spec.resolution
+    min_clear, traj = np.inf, []
+    for k in range(steps):
+        clock[0] += dt
+        now = clock[0]
+        q = np.array([math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)])
+        core.on_state(StateEstimate(stamp=now, position=pos - offset, velocity=vel, orientation=q,
+                                    angular_velocity=np.zeros(3)))
+        if k % 1 == 0:
+            d = cam.capture(scene, pos, yaw, stamp=now, rng=rng)
+            core.on_depth(shift_depth(d, offset))
+        if k % plan_every == 0:
+            core.plan(now)
+        sp = core.step(now)
+        if sp is not None:
+            vel += (np.asarray(sp.velocity) - vel) * min(1.0, dt / 0.3)
+            if sp.yaw is not None:
+                yaw += float(np.clip(math.atan2(math.sin(sp.yaw - yaw), math.cos(sp.yaw - yaw)), -1.5 * dt, 1.5 * dt))
+        pos = pos + vel * dt
+        ij = scene.spec.clip(scene.spec.world_to_cell(pos[None, :2]))[0]
+        min_clear = min(min_clear, float(edt[ij[0], ij[1]]))
+        traj.append(pos.copy())
+    return pos, min_clear, np.array(traj)
+
+
+@pytest.mark.slow
+def test_autonomy_goto_with_vfh_reaches_goal_without_collision(small_scene):
+    from dn_core.planning.distance import DistanceField, nearest_free_cell
+    from dn_core.planning.envelope import FlightEnvelope
+    from dn_demo.autonomy import AutonomyCore
+    clock = [0.0]
+    core = AutonomyCore(clock=lambda: clock[0])
+    scene = small_scene
+    env = FlightEnvelope()
+    free = env.free_mask(scene.height, scene.spec.resolution)
+    s = nearest_free_cell(free, scene.spec.world_to_cell(scene.start_position[:2]), 10)
+    f = DistanceField(free, scene.spec, s)
+    far = np.where(np.isfinite(f.dist), f.dist, -1)
+    ij = np.unravel_index(np.argmax(np.where(far < 6.0, far, -1)), far.shape)   # ~6 m path away
+    goal_scene = scene.spec.cell_to_world(np.array([ij]))[0]
+    start = np.array([*scene.spec.cell_to_world(np.array([s]))[0], 1.3])
+    offset = np.array([start[0], start[1], 0.0])
+    core.on_state(StateEstimate(stamp=0.0, position=start - offset, velocity=np.zeros(3),
+                                orientation=np.array([1.0, 0, 0, 0]), angular_velocity=np.zeros(3)))
+    assert core.command({"op": "goto", "x": goal_scene[0] - offset[0], "y": goal_scene[1] - offset[1]})["ok"]
+    for _ in range(2):
+        pos, min_clear, traj = _fly(core, scene, offset, 400, clock, start=start)
+        start = pos
+        if core.behaviour == "hold":
+            break
+    assert core.behaviour == "hold", core.status()["events"]
+    assert np.linalg.norm(pos[:2] - goal_scene) < 0.6
+    assert min_clear > 0.25, min_clear            # drone centre never inside an obstacle (+ margin)
+
+
+@pytest.mark.slow
+def test_autonomy_search_explores_and_switching_layers_live(small_scene):
+    from dn_demo.autonomy import AutonomyCore
+    clock = [0.0]
+    core = AutonomyCore(clock=lambda: clock[0])
+    scene = small_scene
+    from dn_core.planning.distance import nearest_free_cell
+    from dn_core.planning.envelope import FlightEnvelope
+    free = FlightEnvelope().free_mask(scene.height, scene.spec.resolution)
+    s = nearest_free_cell(free, scene.spec.world_to_cell(scene.start_position[:2]), 10)
+    start = np.array([*scene.spec.cell_to_world(np.array([s]))[0], 1.3])
+    offset = np.array([start[0], start[1], 0.0])
+    core.on_state(StateEstimate(stamp=0.0, position=start - offset, velocity=np.zeros(3),
+                                orientation=np.array([1.0, 0, 0, 0]), angular_velocity=np.zeros(3)))
+    area0 = core.wm.occ.known_area()
+    assert core.command({"op": "set_behaviour", "name": "search"})["ok"]
+    pos, min_clear, _ = _fly(core, scene, offset, 500, clock, start=start)
+    assert core.command({"op": "set_avoidance", "id": "straight_shield", "background": False})["ok"]
+    assert core.avoidance_id == "straight_shield" and core.avoidance_error is None
+    pos, min_clear2, _ = _fly(core, scene, offset, 300, clock, start=pos, yaw0=core.state.yaw)
+    ev = [e["text"] for e in core.status()["events"]]
+    assert any("viewpoint" in e and "reached" in e for e in ev), ev
+    assert core.wm.occ.known_area() > area0 + 10.0
+    assert min(min_clear, min_clear2) > 0.2
+    bad = core.command({"op": "set_avoidance", "id": "policy:nope", "background": False})
+    assert bad["ok"] and core.avoidance_id == "straight_shield" and "nope" in core.avoidance_error
+    g = core.map_grid()
+    assert g["data"].shape == tuple(g["shape"]) and (g["data"] == 100).any() and (g["data"] == 0).any()
+
+
+# ---------------------------------------------------------------------------------------- executive standby
+def test_executive_standby_pilot_engages_and_takes_back():
+    from dn_core.interfaces import Frame, VelocitySetpoint
+    from dn_ros.executive import MissionExecutive, Mode
+    ex = MissionExecutive()
+    pos = np.array([0.0, 0.0, 1.2])
+    kw = dict(est_stamp=0.0, position=pos, yaw=0.5, armed=True)
+
+    def tick(t, nav, sp=None):
+        kw["est_stamp"] = t
+        return ex.tick(t, nav_state=nav, autonomy_sp=sp, **kw)
+    assert not tick(0.0, "other").stream                         # idle: nothing offered
+    ex.engage(0.0)
+    c = tick(0.1, "other")
+    assert ex.mode == Mode.STANDBY and c.stream and not (c.request_offboard or c.request_arm)
+    assert np.allclose(c.velocity, 0) and c.yaw == 0.5
+    sp = VelocitySetpoint(stamp=0.2, velocity=np.array([0.5, 0, 0]), frame=Frame.WORLD, yaw=1.0)
+    tick(0.2, "offboard", sp)                                      # pilot switches to offboard in flight
+    assert ex.mode == Mode.MISSION
+    c = tick(0.25, "offboard", VelocitySetpoint(stamp=0.25, velocity=np.array([0.5, 0, 0]), frame=Frame.WORLD))
+    assert c.stream and c.velocity[0] == 0.5
+    c = tick(0.3, "other")                                         # pilot switches to Position: hand-over
+    assert ex.mode == Mode.STANDBY and np.allclose(c.velocity, 0) and not c.request_offboard
+    kw["est_stamp"] = None
+    assert not ex.tick(1.0, est_stamp=None, position=pos, yaw=0.5, armed=True, nav_state="other").stream
+    ex.disengage(1.1)
+    assert ex.mode == Mode.IDLE and not tick(1.2, "other").stream
+    ex.engage(1.3)
+    kw["armed"], kw["position"] = True, np.array([0.0, 0.0, 0.05])
+    tick(1.4, "offboard")                                          # armed on the ground -> autonomy take-off
+    assert ex.mode == Mode.TAKEOFF

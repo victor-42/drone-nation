@@ -29,6 +29,8 @@ class Mode(str, enum.Enum):
     LANDING = "landing"
     MANUAL = "manual"          # RC override: we stop commanding
     DONE = "done"
+    STANDBY = "standby"        # engaged by the operator: stream hold setpoints so the PILOT can switch
+                               # PX4 into offboard; nothing is commanded until PX4 is in offboard
 
 
 @dataclass
@@ -46,6 +48,7 @@ class ExecConfig:
     request_period: float = 0.5       # re-send mode/arm/land requests at most this often
     request_timeout: float = 5.0      # give up if offboard / arming is not granted within this time
     takeoff_timeout: float = 15.0
+    airborne_z: float = 0.3           # STANDBY: above this height an offboard switch goes straight to MISSION
 
 
 @dataclass
@@ -74,6 +77,7 @@ class MissionExecutive:
         self.events: list[tuple[float, str]] = []
         self._hold_yaw: float | None = None
         self._last_request = -1e9
+        self.engaged = False          # operator engaged pilot-in-command operation (see engage())
 
     def _set(self, mode: Mode, now: float, why: str):
         if mode != self.mode:
@@ -81,8 +85,23 @@ class MissionExecutive:
             self.mode, self.mode_since = mode, now
 
     def start(self, now: float):
-        if self.mode == Mode.IDLE:
+        if self.mode in (Mode.IDLE, Mode.STANDBY, Mode.DONE):
             self._set(Mode.PRESTREAM, now, "start requested")
+
+    def engage(self, now: float):
+        """Pilot-in-command operation (demo / real flights with a safety pilot): keep a hold setpoint
+        stream alive so the pilot can hand control to the autonomy by switching PX4 to offboard. We never
+        request a mode or arm from STANDBY; leaving offboard hands control back (MANUAL -> STANDBY)."""
+        self.engaged = True
+        if self.mode in (Mode.IDLE, Mode.MANUAL, Mode.DONE):
+            self._set(Mode.STANDBY, now, "engaged: waiting for the pilot to switch to offboard")
+
+    def disengage(self, now: float):
+        """Stop streaming (PX4 then refuses offboard). In flight under our control this is a hand-over
+        to PX4's offboard-loss failsafe, so it is only allowed when we are not commanding."""
+        self.engaged = False
+        if self.mode in (Mode.STANDBY, Mode.MANUAL, Mode.DONE, Mode.PRESTREAM):
+            self._set(Mode.IDLE, now, "disengaged by the operator")
 
     def geofence(self, position: np.ndarray, velocity: np.ndarray) -> np.ndarray:
         """Zero any velocity component that pushes further out of (or within margin of) the fence."""
@@ -118,6 +137,10 @@ class MissionExecutive:
             self._set(Mode.MANUAL, now, f"nav state {nav_state}: hand-over")
         elif self.mode == Mode.LANDING and nav_state == "other":
             self._set(Mode.MANUAL, now, "pilot took over during landing")
+        if self.engaged and self.mode in (Mode.MANUAL, Mode.DONE) and not offboard:
+            self._set(Mode.STANDBY, now, "back to standby (pilot has control)")
+        if self.mode == Mode.STANDBY:
+            return self._standby(now, est_stamp, position, yaw, armed, offboard, cmd)
         if self.mode in (Mode.MANUAL, Mode.IDLE, Mode.DONE):
             cmd.stream = False          # not commanding PX4 in these modes
             return cmd
@@ -186,6 +209,26 @@ class MissionExecutive:
             cmd.velocity = np.array([0.0, 0.0, -c.land_speed])
             if not armed:
                 self._set(Mode.DONE, now, "disarmed after landing")
+        return self._rate_limit(now, cmd)
+
+    def _standby(self, now, est_stamp, position, yaw, armed, offboard, cmd: Command) -> Command:
+        c = self.cfg
+        est_ok = (est_stamp is not None and 0.0 <= now - est_stamp <= c.max_estimate_age and position is not None
+                  and bool(np.all(np.isfinite(position))) and yaw is not None and np.isfinite(yaw))
+        if not est_ok:
+            cmd.stream = False              # never offer offboard on a stale estimate
+            return cmd
+        self._hold_yaw = yaw if not offboard or self._hold_yaw is None else self._hold_yaw
+        cmd.velocity, cmd.yaw = np.zeros(3), self._hold_yaw
+        if offboard and armed:
+            if float(position[2]) >= c.airborne_z:
+                self._set(Mode.MISSION, now, "pilot switched to offboard in flight")
+            else:
+                self._set(Mode.TAKEOFF, now, "pilot switched to offboard on the ground (armed)")
+        return cmd
+
+    def _rate_limit(self, now: float, cmd: Command) -> Command:
+        c = self.cfg
         # rate-limit vehicle commands (PX4 acks each one; spamming floods the link)
         if cmd.request_offboard or cmd.request_arm or cmd.request_land:
             if now - self._last_request < c.request_period:

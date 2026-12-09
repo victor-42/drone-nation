@@ -1,17 +1,23 @@
-"""ROS 2 <-> PX4 bridge node (Tier 2/3). DRAFT: not yet run against PX4 SITL.
+"""ROS 2 <-> PX4 bridge node (Tier 2/3): the only node that commands PX4 (uXRCE-DDS, px4_msgs v1.14).
 
-Subscribes  /fmu/out/vehicle_odometry, /fmu/out/vehicle_status   (px4_msgs, via XRCE-DDS)
-            /dn/start                                              (std_msgs/Bool: explicit operator start)
-            /dn/velocity_setpoint                                  (geometry_msgs/TwistStamped, world ENU;
-                                                                    angular.z = yaw rate, NaN yaw convention below)
-            /dn/yaw_setpoint                                       (std_msgs/Float64, ENU yaw; optional)
+Subscribes  /fmu/out/vehicle_odometry, /fmu/out/vehicle_status   (px4_msgs, via the XRCE-DDS agent)
+            /dn/velocity_setpoint      geometry_msgs/TwistStamped, world ENU (PX4 local frame); angular.z = yaw rate
+            /dn/yaw_setpoint           std_msgs/Float64, ENU yaw (NaN = use the yaw rate)
+            /dn/start                  std_msgs/Bool: explicit operator start (offboard + arm + take-off by us)
+            /dn/autonomy/command       std_msgs/String JSON {"op": "engage"|"disengage"|"start"|"land"}
 Publishes   /fmu/in/offboard_control_mode, /fmu/in/trajectory_setpoint, /fmu/in/vehicle_command
+            /dn/executive/status       std_msgs/String JSON (executive mode, PX4 nav state, events) at 5 Hz
 
-All logic lives in dn_ros.executive.MissionExecutive (unit-tested); this file only
-translates messages and runs the 50 Hz timer. Requires rclpy + px4_msgs (PX4 v1.14 message set).
+All logic lives in dn_ros.executive.MissionExecutive (unit-tested); this file only translates messages
+and runs the 50 Hz timer. Two ways to fly with it:
+  * pilot in command (demo default, like a real safety pilot): op "engage" -> the executive streams hold
+    setpoints; the pilot switches PX4 to Offboard in the GCS -> autonomy flies; any other mode selected
+    by the pilot hands control back at once.
+  * autonomous start: op "start" (or /dn/start) -> we request offboard, arm and take off.
 """
 from __future__ import annotations
 
+import json
 import math
 
 import numpy as np
@@ -27,39 +33,52 @@ try:  # ROS is optional for everything except this file
         VehicleStatus,
     )
     from rclpy.node import Node
-    from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
-    from std_msgs.msg import Bool, Float64
+    from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+    from std_msgs.msg import Bool, Float64, String
 except ImportError as err:  # pragma: no cover - exercised only on ROS machines
-    raise ImportError("dn_ros.nodes.px4_bridge_node needs rclpy and px4_msgs (see docs/SETUP.md)") from err
+    raise ImportError("dn_ros.nodes.px4_bridge_node needs rclpy and px4_msgs (see docs/DEMO.md)") from err
 
 from dn_core.interfaces import Frame, VelocitySetpoint
 from dn_ros.executive import ExecConfig, MissionExecutive
 from dn_ros.px4_frames import ned_to_enu, quat_ned_frd_to_enu_flu, trajectory_setpoint_fields
 
-PX4_QOS = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=1)
+PX4_QOS = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                     history=HistoryPolicy.KEEP_LAST, depth=1)
+PX4_SUB_QOS = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, durability=DurabilityPolicy.VOLATILE,
+                         history=HistoryPolicy.KEEP_LAST, depth=1)
+
+NAV_STATE_NAMES = {getattr(VehicleStatus, k): k[len("NAVIGATION_STATE_"):].lower()
+                   for k in dir(VehicleStatus) if k.startswith("NAVIGATION_STATE_") and k != "NAVIGATION_STATE_MAX"}
 
 
 class PX4BridgeNode(Node):
     def __init__(self):
         super().__init__("dn_px4_bridge")
+        self.declare_parameter("engage_on_start", True)
         self.exec = MissionExecutive(ExecConfig())
         self.position = None
         self.yaw = None
         self.est_stamp = None
         self.armed = False
         self.nav_state = "other"
+        self.nav_state_raw = "unknown"
         self.sp: VelocitySetpoint | None = None
         self.yaw_sp: float | None = None
-        self.create_subscription(VehicleOdometry, "/fmu/out/vehicle_odometry", self._on_odom, PX4_QOS)
-        self.create_subscription(VehicleStatus, "/fmu/out/vehicle_status", self._on_status, PX4_QOS)
+        self.n_odom = 0
+        self.create_subscription(VehicleOdometry, "/fmu/out/vehicle_odometry", self._on_odom, PX4_SUB_QOS)
+        self.create_subscription(VehicleStatus, "/fmu/out/vehicle_status", self._on_status, PX4_SUB_QOS)
         self.create_subscription(TwistStamped, "/dn/velocity_setpoint", self._on_sp, 10)
         self.create_subscription(Float64, "/dn/yaw_setpoint", self._on_yaw_sp, 10)
         self.create_subscription(Bool, "/dn/start", self._on_start, 10)
+        self.create_subscription(String, "/dn/autonomy/command", self._on_command, 10)
         self.pub_mode = self.create_publisher(OffboardControlMode, "/fmu/in/offboard_control_mode", PX4_QOS)
         self.pub_traj = self.create_publisher(TrajectorySetpoint, "/fmu/in/trajectory_setpoint", PX4_QOS)
         self.pub_cmd = self.create_publisher(VehicleCommand, "/fmu/in/vehicle_command", PX4_QOS)
+        self.pub_status = self.create_publisher(String, "/dn/executive/status", 10)
         self.create_timer(0.02, self._tick)
-        # no automatic start: arming requires an explicit operator command on /dn/start
+        self.create_timer(0.2, self._publish_status)
+        if self.get_parameter("engage_on_start").value:
+            self.exec.engage(self._now())   # stream hold setpoints only; the pilot decides about offboard
 
     def _now(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
@@ -68,17 +87,35 @@ class PX4BridgeNode(Node):
         if msg.data:
             self.exec.start(self._now())
 
+    def _on_command(self, msg):
+        try:
+            op = json.loads(msg.data).get("op")
+        except (ValueError, AttributeError):
+            return
+        now = self._now()
+        if op == "engage":
+            self.exec.engage(now)
+        elif op == "disengage":
+            self.exec.disengage(now)
+        elif op == "start":
+            self.exec.start(now)
+
     def _on_odom(self, msg):
         if msg.pose_frame != VehicleOdometry.POSE_FRAME_NED:
             return                      # only local NED poses are supported
-        self.position = ned_to_enu(np.array(msg.position, dtype=float))
+        p = np.array(msg.position, dtype=float)
+        if not np.all(np.isfinite(p)):
+            return
+        self.position = ned_to_enu(p)
         q = quat_ned_frd_to_enu_flu(np.array(msg.q, dtype=float))
         w, x, y, z = q
         self.yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
         self.est_stamp = self._now()
+        self.n_odom += 1
 
     def _on_status(self, msg):
         self.armed = msg.arming_state == VehicleStatus.ARMING_STATE_ARMED
+        self.nav_state_raw = NAV_STATE_NAMES.get(msg.nav_state, str(msg.nav_state))
         if msg.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD:
             self.nav_state = "offboard"
         elif msg.nav_state == VehicleStatus.NAVIGATION_STATE_AUTO_LAND:
@@ -91,6 +128,8 @@ class PX4BridgeNode(Node):
         # produce setpoints that never go stale
         t = self._now()
         v = np.array([msg.twist.linear.x, msg.twist.linear.y, msg.twist.linear.z])
+        if not np.all(np.isfinite(v)):
+            return
         self.sp = VelocitySetpoint(stamp=t, velocity=v, frame=Frame.WORLD, yaw=self.yaw_sp,
                                    yaw_rate=float(msg.twist.angular.z))
 
@@ -102,6 +141,7 @@ class PX4BridgeNode(Node):
         cmd = self.exec.tick(now, est_stamp=self.est_stamp, position=self.position, yaw=self.yaw,
                              armed=self.armed, nav_state=self.nav_state, autonomy_sp=self.sp)
         ts_us = int(now * 1e6)
+        self.streaming = cmd.stream
         if cmd.stream:
             mode = OffboardControlMode()
             mode.timestamp = ts_us
@@ -122,6 +162,17 @@ class PX4BridgeNode(Node):
         if cmd.request_land:
             self._command(VehicleCommand.VEHICLE_CMD_NAV_LAND, 0.0, 0.0, ts_us)
 
+    def _publish_status(self):
+        now = self._now()
+        st = {"mode": self.exec.mode.value, "engaged": self.exec.engaged, "nav_state": self.nav_state_raw,
+              "armed": self.armed, "streaming": bool(getattr(self, "streaming", False)),
+              "estimate_age": None if self.est_stamp is None else round(now - self.est_stamp, 3),
+              "setpoint_age": None if self.sp is None else round(now - self.sp.stamp, 3),
+              "position": None if self.position is None else [round(float(v), 3) for v in self.position],
+              "n_odom": self.n_odom,
+              "events": [{"t": t, "text": e} for t, e in self.exec.events[-15:]]}
+        self.pub_status.publish(String(data=json.dumps(st)))
+
     def _command(self, command, p1, p2, ts_us):
         msg = VehicleCommand()
         msg.timestamp = ts_us
@@ -138,9 +189,12 @@ def main():  # pragma: no cover
     node = PX4BridgeNode()
     try:
         rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":  # pragma: no cover
