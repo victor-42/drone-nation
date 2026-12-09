@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import time
 from pathlib import Path
 
@@ -86,6 +87,8 @@ def plan_legs(scene, env: FlightEnvelope, start_xy, n_legs: int, seed: int, d_ra
 
 
 def main():
+    # PX4 SITL starts a uXRCE-DDS client to udp 8888 (the demo's agent); point ours to an unused port
+    os.environ["PX4_UXRCE_DDS_PORT"] = str(8890 + args.vehicle_id)
     scene = IndoorSceneGenerator().generate(args.seed)
     assert split_of_seed(args.seed) == args.split, f"seed {args.seed} is not in split {args.split}"
     env = FlightEnvelope()
@@ -135,6 +138,9 @@ def main():
         t = step * dt
         ob.poll()
         st = vehicle_state(vehicle, t)
+        if step % int(round(5.0 / dt)) == 0:
+            print(f"[tier2] t={t:.0f}s wall={time.time() - wall0:.0f}s phase={phase} leg={leg_i} "
+                  f"pos={np.round(st.position, 2).tolist()} hb={ob.heartbeat} armed={ob.armed}", flush=True)
         if phase == "connect" and ob.heartbeat and t > 15.0:
             phase, t_phase = "prestream", t
         elif phase == "prestream" and t - t_phase > 1.0:
