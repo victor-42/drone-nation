@@ -94,10 +94,16 @@ def main():
     timeline.play()
     print(f"[sim_app] scene seed={scene.seed} split={scene.split} physics_dt={dt} session={session}", flush=True)
     step, last_gt, last_cam, wall0 = 0, -1.0, -1.0, time.time()
+    last_log, last_log_t = wall0, 0.0
     while app.is_running() and not STOP["flag"]:
         world.step(render=not args.headless)
         step += 1
-        t = step * dt
+        t = float(world.current_time)                # simulation time (PX4 is lock-stepped to it)
+        if time.time() - last_log >= 30.0:
+            w = time.time()
+            print(f"[sim_app] sim t={t:.1f} s, steps={step}, real-time factor {(t - last_log_t) / (w - last_log):.2f}",
+                  flush=True)
+            last_log, last_log_t = w, t
         st = vehicle_state(vehicle, t)
         if not info["ready"] and t >= 3.0:          # resting on the floor: this is the PX4 local origin
             info.update(ready=True, spawn=[float(v) for v in st.position], start_yaw=float(st.yaw),
@@ -119,7 +125,7 @@ def main():
                 print(f"[sim_app] camera -> {cam.mode}", flush=True)
         except (BlockingIOError, ValueError):
             pass
-    print(f"[sim_app] stopping after {step} steps ({step * dt:.1f} s sim, {time.time() - wall0:.1f} s wall)",
+    print(f"[sim_app] stopping after {step} steps ({world.current_time:.1f} s sim, {time.time() - wall0:.1f} s wall)",
           flush=True)
     timeline.stop()
 

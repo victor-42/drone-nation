@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 
-from dn_demo.session import choose_scene, demo_dir, read_session
+from dn_demo.session import choose_scene, demo_dir, read_session, write_session
 from dn_demo.supervisor import ProcSpec, Supervisor
 
 REPO = Path(__file__).resolve().parent.parent
@@ -90,6 +90,9 @@ class Launcher:
     def _start_scene(self, seed: int, split: str | None):
         self.state = "sim starting"
         self.scene_req = (seed, split)
+        old = read_session()
+        if old and old.get("ready"):          # nobody may use the previous scene's origin any more
+            write_session({**old, "ready": False, "superseded": True})
         if not self.args.no_sim:
             self.sup.start(self.spec("sim", seed, split))
         for n in ("bridge", "depth", "autonomy"):
@@ -153,6 +156,8 @@ def main(argv=None):
     ap.add_argument("--headless", action="store_true", help="no Isaac GUI (web UI only)")
     ap.add_argument("--no-sim", action="store_true", help="do not start Isaac (attach to a running one)")
     ap.add_argument("--no-profile", action="store_true", help="do not write the indoor parameter profile on connect")
+    ap.add_argument("--gcs-url", default="udpout:127.0.0.1:18570",
+                    help="MAVLink GCS link of PX4 instance 0 (pymavlink URL)")
     ap.add_argument("--no-gcs", action="store_true", help="do not open the MAVLink GCS link (e.g. QGC owns 14550)")
     args = ap.parse_args(argv)
     seed, split = choose_scene(None if args.random else (3 if args.seed is None else args.seed), args.split)
@@ -165,10 +170,8 @@ def main(argv=None):
     gcs = None
     stop = threading.Event()
     if not args.no_gcs:
-        if not udp_port_free(14550):
-            sys.exit("udp 14550 is in use (QGroundControl running?). Close it or start with --no-gcs.")
         from dn_demo.gcs_link import INDOOR_PROFILE, GcsLink
-        gcs = GcsLink(auto_profile=None if args.no_profile else INDOOR_PROFILE)
+        gcs = GcsLink(args.gcs_url, auto_profile=None if args.no_profile else INDOOR_PROFILE)
         threading.Thread(target=gcs.run, args=(stop,), daemon=True).start()
     autonomy = None
     try:
@@ -180,10 +183,16 @@ def main(argv=None):
     lc.start(seed, split)
     server = uvicorn.Server(uvicorn.Config(create_app(ctx), host=args.host, port=args.port, log_level="warning"))
     lc.server = server
+
+    def _term(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _term)
     print(f"[launch] scene seed {seed} ({split}); web GCS on http://{args.host}:{args.port}  (Ctrl-C to stop)",
           flush=True)
     try:
         server.run()
+    except KeyboardInterrupt:
+        pass
     finally:
         print("[launch] shutting down ...", flush=True)
         stop.set()

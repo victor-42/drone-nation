@@ -6,8 +6,12 @@ takeoff, land, return, hold, flight-mode changes and parameter writes, and strea
 manual control is its "RC". If the browser stops sending sticks, the link falls back to neutral sticks
 (it keeps streaming, so PX4 only sees an RC loss if this GCS process itself dies - like a real RC).
 
-PX4 SITL instance 0 sends its GCS link to udp 14550 on localhost (QGroundControl's port); this class
-listens there (`udpin:0.0.0.0:14550`). Only one program can own the port at a time.
+PX4 SITL instance i runs its GCS link on udp 18570+i and sends to udp 14550 (QGroundControl's port) until
+a GCS talks to it. Every SITL instance on the machine sends to 14550 with the same MAV_SYS_ID (1), so a GCS
+listening on 14550 would mix vehicles (e.g. a headless evaluation PX4 next to the demo). This link
+therefore connects to instance 0's own port (`udpout:127.0.0.1:18570`): PX4 adopts the first sender as its
+GCS partner and from then on talks only to us. A QGroundControl can still be used instead of this link
+(start the demo with --no-gcs and let QGC connect, see docs/DEMO.md).
 
 The link is thread-safe: `run()` polls in its own thread, the web server calls the command methods.
 """
@@ -80,7 +84,7 @@ class GcsLink:
     STICK_TIMEOUT = 0.5           # browser sticks older than this -> neutral
     LINK_TIMEOUT = 3.0
 
-    def __init__(self, url: str = "udpin:0.0.0.0:14550", *, conn=None, clock=time.monotonic,
+    def __init__(self, url: str = "udpout:127.0.0.1:18570", *, conn=None, clock=time.monotonic,
                  source_system: int = 255, source_component: int = 190, auto_profile: dict | None = None):
         """auto_profile: parameters written on every (re)connect. PX4 SITL under Pegasus starts from a
         fresh temp dir each time (no saved parameters), so this emulates parameters stored on a real
