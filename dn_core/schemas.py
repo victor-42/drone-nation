@@ -75,7 +75,8 @@ class LocalNavSchema:
 @dataclass(frozen=True)
 class SearchScorerSchema:
     name: str = "search_scorer"
-    version: int = 1
+    version: int = 2                    # v2: global feature 'known_fraction' -> 'known_area/200' (map bounds
+                                        # no longer come from the scene)
     max_candidates: int = 32
     token_dim: int = 15                 # dn_core.planning.candidates.FEATURE_DIM
     global_dim: int = 6                 # dn_sim.tasks.search_abstract.GLOBAL_DIM

@@ -31,18 +31,23 @@ are fixed (see git history), remaining minor ones are listed below.
 ## Baselines on the abstract search env (val split, 20 episodes, 95 % bootstrap CI)
 
 `python -m tools.run_baselines --planners oracle classical random --episodes 20 --split val`
+(runs/baselines/val20_v5_mapbounds.json). Since 2026-12-09 the world-model map is a fixed 40 x 40 m
+window around the take-off point; before, it was sized from the generated scene, which told the planner
+the building's extent (privileged). The `known_fraction` planner feature became `known_area`
+(scorer schema v2; older scorer checkpoints are refused).
 
 | Planner | found fraction | all found | time to all (s, censored at 300) | time to first (s) |
 |---|---|---|---|---|
 | oracle (privileged) | 1.000 [1.00, 1.00] | 1.00 [1.00, 1.00] | 26 [24, 29] | 7.8 [7.1, 8.6] |
-| classical (gain/cost + TSP) | 0.955 [0.91, 0.99] | 0.80 [0.60, 0.95] | 165 [125, 205] | 18.0 [11.1, 27.7] |
-| random candidate | 0.898 [0.81, 0.97] | 0.70 [0.50, 0.90] | 194 [162, 229] | 35.9 [25.9, 47.7] |
+| classical (gain/cost + TSP) | 0.965 [0.93, 1.00] | 0.85 [0.70, 1.00] | 159 [127, 195] | 15.8 [10.8, 22.9] |
+| random candidate | 0.895 [0.83, 0.95] | 0.60 [0.40, 0.80] | 219 [180, 257] | 47.2 [34.6, 61.1] |
 
-Paired over the same 20 seeds: classical − random time-to-all = −29 s, CI [−64, +5]; found fraction
-+0.057, CI [−0.01, +0.15]. **Not statistically resolved yet** — 20 episodes are too few, and the
-classical planner is still far from the oracle (+139 s, CI [100, 177]). The env itself is solvable
-(oracle 100 %). Improving the classical planner is the next step before any RL on the planner
-(lesson #5).
+Paired over the same seeds: classical - random time-to-all = **-60 s, CI [-109, -11]** (resolved:
+classical is faster); found fraction +0.07, CI [-0.00, +0.14] (not resolved).
+Ablation with the old scene-sized map (`map_bounds_from_scene=true`,
+runs/baselines/val20_v5_ablation_scenebounds.json): classical unchanged (T_all +2 s, CI [-24, +28]),
+random +24 s, CI [-3, +54] - the leak did not inflate the classical numbers measurably.
+Classical is still ~130 s slower than the oracle.
 
 ## Local-nav pipeline check (CPU, not a real training run)
 

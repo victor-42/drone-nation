@@ -155,5 +155,9 @@ class SlabOccupancyMap:
                     clusters.append(part)
         return clusters
 
+    def known_area(self) -> float:
+        """Explored area in m^2 (independent of the map bounds)."""
+        return float(self.known_mask().sum()) * self.spec.resolution ** 2
+
     def known_fraction(self) -> float:
         return float(self.known_mask().mean())

@@ -53,6 +53,10 @@ class SearchEnvConfig:
     depth: DepthCameraConfig = field(default_factory=lambda: DepthCameraConfig(n_az=48, n_el=18))
     detector: DetectorConfig = field(default_factory=DetectorConfig)
     world_model: WorldModelConfig = field(default_factory=WorldModelConfig)
+    # map bounds around the start (m). Must cover the largest scene from any start (scenes <= 16 x 13 m).
+    map_half_extent: float = 20.0
+    # ABLATION ONLY: size the map from the scene (privileged; the old behaviour). Never for real results.
+    map_bounds_from_scene: bool = False
     candidates: CandidateConfig = field(default_factory=CandidateConfig)
     reward: SearchRewardConfig = field(default_factory=SearchRewardConfig)
     flight_resolution_factor: int = 2      # true flight map = scene res * factor
@@ -101,7 +105,10 @@ class AbstractSearchEnv:
         self.flight_spec = sc.spec.coarsen(f)
         self.flight_free = c.envelope.free_mask(max_pool(sc.height, f, fill=sc.ceiling), self.flight_spec.resolution)
 
-        self.wm = WorldModel(sc.spec.extent, c.envelope, c.world_model)
+        if c.map_bounds_from_scene:
+            self.wm = WorldModel(sc.spec.extent, c.envelope, c.world_model)
+        else:
+            self.wm = WorldModel.around(sc.start_position[:2], c.map_half_extent, c.envelope, c.world_model)
         self.cand_gen.reset()
         self.position = sc.start_position.copy()
         self.position[2] = c.envelope.cruise_z
@@ -173,9 +180,21 @@ class AbstractSearchEnv:
             "time": self.time, "path_length": self.path_travelled, "decisions": self.decisions,
             "false_confirms": self.false_confirms,
             "seen_fraction": self.wm.coverage.seen_fraction(),
-            "known_fraction": self.wm.occ.known_fraction(),
+            "known_fraction": self._known_fraction_of_scene(),
             "collisions": 0,   # abstract env flies collision-free paths by construction
         }
+
+    def _known_fraction_of_scene(self) -> float:
+        """Evaluation only (uses the scene): share of the scene's free floor the occupancy map knows."""
+        occ = self.wm.occ
+        ij = np.argwhere(np.ones(occ.spec.shape, dtype=bool))
+        xy = occ.spec.cell_to_world(ij)
+        sij = self.scene.spec.world_to_cell(xy)
+        inside = self.scene.spec.in_bounds(sij)
+        sc = self.scene.spec.clip(sij)
+        free = inside & (self.scene.height[sc[:, 0], sc[:, 1]] < self.scene.ceiling - 1e-6)
+        known = occ.known_mask().reshape(-1)
+        return float((known & free).sum() / max(1, free.sum()))
 
     # ------------------------------------------------------------------ privileged info
     def privileged(self) -> dict:

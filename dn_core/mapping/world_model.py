@@ -32,6 +32,14 @@ class WorldModel:
                                     self.cfg.coverage)
         self.belief = ObjectBeliefMap(self.cfg.belief)
 
+    @classmethod
+    def around(cls, center_xy, half_extent: float, envelope: FlightEnvelope,
+               cfg: WorldModelConfig | None = None) -> WorldModel:
+        """Map centred on the take-off point. The drone does not know the building's size, so the map
+        bounds must not come from the scene (that would be privileged information)."""
+        cx, cy = float(center_xy[0]), float(center_xy[1])
+        return cls((cx - half_extent, cy - half_extent, cx + half_extent, cy + half_extent), envelope, cfg)
+
     def integrate(self, depth: DepthPoints | None, cam_rot: np.ndarray, detections: list[Detection],
                   det_cam_pos: np.ndarray | None = None, det_cam_rot: np.ndarray | None = None) -> dict:
         info = {"new_known": 0, "new_seen": 0, "confirmed": []}

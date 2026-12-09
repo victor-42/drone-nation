@@ -302,7 +302,7 @@ def global_features(wm: WorldModel, time: float, time_budget: float, n_candidate
     return np.array([
         time / time_budget,
         len(wm.belief.confirmed()) / 10.0,
-        wm.occ.known_fraction(),
+        wm.occ.known_area() / 200.0,      # explored m^2 (map-size independent; no building size known)
         wm.coverage.seen_fraction(),
         n_candidates / max_candidates,
         len(wm.belief.unresolved()) / 10.0,

@@ -106,7 +106,7 @@ def test_noisy_gt_detector_respects_occlusion_and_fov(small_scene):
 
 def test_world_model_integrate(small_scene, envelope):
     sc = small_scene
-    wm = WorldModel(sc.spec.extent, envelope)
+    wm = WorldModel.around(sc.start_position[:2], 20.0, envelope)
     cam = DepthCamera(DepthCameraConfig(noise=False))
     d = cam.capture(sc, sc.start_position, 0.0)
     info = wm.integrate(d, camera_rotation(0.0, -15.0), [], None)
