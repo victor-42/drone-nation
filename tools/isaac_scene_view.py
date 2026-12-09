@@ -62,7 +62,7 @@ def main():
                         orientation=euler_angles_to_quat(np.array([0.0, 15.0, math.degrees(yaw)]), degrees=True)),
         "overview": Camera("/World/cam_top", position=np.array([cx, cy - 0.01, 3.0 + 1.1 * max(cx, cy)]),
                            resolution=(1024, 1024),
-                           orientation=euler_angles_to_quat(np.array([0.0, 90.0, 90.0]), degrees=True)),
+                           orientation=euler_angles_to_quat(np.array([0.0, 90.0, 0.0]), degrees=True)),
     }
     # D435 colour stream: 69 deg horizontal FOV
     w_ap = cams["drone"].get_horizontal_aperture()
