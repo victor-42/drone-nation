@@ -20,6 +20,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 ISAACSIM_PATH="$DN_STACK/isaacsim"
 ISAACSIM_PYTHON="$ISAACSIM_PATH/python.sh"
+export ISAACSIM_PATH ISAACSIM_PYTHON   # Pegasus setup.py reads ISAACSIM_PATH
 mkdir -p "$DN_STACK"
 log() { printf '\n[%(%H:%M:%S)T] === %s\n' -1 "$*"; }
 
