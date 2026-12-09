@@ -16,6 +16,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser()
 parser.add_argument("--seed", type=int, default=3)
 parser.add_argument("--headless", action="store_true")
+parser.add_argument("--yaw", type=float, default=None, help="drone camera yaw [rad]; default: most interesting")
 args = parser.parse_args()
 
 from isaacsim import SimulationApp  # noqa: E402
@@ -35,6 +36,28 @@ from dn_sim.scenes.export import build_usd_stage, scene_to_dict  # noqa: E402
 from dn_sim.scenes.indoor import IndoorSceneGenerator  # noqa: E402
 
 
+def best_view_yaw(scene, hfov_deg: float = 69.0) -> float:
+    """Yaw from the start pose that sees the most furniture and bears (line of sight in the height field,
+    1.5-6 m away, inside the horizontal FOV); bears count triple."""
+    from dn_core.raycast import line_of_sight
+    p0 = np.asarray(scene.start_position, dtype=float)
+    targets = [(np.array([(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2, min(b.z1, 1.0)]), 1.0) for b in scene.boxes]
+    targets += [(np.asarray(o.position, dtype=float), 3.0) for o in scene.objects]
+    best, best_score = 0.0, -1.0
+    for yaw in np.linspace(-math.pi, math.pi, 72, endpoint=False):
+        score = 0.0
+        for t, w in targets:
+            d = t[:2] - p0[:2]
+            dist = float(np.linalg.norm(d))
+            ang = abs((math.atan2(d[1], d[0]) - yaw + math.pi) % (2 * math.pi) - math.pi)
+            if 1.5 <= dist <= 6.0 and ang <= math.radians(hfov_deg / 2 - 3):
+                score += w * float(bool(line_of_sight(scene.height, scene.spec, p0, t, end_tolerance=0.5)))
+        if score > best_score:
+            best, best_score = float(yaw), score
+    print(f"[isaac_scene_view] view yaw {math.degrees(best):.0f} deg, score {best_score}", flush=True)
+    return best
+
+
 def main():
     out = Path(os.environ.get("DN_RUNS_DIR", REPO_ROOT / "runs")) / "scenes" / "render"
     out.mkdir(parents=True, exist_ok=True)
@@ -48,16 +71,15 @@ def main():
     world = World(stage_units_in_meters=1.0)
     stage = omni.usd.get_context().get_stage()
     light = UsdLux.DomeLight.Define(stage, "/World/DomeLight")
-    light.CreateIntensityAttr(1500.0)
+    light.CreateIntensityAttr(600.0)
     sun = UsdLux.DistantLight.Define(stage, "/World/Sun")
-    sun.CreateIntensityAttr(1500.0)
+    sun.CreateIntensityAttr(700.0)
 
     sx, sy = scene.start_position[:2]
     yaw = float(scene.start_yaw) if hasattr(scene, "start_yaw") else 0.0
-    # aim the drone view at the scene centre so the image shows the room
     cx = max(b["x1"] for b in d["walls"]) / 2
     cy = max(b["y1"] for b in d["walls"]) / 2
-    yaw = math.atan2(cy - sy, cx - sx)
+    yaw = args.yaw if args.yaw is not None else best_view_yaw(scene)
     cams = {
         "drone": Camera("/World/cam_drone", position=np.array([sx, sy, 1.3]), resolution=(848, 480),
                         orientation=euler_angles_to_quat(np.array([0.0, 15.0, math.degrees(yaw)]), degrees=True)),
