@@ -15,8 +15,10 @@ class Offboard:
 
     TYPE_MASK_VEL_YAW = 0b0000_1001_1100_0111   # use vx vy vz + yaw (ignore pos, acc, yaw_rate)
 
-    def __init__(self, url: str = "udpin:0.0.0.0:14540", source_system: int = 255):
+    def __init__(self, url: str = "udpin:0.0.0.0:14540", source_system: int = 255, target_system: int = 1):
+        """target_system: PX4's MAV_SYS_ID; PX4 SITL instance i uses i + 1."""
         self.m = mavutil.mavlink_connection(url, source_system=source_system)
+        self.target_system = target_system
         self.heartbeat = False
         self.armed = False
         self.offboard = False
@@ -29,9 +31,9 @@ class Offboard:
             if msg is None:
                 return
             t = msg.get_type()
-            if t == "HEARTBEAT" and msg.get_srcSystem() == 1 and msg.get_srcComponent() == 1:
+            if t == "HEARTBEAT" and msg.get_srcSystem() == self.target_system and msg.get_srcComponent() == 1:
                 if not self.heartbeat:
-                    self.m.target_system, self.m.target_component = 1, 1
+                    self.m.target_system, self.m.target_component = self.target_system, 1
                 self.heartbeat = True
                 self.armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
                 self.offboard = ((msg.custom_mode >> 16) & 0xFF) == 6       # PX4 main mode OFFBOARD
@@ -44,12 +46,13 @@ class Offboard:
         vn, ve, vd = v_enu[1], v_enu[0], -v_enu[2]                  # ENU -> NED
         yaw_ned = math.atan2(math.sin(math.pi / 2 - yaw_enu), math.cos(math.pi / 2 - yaw_enu))
         self.m.mav.set_position_target_local_ned_send(
-            int(sim_t * 1000) & 0xFFFFFFFF, 1, 1, mavutil.mavlink.MAV_FRAME_LOCAL_NED, self.TYPE_MASK_VEL_YAW,
+            int(sim_t * 1000) & 0xFFFFFFFF, self.target_system, 1, mavutil.mavlink.MAV_FRAME_LOCAL_NED,
+            self.TYPE_MASK_VEL_YAW,
             0, 0, 0, vn, ve, vd, 0, 0, 0, yaw_ned, 0)
 
     def command(self, cmd, *params):
         p = list(params) + [0] * (7 - len(params))
-        self.m.mav.command_long_send(1, 1, cmd, 0, *p)
+        self.m.mav.command_long_send(self.target_system, 1, cmd, 0, *p)
 
     def set_offboard(self):
         self.command(mavutil.mavlink.MAV_CMD_DO_SET_MODE, mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 6)
@@ -62,7 +65,7 @@ class Offboard:
         mask = 0b0000_1001_1111_1000                 # use x y z + yaw
         yaw_ned = math.atan2(math.sin(math.pi / 2 - yaw_enu), math.cos(math.pi / 2 - yaw_enu))
         self.m.mav.set_position_target_local_ned_send(
-            int(sim_t * 1000) & 0xFFFFFFFF, 1, 1, mavutil.mavlink.MAV_FRAME_LOCAL_NED, mask,
+            int(sim_t * 1000) & 0xFFFFFFFF, self.target_system, 1, mavutil.mavlink.MAV_FRAME_LOCAL_NED, mask,
             p_enu[1], p_enu[0], -p_enu[2], 0, 0, 0, 0, 0, 0, yaw_ned, 0)
 
     def disarm(self, force: bool = False):

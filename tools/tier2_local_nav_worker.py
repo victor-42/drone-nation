@@ -124,7 +124,7 @@ def main():
         runtime = OnnxPolicyRuntime(find_policy(args.policy))
     cam = DepthCamera(tier1_depth_camera_config())
     mem = LocalObstacleMemory(builder.schema.range_map)
-    ob = Offboard(f"udpin:0.0.0.0:{14540 + args.vehicle_id}")
+    ob = Offboard(f"udpin:0.0.0.0:{14540 + args.vehicle_id}", target_system=args.vehicle_id + 1)
     timeline = omni.timeline.get_timeline_interface()
     timeline.play()
     wall0, step, phase, t_phase = time.time(), 0, "connect", 0.0
