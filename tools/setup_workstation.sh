@@ -50,8 +50,12 @@ step_isaaclab() {
   fi
   ln -sfn "$ISAACSIM_PATH" "$DN_STACK/IsaacLab/_isaac_sim"
   clean_ros_env
+  # flatdict 4.0.1 is an sdist that needs pkg_resources (removed in setuptools>=81): prebuild it
+  "$ISAACSIM_PYTHON" -m pip install -q "setuptools<81"
+  "$ISAACSIM_PYTHON" -m pip install -q --no-build-isolation flatdict==4.0.1
   # --install none: core Isaac Lab packages only (no RL-library extras we do not use; we bring our own PPO)
   (cd "$DN_STACK/IsaacLab" && ./isaaclab.sh --install none)
+  "$ISAACSIM_PYTHON" -c "import isaaclab" 
 }
 
 step_px4() {

@@ -110,20 +110,20 @@ def main():
     report = {"isaac_sim_version": _isaac_version(), "args": vars(args)}
     if args.only in ("all", "throughput"):
         report["throughput"] = throughput(env, args.steps)
-        print("throughput", json.dumps(report["throughput"]))
+        print("throughput", json.dumps(report["throughput"]), flush=True)
     if args.only in ("all", "hover"):
         report["hover"] = hover(env)
-        print("hover", json.dumps(report["hover"]))
+        print("hover", json.dumps(report["hover"]), flush=True)
     if args.only in ("all", "steps"):
         report["steps"] = step_responses(env)
         for axis, r in report["steps"]["compare_isaac_vs_cpu"].items():
             print(f"{axis:4s} tau isaac {r['tier1']['tau']:.3f} cpu {r['tier2']['tau']:.3f} "
-                  f"delay isaac {r['tier1']['delay']:.3f} cpu {r['tier2']['delay']:.3f} ok={r['ok']}")
+                  f"delay isaac {r['tier1']['delay']:.3f} cpu {r['tier2']['delay']:.3f} ok={r['ok']}", flush=True)
     out_dir = Path(os.environ.get("DN_RUNS_DIR", REPO_ROOT / "runs")) / "sysid"
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"isaac_vehicle_check_{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.write_text(json.dumps(report, indent=1, default=str))
-    print("report:", out)
+    print("report:", out, flush=True)
     env.close()
 
 
