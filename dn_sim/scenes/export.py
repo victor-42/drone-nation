@@ -90,6 +90,12 @@ def rasterize_dict(d: dict) -> np.ndarray:
     return h
 
 
+def _furniture_color(kind: str) -> tuple[float, float, float]:
+    """Stable pseudo-random colour per furniture kind (visual only)."""
+    h = sum(ord(c) * (i + 1) for i, c in enumerate(kind))
+    return (0.3 + (h % 7) / 14, 0.25 + (h % 5) / 12, 0.2 + (h % 3) / 8)
+
+
 def build_usd_stage(d: dict, stage_path: str | Path):  # pragma: no cover - needs Isaac Sim
     """Create a USD stage with one cube prim per box. Requires pxr (ships with Isaac Sim)."""
     from pxr import Gf, Usd, UsdGeom, UsdPhysics
@@ -106,9 +112,20 @@ def build_usd_stage(d: dict, stage_path: str | Path):  # pragma: no cover - need
         xf.SetTranslate(Gf.Vec3d((b["x0"] + b["x1"]) / 2, (b["y0"] + b["y1"]) / 2, (b["z0"] + b["z1"]) / 2))
         xf.SetScale(Gf.Vec3f(b["x1"] - b["x0"], b["y1"] - b["y0"], b["z1"] - b["z0"]))
         UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+        color = (0.75, 0.75, 0.72) if b["kind"] == "wall" else _furniture_color(b["kind"])
+        cube.CreateDisplayColorAttr([Gf.Vec3f(*color)])
+    floor = UsdGeom.Cube.Define(stage, "/World/Scene/floor")
+    floor.CreateSizeAttr(1.0)
+    ext_x = max(b["x1"] for b in d["walls"])
+    ext_y = max(b["y1"] for b in d["walls"])
+    UsdGeom.XformCommonAPI(floor).SetTranslate(Gf.Vec3d(ext_x / 2, ext_y / 2, -0.05))
+    UsdGeom.XformCommonAPI(floor).SetScale(Gf.Vec3f(ext_x, ext_y, 0.1))
+    floor.CreateDisplayColorAttr([Gf.Vec3f(0.55, 0.45, 0.35)])
+    UsdPhysics.CollisionAPI.Apply(floor.GetPrim())
     for o in d["objects"]:
         sph = UsdGeom.Sphere.Define(stage, f"/World/Objects/{o['class']}_{o['id']:02d}")
         sph.CreateRadiusAttr(o["size"] / 2)
+        sph.CreateDisplayColorAttr([Gf.Vec3f(0.85, 0.45, 0.1)])
         UsdGeom.XformCommonAPI(sph).SetTranslate(Gf.Vec3d(*o["position"]))
         # objects get no collider (v0 lesson: depth ray-casts must not treat bears as walls)
     stage.SetDefaultPrim(root.GetPrim())
