@@ -83,6 +83,7 @@ class PX4LikeQuad:
 
         self.dt = cfg.physics_dt
         self.max_delay_steps = int(round(max(cfg.command_delay_s, cfg.randomization.command_delay_s[1]) / self.dt)) + 1
+        self.act_delay_steps = int(round(cfg.actuator_delay_s / self.dt))
         self._alloc_state()
         self.sample_params(torch.arange(self.n, device=self.device))
         self.reset(torch.arange(self.n, device=self.device))
@@ -105,6 +106,8 @@ class PX4LikeQuad:
         self.rate_sp = torch.zeros(n, 3, **kw)
         self.yaw_rate_ff = torch.zeros(n, **kw)
         self.cmd_buf = torch.zeros(self.max_delay_steps, n, 6, **kw)   # vx vy vz yaw yaw_rate use_yaw
+        self.act_buf = torch.zeros(self.act_delay_steps + 1, n, 4, **kw)  # motor command pipeline
+        self.act_idx = 0
         self.buf_idx = 0
         self.step_count = 0
         # per-env physical parameters
@@ -157,6 +160,7 @@ class PX4LikeQuad:
         self.omega[ids] = 0
         hover_f = (self.mass[ids] * G / 4)[:, None].expand(k, 4)
         self.motor_f[ids] = hover_f
+        self.act_buf[:, ids] = self.motor_f[ids]
         # PX4's hover-thrust estimator has converged by the time a mission starts: preload the
         # vertical integrator so the controller's hover-thrust error is compensated at t=0.
         self.vel_int[ids] = 0
@@ -214,6 +218,10 @@ class PX4LikeQuad:
         self._attitude_loop()
         torque_n = self._rate_loop()
         f_cmd = self._allocate(self.thrust_n_sp, torque_n)
+        if self.act_delay_steps > 0:
+            self.act_buf[self.act_idx] = f_cmd
+            self.act_idx = (self.act_idx + 1) % (self.act_delay_steps + 1)
+            f_cmd = self.act_buf[self.act_idx].clone()          # oldest entry = command from N steps ago
         self.step_count += 1
         return self._motor_wrench(f_cmd)
 

@@ -46,6 +46,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("report")
     ap.add_argument("--delay", type=float, default=0.0, help="Tier 1 setpoint delay (MAVLink, lock-step: ~0)")
+    ap.add_argument("--actuator_delay", type=float, default=0.02, help="PX4-internal latency (ADR 0005)")
     ap.add_argument("--tol_tau", type=float, default=0.3)
     ap.add_argument("--tol_delay", type=float, default=0.03)
     args = ap.parse_args(argv)
@@ -56,6 +57,7 @@ def main(argv=None):
     af = pegasus_x500() if report.get("vehicle") == "x500" else pegasus_iris()
     vc = VehicleConfig(airframe=af)
     vc.command_delay_s = args.delay
+    vc.actuator_delay_s = args.actuator_delay
     vc.randomization.enabled = False
     quad = PX4LikeQuad(vc, 1)
     fits1, fits2, metrics = {}, {}, {}

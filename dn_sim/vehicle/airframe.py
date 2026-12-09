@@ -149,3 +149,6 @@ class VehicleConfig:
     physics_dt: float = 0.002            # 500 Hz rigid body + rate/attitude loop
     velocity_loop_decimation: int = 2    # velocity loop at 250 Hz
     command_delay_s: float = 0.04        # nominal setpoint transport delay (ROS 2 -> XRCE -> PX4)
+    # latency inside PX4 between the vehicle state and the motor output (estimator + control/actuator
+    # pipeline + simulator I/O). Measured from Tier 2 step responses (ADR 0005); 0 = ideal.
+    actuator_delay_s: float = 0.02
