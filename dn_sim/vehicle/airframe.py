@@ -190,6 +190,7 @@ def aos7_gains() -> PX4Gains:
 AOS7_GAINS: dict = {
     "rate_rp_p": 0.03, "rate_rp_i": 0.04, "rate_rp_d": 0.001,
     "att_roll_p": 7.0, "att_pitch_p": 7.0,
+    "vel_xy_p": 3.0, "vel_xy_i": 0.4, "vel_xy_d": 0.1, "vel_z_p": 4.0, "vel_z_i": 2.0, "vel_z_d": 0.0,
     "tilt_max_deg": 35.0, "vel_xy_max": 3.0, "vel_z_max_up": 1.0, "vel_z_max_down": 1.0,
 }
 
