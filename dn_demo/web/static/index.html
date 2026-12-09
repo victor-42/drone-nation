@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DroneNation demo GCS</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">DroneNation <span>demo GCS</span></div>
+  <div id="hdr" class="hdr">
+    <span id="h-link" class="pill bad">PX4 link: --</span>
+    <span id="h-arm" class="pill">--</span>
+    <span id="h-mode" class="pill">mode --</span>
+    <span id="h-land" class="pill">--</span>
+    <span id="h-bat" class="pill">bat --</span>
+    <span id="h-gps" class="pill">gps --</span>
+    <span id="h-sim" class="pill">sim --</span>
+    <span id="h-exec" class="pill">autonomy --</span>
+  </div>
+</header>
+
+<main>
+  <!-- ======================= left: pilot (MAVLink) ======================= -->
+  <section class="col left">
+    <div class="card">
+      <h2>Pilot <small>MAVLink &rarr; PX4 GCS link (udp 18570), no ROS</small></h2>
+      <div class="row">
+        <button data-gcs="arm" class="warn">Arm</button>
+        <button data-gcs="disarm">Disarm</button>
+        <button id="btn-force-disarm" class="danger">Force disarm</button>
+        <button data-gcs="touchdown_disarm" title="force disarm only if resting on the ground (PX4's land detector does not trigger with the sim X500)">Disarm after touchdown</button>
+      </div>
+      <div class="row">
+        <button id="btn-takeoff">Take off</button>
+        <button id="btn-arm-takeoff" class="warn">Arm + take off</button>
+        <label>alt <input id="tko-alt" type="number" value="1.3" step="0.1" min="0.5" max="2.2"> m</label>
+      </div>
+      <div class="row">
+        <button data-gcs="land">Land</button>
+        <button data-gcs="rtl">Return</button>
+        <button data-gcs="hold">Hold</button>
+      </div>
+      <h3>Flight mode</h3>
+      <div class="row modes">
+        <button data-mode="Position">Position</button>
+        <button data-mode="Altitude">Altitude</button>
+        <button data-mode="Stabilized">Stabilized</button>
+        <button data-mode="Hold">Hold</button>
+        <button data-mode="Offboard" class="auto">Offboard (autonomy)</button>
+      </div>
+      <div class="row"><button id="btn-profile" title="MIS_TAKEOFF_ALT, RTL_RETURN_ALT, manual speeds ...">Apply indoor parameter profile</button></div>
+    </div>
+
+    <div class="card">
+      <h2>Manual control <small>virtual RC (MANUAL_CONTROL 20 Hz)</small></h2>
+      <div class="row">
+        <label><input type="checkbox" id="kb-enable"> Keyboard sticks</label>
+        <label><input type="checkbox" id="gp-enable" checked> Gamepad</label>
+        <span id="gp-name" class="muted">no gamepad</span>
+      </div>
+      <div class="sticks">
+        <canvas id="stick-left" width="110" height="110" title="throttle / yaw"></canvas>
+        <canvas id="stick-right" width="110" height="110" title="pitch / roll"></canvas>
+      </div>
+      <div class="muted small">Keys: W/S forward/back, A/D left/right, Q/E yaw, R/F (or &uarr;/&darr;) up/down, Shift = full stick.
+      Fly in <b>Position</b> mode. Sticks are neutral when no key/gamepad input arrives (0.5 s).</div>
+    </div>
+
+    <div class="card">
+      <h2>Telemetry</h2>
+      <table class="kv" id="telemetry"></table>
+    </div>
+  </section>
+
+  <!-- ======================= center: map ======================= -->
+  <section class="col center">
+    <div class="card mapcard">
+      <h2>Map <small id="map-info"></small></h2>
+      <div class="row small">
+        <label><input type="checkbox" id="lay-scene" checked> scene (sim ground truth)</label>
+        <label><input type="checkbox" id="lay-bears" checked> bears</label>
+        <label><input type="checkbox" id="lay-wm" checked> autonomy world model</label>
+        <label><input type="checkbox" id="lay-gt" checked> true pose</label>
+        <label>map click: <select id="click-mode"><option value="goto">autonomy go-to</option><option value="none">nothing</option></select></label>
+        <button id="btn-clear-trail" class="small">clear trail</button>
+      </div>
+      <canvas id="map"></canvas>
+      <div class="muted small">Blue triangle = PX4 estimate, white ring = simulator ground truth, purple = autonomy path / sub-goal / goal.
+      Click on the map to send a go-to goal to the autonomy (it flies only in Offboard).</div>
+    </div>
+    <div class="card">
+      <div class="tabs">
+        <button data-tab="tab-msgs" class="active">PX4 messages</button>
+        <button data-tab="tab-progress">Training progress</button>
+        <button data-tab="tab-scene">Scene &amp; sim</button>
+        <button data-tab="tab-help">Help</button>
+      </div>
+      <div id="tab-msgs" class="tab active">
+        <div class="two">
+          <div><h3>PX4 status texts</h3><div id="statustext" class="log"></div></div>
+          <div><h3>GCS events / command acks</h3><div id="gcsevents" class="log"></div></div>
+        </div>
+        <details id="inspector-box"><summary>MAVLink inspector (latest message of each type)</summary>
+          <div class="row"><input id="insp-filter" placeholder="filter, e.g. ATTITUDE"><button id="btn-insp">refresh</button></div>
+          <pre id="inspector" class="log"></pre></details>
+      </div>
+      <div id="tab-progress" class="tab">
+        <div class="row"><button id="btn-runs">Refresh runs</button><span class="muted small">$DN_RUNS_DIR, read-only. New runs/checkpoints appear automatically.</span></div>
+        <table class="runs" id="runs"></table>
+        <div id="run-detail"></div>
+        <div id="reports"></div>
+      </div>
+      <div id="tab-scene" class="tab">
+        <div class="row">
+          <label>seed <input id="scene-seed" type="number" min="0" placeholder="random"></label>
+          <label>split <select id="scene-split"><option value="">any / natural</option><option>train</option><option>val</option><option>test</option></select></label>
+          <button id="btn-scene" class="warn">Restart sim with this scene</button>
+          <button id="btn-scene-random">Random scene</button>
+        </div>
+        <div class="row">
+          viewport camera:
+          <button data-cam="follow">follow</button><button data-cam="top">top-down</button><button data-cam="free">free (mouse)</button>
+        </div>
+        <div id="scene-info" class="small"></div>
+        <h3>Processes</h3>
+        <table class="kv" id="procs"></table>
+        <div class="row"><select id="log-name"><option>sim</option><option>bridge</option><option>autonomy</option><option>depth</option><option>xrce</option></select>
+          <button id="btn-log">Show log</button>
+          <button id="btn-restart-node" title="restart this ROS 2 node (picks up code changes)">Restart node</button>
+          <button id="btn-shutdown" class="danger">Stop demo (all processes)</button></div>
+        <pre id="log" class="log"></pre>
+      </div>
+      <div id="tab-help" class="tab small">
+        <p><b>Fly like a real drone.</b> Arm + take off (or arm in Position and push throttle up). Fly with the keyboard/gamepad in Position mode.
+        Land / Return / Hold are PX4 modes - exactly what QGroundControl would send.</p>
+        <p><b>Hand control to the autonomy:</b> the bridge node streams hold setpoints while "engaged" (autonomy panel). Switch the flight
+        mode to <b>Offboard</b>: the autonomy flies its current behaviour (hold / go-to / search) with the selected avoidance layer.
+        Take control back at any time by selecting any other mode (e.g. Position) - the autonomy stops commanding immediately.</p>
+        <p><b>Switch modules live</b> in the autonomy panel: avoidance layers (none / straight+shield / VFH+ / trained policies from the run registry)
+        and behaviours. A failed load (e.g. schema mismatch) keeps the previous layer.</p>
+        <p>Depth for the autonomy is the Tier-1 depth-camera model ray-cast in the scene at the simulator's true pose (not a rendered camera yet).
+        Bears on the map are scene ground truth for the operator; the autonomy has no detector in this demo.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= right: autonomy (ROS 2) ======================= -->
+  <section class="col right">
+    <div class="card">
+      <h2>Autonomy <small>ROS 2 &rarr; dn nodes &rarr; uXRCE-DDS &rarr; PX4</small></h2>
+      <div id="auto-avail" class="muted small"></div>
+      <table class="kv" id="exec"></table>
+      <div class="row">
+        <button id="btn-engage">Engage (offer offboard)</button>
+        <button id="btn-disengage">Disengage</button>
+        <button id="btn-auto-start" class="warn" title="bridge requests offboard, arms and takes off">Autonomous take-off</button>
+      </div>
+      <h3>Behaviour</h3>
+      <div class="row" id="behaviours">
+        <button data-beh="hold">Hold</button>
+        <button data-beh="goto">Go to goal</button>
+        <button data-beh="search">Search (classical)</button>
+        <button id="btn-reset-map">Reset world model</button>
+      </div>
+      <h3>Local avoidance layer</h3>
+      <div class="row"><select id="avoidance" size="9"></select></div>
+      <div class="row"><button id="btn-avoid" class="warn">Activate selected layer</button><button id="btn-refresh-mod">Rescan runs</button></div>
+      <div id="avoid-state" class="small"></div>
+      <table class="kv" id="autostatus"></table>
+      <h3>Autonomy events</h3>
+      <div id="autoevents" class="log"></div>
+    </div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

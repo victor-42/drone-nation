@@ -1,0 +1,430 @@
+"""Autonomy core of the demo (pure Python, ROS-free, unit-tested): module manager + behaviours.
+
+    core = AutonomyCore()
+    core.on_state(state)                 # StateEstimate in the PX4 local frame (ENU, origin = take-off spot)
+    core.on_depth(depth_points)          # DepthPoints in the same frame
+    sp = core.step(now)                  # 20 Hz: VelocitySetpoint (world ENU) or None
+    core.plan(now)                       # 1-2 Hz, may be slow (global path, search candidates)
+    core.command({"op": "set_avoidance", "id": "vfh"})   # runtime switching (see dn_demo.modules)
+
+Data flow per control step: depth -> LocalObstacleMemory -> 360 deg range map -> LocalNavObsBuilder
+(the exact Tier-1 observation) -> avoidance layer -> heading-frame action -> world velocity. The sub-goal
+comes from the behaviour: hold (P-controller, no avoidance needed), goto (A*-like path on the world
+model with unknown = free, sub-goal <= `subgoal_dist` ahead) or search (classical planner candidates).
+Safety-relevant hand-over/failsafe logic is NOT here: it lives in dn_ros.executive (bridge node).
+"""
+from __future__ import annotations
+
+import math
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+
+import numpy as np
+
+from dn_core.geometry import angle_diff
+from dn_core.interfaces import DepthPoints, Frame, StateEstimate, VelocitySetpoint
+from dn_core.mapping.world_model import WorldModel
+from dn_core.perception.range_map import LocalObstacleMemory
+from dn_core.planning.candidates import Candidate, CandidateGenerator
+from dn_core.planning.distance import DistanceField, nearest_free_cell, shortcut_path
+from dn_core.planning.envelope import FlightEnvelope
+from dn_core.planning.planners import ClassicalPlanner, PlannerContext
+from dn_core.policy.local_nav_io import BaselineRuntime, LocalNavObsBuilder
+from dn_demo.modules import BEHAVIOURS, list_avoidance, load_avoidance
+from dn_demo.sensing import tier1_depth_camera_config
+from dn_sim.sensors.depth import camera_rotation
+
+
+def body_rotation(q_wxyz) -> np.ndarray:
+    """3x3 body->world rotation of a unit quaternion (w, x, y, z)."""
+    w, x, y, z = (float(v) for v in q_wxyz)
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                     [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                     [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
+
+
+@dataclass
+class AutonomyConfig:
+    cruise_z: float = 1.3
+    map_half_extent: float = 20.0
+    subgoal_dist: float = 3.0
+    arrive_radius: float = 0.35
+    hold_kp: float = 0.8
+    hold_vmax: float = 0.6
+    leg_timeout: float = 45.0
+    look_time: float = 2.0            # search: dwell at a viewpoint, facing its look direction
+    wm_period: float = 0.1            # integrate depth into the world model at <= 10 Hz
+    min_map_z: float = 0.4            # m above the take-off spot
+    max_state_age: float = 0.3
+    yaw_slow_angle: float = 1.2       # slow down while the camera turns more than this towards travel
+    task: str = "local_nav"
+
+
+class AutonomyCore:
+    def __init__(self, cfg: AutonomyConfig | None = None, *, loader=load_avoidance, clock=time.monotonic):
+        self.cfg = cfg or AutonomyConfig()
+        self.loader = loader
+        self.clock = clock
+        self.env = FlightEnvelope(cruise_z=self.cfg.cruise_z)
+        self.builder = LocalNavObsBuilder()
+        self.cam_cfg = tier1_depth_camera_config()
+        self.lock = threading.RLock()
+        self.events: deque[dict] = deque(maxlen=60)
+        self.avoidance_id = "vfh"
+        self.avoidance_path: str | None = None
+        self.avoidance_error: str | None = None
+        self.avoidance_source: str | None = None      # registry file the active policy was resolved to
+        self.loading: str | None = None
+        self.runtime = BaselineRuntime("vfh")
+        self.behaviour = "hold"
+        self.modules: list[dict] = []
+        self.reset_map()
+        self.state: StateEstimate | None = None
+        self.hold_point: np.ndarray | None = None
+        self.hold_yaw: float | None = None
+        self.goal: np.ndarray | None = None
+        self.goal_yaw: float | None = None
+        self.goal_look_at: np.ndarray | None = None
+        self.path: np.ndarray | None = None
+        self.subgoal: np.ndarray | None = None
+        self.candidate: Candidate | None = None
+        self.leg_start = 0.0
+        self.look_until: float | None = None
+        self.n_candidates = 0
+        self.last_v = np.zeros(3)
+        self.last_action = np.zeros(3)
+        self.step_count = 0
+        self.last_plan_ms = 0.0
+        self._last_wm = -1e9
+
+    # ------------------------------------------------------------------ inputs
+    def reset_map(self):
+        with self.lock:
+            self.memory = LocalObstacleMemory(self.builder.schema.range_map)
+            self.wm = WorldModel.around((0.0, 0.0), self.cfg.map_half_extent, self.env)
+            self.wm.occ.mark_free_disk((0.0, 0.0), self.env.inflation_radius + 0.1)
+            self.cand_gen = CandidateGenerator()
+            self.planner = ClassicalPlanner()
+            self.rng = np.random.default_rng(0)
+            self.builder.reset()
+
+    def on_state(self, st: StateEstimate):
+        with self.lock:
+            first = self.state is None
+            self.state = st
+            if first:
+                self._enter_hold("first state estimate")
+
+    def on_depth(self, depth: DepthPoints):
+        with self.lock:
+            self.memory.insert(depth)
+            st = self.state
+            # no mapping while (nearly) on the floor: the camera then sees the floor at grazing angles and
+            # the 2.5D map gets spurious obstacles
+            if st is not None and st.position[2] > self.cfg.min_map_z and depth.stamp - self._last_wm >= self.cfg.wm_period:
+                self._last_wm = depth.stamp
+                rot = camera_rotation(st.yaw, self.cam_cfg.mount_pitch_deg, body_rotation(st.orientation))
+                self.wm.integrate(depth, rot, [], None)
+
+    # ------------------------------------------------------------------ commands
+    def command(self, cmd: dict) -> dict:
+        op = cmd.get("op")
+        if op == "set_avoidance":
+            return self.set_avoidance(str(cmd["id"]), background=bool(cmd.get("background", True)))
+        if op == "set_behaviour":
+            return self.set_behaviour(str(cmd["name"]))
+        if op == "goto":
+            z = float(cmd.get("z", self.cfg.cruise_z))
+            return self.set_goal(np.array([float(cmd["x"]), float(cmd["y"]), z]))
+        if op == "reset_map":
+            self.reset_map()
+            self._event("world model reset")
+            return {"ok": True}
+        if op == "refresh_modules":
+            return {"ok": True, "n": len(self.refresh_modules())}
+        return {"ok": False, "error": f"unknown op {op!r}"}
+
+    def set_behaviour(self, name: str) -> dict:
+        if name not in BEHAVIOURS:
+            return {"ok": False, "error": f"unknown behaviour {name!r}"}
+        with self.lock:
+            if name == "goto" and self.goal is None:
+                return {"ok": False, "error": "click a goal on the map first"}
+            self.behaviour = name
+            if name == "hold":
+                self.candidate, self.look_until = None, None
+                self._enter_hold("behaviour hold")
+            elif name == "search":
+                self.candidate, self.goal, self.path, self.subgoal = None, None, None, None
+                self.cand_gen.reset()
+            self.leg_start = self.clock()
+            self._event(f"behaviour -> {name}")
+        return {"ok": True}
+
+    def set_goal(self, goal: np.ndarray) -> dict:
+        with self.lock:
+            self.goal, self.goal_yaw, self.goal_look_at = np.asarray(goal, dtype=float), None, None
+            self.path, self.subgoal = None, None
+            self.behaviour = "goto"
+            self.leg_start = self.clock()
+            self._event(f"goto ({goal[0]:.1f}, {goal[1]:.1f}, {goal[2]:.1f})")
+        return {"ok": True}
+
+    def set_avoidance(self, module_id: str, background: bool = True) -> dict:
+        def work():
+            try:
+                source = None
+                if module_id.startswith("policy:"):
+                    from dn_demo.modules import resolve_policy
+                    source = str(resolve_policy(module_id[len("policy:"):], self.cfg.task))
+                runtime, path = self.loader(module_id, task=self.cfg.task)
+                with self.lock:
+                    self.runtime = runtime
+                    self.runtime.reset()
+                    self.builder.reset()
+                    self.avoidance_id, self.avoidance_path, self.avoidance_error = module_id, \
+                        (str(path) if path else None), None
+                    self.avoidance_source = source
+                    self._event(f"avoidance -> {module_id}" + (f" ({path})" if path else ""))
+            except Exception as err:  # noqa: BLE001 - report and keep the previous layer
+                with self.lock:
+                    self.avoidance_error = f"{module_id}: {err}"
+                    self._event(f"avoidance {module_id} NOT loaded: {err}")
+            finally:
+                with self.lock:
+                    self.loading = None
+        with self.lock:
+            if self.loading:
+                return {"ok": False, "error": f"still loading {self.loading}"}
+            self.loading = module_id
+        if background:
+            threading.Thread(target=work, daemon=True).start()
+        else:
+            work()
+        return {"ok": True, "loading": module_id}
+
+    def refresh_modules(self) -> list[dict]:
+        """Rescan the run registry (new runs/exports appear without restarting). If the active layer
+        follows a moving reference (policy:latest, policy:<run>:latest) and it now resolves to a different
+        file, reload it."""
+        mods = [m.as_dict() for m in list_avoidance(self.cfg.task)]
+        with self.lock:
+            self.modules = mods
+            follow = self.avoidance_id.startswith("policy:") and self.avoidance_id.endswith("latest")
+            current, loading = self.avoidance_source, self.loading
+        if follow and not loading:
+            from dn_demo.modules import resolve_policy
+            try:
+                p = resolve_policy(self.avoidance_id[len("policy:"):], self.cfg.task)
+                if str(p) != current:
+                    self._event(f"newer policy found: {p}")
+                    self.set_avoidance(self.avoidance_id)
+            except FileNotFoundError:
+                pass
+        return mods
+
+    # ------------------------------------------------------------------ control (fast)
+    def _enter_hold(self, why: str):
+        st = self.state
+        if st is not None:
+            self.hold_point = np.array([st.position[0], st.position[1], max(st.position[2], 0.0)])
+            self.hold_yaw = st.yaw
+        self.behaviour = "hold"
+        self._event(f"hold ({why})")
+
+    def step(self, now: float) -> VelocitySetpoint | None:
+        with self.lock:
+            st = self.state
+            if st is None:
+                return None
+            pos, yaw = np.asarray(st.position, dtype=float), st.yaw
+            rm = self.memory.range_map(pos, yaw, st.stamp)
+            self.builder.push_range(rm)
+            self.step_count += 1
+            if self.behaviour == "hold":
+                return self._hold_sp(now, pos)
+            if self.behaviour == "search" and self.candidate is None:
+                return self._hold_sp(now, pos)          # waiting for the planner
+            if self.goal is None:
+                self._enter_hold("no goal")
+                return self._hold_sp(now, pos)
+            d_goal = float(np.linalg.norm(self.goal[:2] - pos[:2]))
+            if d_goal < self.cfg.arrive_radius or self.look_until is not None:
+                return self._arrived(now, pos, yaw)
+            if self.clock() - self.leg_start > self.cfg.leg_timeout:
+                return self._leg_failed(now, pos, "leg timeout")
+            sub = self._current_subgoal(pos)
+            self.subgoal = sub
+            obs = self.builder.build(st, sub)
+            action = np.asarray(self.runtime.act(obs), dtype=float)
+            v = self.builder.action_to_velocity(action, yaw)
+            self.last_action = action
+            to_sub = math.atan2(sub[1] - pos[1], sub[0] - pos[0])
+            yaw_sp = to_sub
+            if self.goal_look_at is not None and d_goal < 1.5:
+                yaw_sp = math.atan2(self.goal_look_at[1] - pos[1], self.goal_look_at[0] - pos[0])
+            if abs(float(angle_diff(yaw_sp, yaw))) > self.cfg.yaw_slow_angle:
+                v[:2] *= 0.3                           # let the camera look where we go first
+            self.last_v = v
+            return VelocitySetpoint(stamp=now, velocity=v, frame=Frame.WORLD, yaw=yaw_sp)
+
+    def _hold_sp(self, now: float, pos: np.ndarray) -> VelocitySetpoint:
+        if self.hold_point is None:
+            self.hold_point, self.hold_yaw = pos.copy(), self.state.yaw if self.state else 0.0
+        e = self.hold_point - pos
+        v = self.cfg.hold_kp * e
+        sp = float(np.linalg.norm(v))
+        if sp > self.cfg.hold_vmax:
+            v *= self.cfg.hold_vmax / sp
+        self.builder.action_to_velocity(np.zeros(3), 0.0)      # prev_action = 0 for a later policy start
+        self.last_v = v
+        self.subgoal = None
+        return VelocitySetpoint(stamp=now, velocity=v, frame=Frame.WORLD, yaw=self.hold_yaw)
+
+    def _arrived(self, now, pos, yaw) -> VelocitySetpoint:
+        if self.behaviour == "goto":
+            self._event("goal reached")
+            self.hold_point = np.array([self.goal[0], self.goal[1], self.goal[2]])
+            self.hold_yaw = yaw
+            self.behaviour = "hold"
+            self.goal, self.path = None, None
+            return self._hold_sp(now, pos)
+        # search: look at the viewpoint's direction for a moment, then report and ask for the next one
+        if self.look_until is None:
+            self.look_until = now + self.cfg.look_time
+            self.hold_point = np.array([pos[0], pos[1], self.cfg.cruise_z])
+            if self.goal_look_at is not None:
+                self.hold_yaw = math.atan2(self.goal_look_at[1] - pos[1], self.goal_look_at[0] - pos[0])
+            elif self.goal_yaw is not None:
+                self.hold_yaw = self.goal_yaw
+        if now >= self.look_until:
+            self.cand_gen.feedback(self.candidate, self.wm, "arrived")
+            self._event(f"viewpoint {self.candidate.kind} reached")
+            self.candidate, self.goal, self.path, self.look_until = None, None, None, None
+        return self._hold_sp(now, pos)
+
+    def _leg_failed(self, now, pos, why: str) -> VelocitySetpoint:
+        self._event(f"{why}: giving up on the goal")
+        if self.behaviour == "search" and self.candidate is not None:
+            self.cand_gen.feedback(self.candidate, self.wm, "unreachable")
+            self.candidate, self.goal, self.path = None, None, None
+            return self._hold_sp(now, pos)
+        self._enter_hold(why)
+        self.goal, self.path = None, None
+        return self._hold_sp(now, pos)
+
+    def _current_subgoal(self, pos: np.ndarray) -> np.ndarray:
+        z = self.cfg.cruise_z if self.goal is None else float(self.goal[2])
+        path = self.path
+        if path is None or len(path) < 2:
+            g = self.goal[:2] - pos[:2]
+            d = float(np.linalg.norm(g))
+            xy = pos[:2] + g * min(1.0, self.cfg.subgoal_dist / max(d, 1e-6))
+            return np.array([xy[0], xy[1], z])
+        # closest point on the path, then walk subgoal_dist further along it
+        seg = np.diff(path, axis=0)
+        L = np.maximum(np.linalg.norm(seg, axis=1), 1e-9)
+        t = np.clip(np.einsum("ij,ij->i", pos[None, :2] - path[:-1], seg) / L ** 2, 0, 1)
+        proj = path[:-1] + seg * t[:, None]
+        k = int(np.argmin(np.linalg.norm(proj - pos[None, :2], axis=1)))
+        s = float(t[k] * L[k]) + self.cfg.subgoal_dist
+        cum = np.concatenate([[0.0], np.cumsum(L[k:])])
+        j = int(np.searchsorted(cum, s, side="right")) - 1
+        if j >= len(L) - k:
+            xy = path[-1]
+        else:
+            frac = (s - cum[j]) / L[k + j]
+            xy = path[k + j] + seg[k + j] * frac
+        return np.array([xy[0], xy[1], z])
+
+    # ------------------------------------------------------------------ planning (slow)
+    def plan(self, now: float):
+        t0 = time.perf_counter()
+        with self.lock:
+            st, behaviour = self.state, self.behaviour
+            if st is None or behaviour == "hold":
+                return
+            pos, yaw = np.asarray(st.position, dtype=float), st.yaw
+            occ = self.wm.occ
+            free = occ.traversable(unknown_is_free=True).copy()
+            spec = occ.spec
+            need_candidate = behaviour == "search" and self.candidate is None and self.look_until is None
+        if need_candidate:
+            with self.lock:
+                cands, _ = self.cand_gen.generate(self.wm, pos, yaw, self.rng)
+            cands = [c for c in cands if c.kind != "fallback"] or cands
+            self.n_candidates = len(cands)
+            if not cands:
+                with self.lock:
+                    self._enter_hold("search: no candidates left")
+                return
+            idx = self.planner.select(PlannerContext(now, pos, yaw, cands, self.wm))
+            cd = cands[idx]
+            with self.lock:
+                if self.behaviour != "search":
+                    return
+                self.candidate = cd
+                self.goal = np.array([cd.position[0], cd.position[1], self.cfg.cruise_z])
+                self.goal_yaw = cd.yaw
+                self.goal_look_at = None if cd.look_at is None else np.asarray(cd.look_at, dtype=float)
+                self.leg_start = self.clock()
+                self._event(f"search: {cd.kind} viewpoint at ({cd.position[0]:.1f}, {cd.position[1]:.1f}), "
+                            f"{len(cands)} candidates")
+        with self.lock:
+            goal = None if self.goal is None else self.goal.copy()
+        if goal is None:
+            return
+        path = None
+        start = nearest_free_cell(free, spec.world_to_cell(pos[:2]), 8)
+        target = nearest_free_cell(free, spec.world_to_cell(goal[:2]), 10)
+        if start is not None and target is not None:
+            cells = DistanceField(free, spec, start).path_to(target)
+            if cells is not None and len(cells) >= 2:
+                pts = spec.cell_to_world(np.asarray(cells))
+                pts[0] = pos[:2]
+                pts[-1] = goal[:2]
+                path = shortcut_path(free, spec, pts)
+        with self.lock:
+            if self.goal is not None and np.allclose(self.goal, goal):
+                self.path = path
+            self.last_plan_ms = 1000 * (time.perf_counter() - t0)
+
+    # ------------------------------------------------------------------ status
+    def _event(self, text: str):
+        self.events.append({"t": time.time(), "text": text})
+
+    def status(self) -> dict:
+        with self.lock:
+            st = self.state
+            r = lambda a: None if a is None else [round(float(x), 3) for x in np.asarray(a).reshape(-1)]  # noqa: E731
+            path = None if self.path is None else [r(p) for p in self.path[:: max(1, len(self.path) // 60)]]
+            return {
+                "behaviour": self.behaviour, "avoidance": self.avoidance_id, "avoidance_path": self.avoidance_path,
+                "avoidance_error": self.avoidance_error, "loading": self.loading,
+                "position": r(st.position) if st else None, "yaw": None if st is None else float(st.yaw),
+                "goal": r(self.goal), "subgoal": r(self.subgoal), "hold_point": r(self.hold_point),
+                "path": path, "candidate_kind": None if self.candidate is None else self.candidate.kind,
+                "n_candidates": self.n_candidates, "v_cmd": r(self.last_v), "action": r(self.last_action),
+                "known_area_m2": round(float(self.wm.occ.known_area()), 1), "plan_ms": round(self.last_plan_ms, 1),
+                "events": list(self.events)[-25:],
+            }
+
+    def map_grid(self, factor: int = 2) -> dict:
+        """Occupancy for display: int8 grid (-1 unknown, 0 free, 100 occupied), row-major over (ix, iy)
+        coarsened by `factor` (max-pooled occupancy)."""
+        with self.lock:
+            occ = self.wm.occ
+            s = occ.state()
+            spec = occ.spec
+        nx, ny = s.shape[0] // factor, s.shape[1] // factor
+        s = s[:nx * factor, :ny * factor].reshape(nx, factor, ny, factor)
+        occupied = (s == occ.OCCUPIED).any(axis=(1, 3))
+        free = (s == occ.FREE).any(axis=(1, 3))
+        g = np.full((nx, ny), -1, dtype=np.int8)
+        g[free] = 0
+        g[occupied] = 100
+        x0, y0 = spec.extent[0], spec.extent[1]
+        return {"origin": [float(x0), float(y0)], "resolution": spec.resolution * factor, "shape": [nx, ny],
+                "data": g}

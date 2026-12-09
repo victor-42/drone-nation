@@ -1,0 +1,109 @@
+"""Simulated depth sensor node (simulator side, NOT part of the deployable autonomy).
+
+Receives the vehicle's ground-truth pose from the Isaac simulator (UDP JSON, dn_demo.session.GT_PORTS[0]),
+ray-casts the Tier-1 depth-camera model in the current scene (regenerated from the session's seed/split)
+and publishes the cloud in the PX4 local frame on /dn/sensor/depth (sensor_msgs/PointCloud2, layout in
+dn_demo.sensing) at 20 Hz. On hardware a real depth camera driver replaces this node.
+
+    python -m dn_ros.nodes.sim_depth_node
+"""
+from __future__ import annotations
+
+import json
+import socket
+
+import numpy as np
+
+try:
+    import rclpy
+    from rclpy.node import Node
+    from sensor_msgs.msg import PointCloud2, PointField
+except ImportError as err:  # pragma: no cover
+    raise ImportError("dn_ros.nodes.sim_depth_node needs rclpy") from err
+
+from dn_demo.autonomy import body_rotation
+from dn_demo.sensing import FIELDS, POINT_STEP, pack_depth, shift_depth, tier1_depth_camera_config
+from dn_demo.session import GT_PORTS, read_session
+from dn_sim.scenes.indoor import IndoorSceneGenerator
+from dn_sim.sensors.depth import DepthCamera
+
+
+class SimDepthNode(Node):
+    def __init__(self):
+        super().__init__("dn_sim_depth")
+        self.declare_parameter("rate_hz", 20.0)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", GT_PORTS[0]))
+        self.sock.setblocking(False)
+        self.cam = DepthCamera(tier1_depth_camera_config())
+        self.rng = np.random.default_rng(0)
+        self.session = None
+        self.scene = None
+        self.offset = None
+        self.gt = None
+        self.n_pub = 0
+        self.pub = self.create_publisher(PointCloud2, "/dn/sensor/depth", 5)
+        self.create_timer(1.0 / float(self.get_parameter("rate_hz").value), self._tick)
+        self.create_timer(1.0, self._check_session)
+        self.create_timer(10.0, lambda: self.get_logger().info(
+            f"session={self.session} published={self.n_pub} gt={'yes' if self.gt else 'no'}"))
+
+    def _check_session(self):
+        info = read_session()
+        if not info or not info.get("ready") or info.get("session") == self.session:
+            return
+        self.scene = IndoorSceneGenerator().generate(int(info["seed"]), info.get("split"))
+        self.offset = np.asarray(info["spawn"], dtype=float)
+        self.session = info["session"]
+        self.get_logger().info(f"scene seed={info['seed']} split={info.get('split')} origin={self.offset.tolist()}")
+
+    def _drain(self):
+        while True:
+            try:
+                data = self.sock.recv(4096)
+            except BlockingIOError:
+                return
+            try:
+                self.gt = json.loads(data)
+            except ValueError:
+                pass
+
+    def _tick(self):
+        self._drain()
+        if self.scene is None or self.gt is None or self.gt.get("s") != self.session:
+            return
+        p = np.asarray(self.gt["p"], dtype=float)
+        rot = body_rotation(self.gt["q"])
+        yaw = float(np.arctan2(rot[1, 0], rot[0, 0]))
+        now = self.get_clock().now()
+        d = self.cam.capture(self.scene, p, yaw, stamp=now.nanoseconds * 1e-9, rng=self.rng, body_rot=rot)
+        d = shift_depth(d, self.offset)
+        msg = PointCloud2()
+        msg.header.stamp = now.to_msg()
+        msg.header.frame_id = "dn_local"
+        msg.height, msg.width = 1, len(d.points)
+        msg.fields = [PointField(name=n, offset=4 * i, datatype=PointField.FLOAT32, count=1)
+                      for i, n in enumerate(FIELDS)]
+        msg.is_bigendian, msg.point_step = False, POINT_STEP
+        msg.row_step = POINT_STEP * len(d.points)
+        msg.data = pack_depth(d)
+        msg.is_dense = True
+        self.pub.publish(msg)
+        self.n_pub += 1
+
+
+def main():  # pragma: no cover
+    rclpy.init()
+    node = SimDepthNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()

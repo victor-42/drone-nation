@@ -1,0 +1,216 @@
+"""One-command demo launcher: XRCE-DDS agent, Isaac Sim + Pegasus + PX4 SITL (GUI), the ROS 2 nodes
+(PX4 bridge, autonomy, simulated depth sensor) and the web GCS - with scene restarts from the UI and a
+clean shutdown (Ctrl-C, the UI's "Stop demo" button, or SIGTERM).
+
+    tools/demo.sh [--seed 3 | --random [--split val]] [--port 8080] [--host 127.0.0.1]
+
+Run with the demo python ($DN_PY from tools/demo_env.sh: ROS 2 Humble + px4_msgs sourced).
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+
+from dn_demo.session import choose_scene, demo_dir, read_session, write_session
+from dn_demo.supervisor import ProcSpec, Supervisor
+
+REPO = Path(__file__).resolve().parent.parent
+ROS_VARS = ("PYTHONPATH", "AMENT_PREFIX_PATH", "ROS_DISTRO", "COLCON_PREFIX_PATH", "CMAKE_PREFIX_PATH",
+            "ROS_VERSION", "ROS_PYTHON_VERSION", "VIRTUAL_ENV")
+
+
+def udp_port_free(port: int, host: str = "0.0.0.0") -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def isaac_env() -> dict:
+    """Environment for Isaac Sim: no ROS (Isaac's own ROS 2 bridge must not pick up the system Humble)."""
+    env = {k: v for k, v in os.environ.items() if k not in ROS_VARS}
+    ld = [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p and "/opt/ros" not in p and "ros_ws" not in p]
+    env["LD_LIBRARY_PATH"] = ":".join(ld)
+    env.setdefault("DISPLAY", ":1")
+    env.setdefault("XAUTHORITY", f"/run/user/{os.getuid()}/gdm/Xauthority")
+    return env
+
+
+class Launcher:
+    def __init__(self, args):
+        self.args = args
+        self.sup = Supervisor(demo_dir() / "logs")
+        self.py = sys.executable
+        self.isaac_py = os.environ.get("ISAACSIM_PYTHON", "")
+        self.state = "starting"
+        self.scene_req: tuple[int, str] | None = None
+        self.message = ""
+        self.lock = threading.Lock()
+        self.shutdown_requested = threading.Event()
+        self.server = None
+
+    # ------------------------------------------------------------------ specs
+    def spec(self, name: str, seed: int | None = None, split: str | None = None) -> ProcSpec:
+        env = dict(os.environ)
+        if name == "xrce":
+            return ProcSpec("xrce", ["MicroXRCEAgent", "udp4", "-p", "8888"], env=env, stop_signal=signal.SIGTERM,
+                            stop_timeout=3)
+        if name == "sim":
+            cmd = [self.isaac_py, "-m", "dn_demo.sim_app", "--seed", str(seed), "--camera", self.args.camera,
+                   "--rtf", str(self.args.rtf), "--render-hz", str(self.args.render_hz)]
+            if split:
+                cmd += ["--split", split]
+            if self.args.headless:
+                cmd.append("--headless")
+            return ProcSpec("sim", cmd, env=isaac_env(), cwd=str(REPO), stop_timeout=25)
+        node = {"bridge": "px4_bridge_node", "autonomy": "autonomy_node", "depth": "sim_depth_node"}[name]
+        cmd = [self.py, "-m", f"dn_ros.nodes.{node}"]
+        if name == "autonomy" and self.args.avoidance != "vfh":
+            cmd += ["--ros-args", "-p", f"avoidance:={self.args.avoidance}"]
+        return ProcSpec(name, cmd, env=env, cwd=str(REPO), stop_timeout=5)
+
+    # ------------------------------------------------------------------ lifecycle
+    def start(self, seed: int, split: str | None):
+        if udp_port_free(8888):
+            self.sup.start(self.spec("xrce"))
+        else:
+            self.message = "udp 8888 busy: using the XRCE-DDS agent that is already running"
+            print(f"[launch] {self.message}", flush=True)
+        self._start_scene(seed, split)
+
+    def _start_scene(self, seed: int, split: str | None):
+        self.state = "sim starting"
+        self.scene_req = (seed, split)
+        old = read_session()
+        if old and old.get("ready"):          # nobody may use the previous scene's origin any more
+            write_session({**old, "ready": False, "superseded": True})
+        if not self.args.no_sim:
+            self.sup.start(self.spec("sim", seed, split))
+        for n in ("bridge", "depth", "autonomy"):
+            self.sup.start(self.spec(n))
+        threading.Thread(target=self._wait_ready, args=(seed,), daemon=True).start()
+
+    def _wait_ready(self, seed: int, timeout: float = 600.0):
+        t0 = time.time()
+        while time.time() - t0 < timeout and not self.shutdown_requested.is_set():
+            info = read_session()
+            if info and info.get("seed") == seed and info.get("ready") and info.get("started", 0) >= t0 - 5:
+                self.state = "running"
+                print(f"[launch] simulator ready (seed {seed}) after {time.time() - t0:.0f} s", flush=True)
+                return
+            if not self.args.no_sim and not self.sup.running("sim"):
+                self.state = "sim crashed"
+                print("[launch] simulator exited during start-up, see logs/sim.log", flush=True)
+                return
+            time.sleep(1.0)
+
+    def request_scene(self, seed: int | None, split: str | None) -> dict:
+        with self.lock:
+            if self.state in ("restarting", "stopping"):
+                return {"ok": False, "error": f"busy ({self.state})"}
+            seed, split = choose_scene(seed, split)
+            self.state = "restarting"
+        threading.Thread(target=self._restart, args=(seed, split), daemon=True).start()
+        return {"ok": True, "seed": seed, "split": split}
+
+    def _restart(self, seed: int, split: str):
+        print(f"[launch] scene change -> seed {seed} ({split})", flush=True)
+        for n in ("autonomy", "depth", "bridge", "sim"):
+            self.sup.stop(n)
+        self._start_scene(seed, split)
+
+    def restart_node(self, name: str) -> dict:
+        """Restart one ROS 2 node (e.g. after editing its code) without touching the simulator."""
+        if name not in ("bridge", "autonomy", "depth"):
+            return {"ok": False, "error": f"cannot restart {name!r} alone (use the scene restart for the sim)"}
+        threading.Thread(target=self.sup.restart, args=(self.spec(name),), daemon=True).start()
+        return {"ok": True}
+
+    def request_shutdown(self):
+        self.shutdown_requested.set()
+        if self.server is not None:
+            self.server.should_exit = True
+
+    def stop_all(self):
+        self.state = "stopping"
+        for n in ("autonomy", "depth", "bridge", "sim", "xrce"):
+            self.sup.stop(n)
+        self.state = "stopped"
+
+    def status(self) -> dict:
+        return {"state": self.state, "scene_request": self.scene_req, "message": self.message,
+                "procs": self.sup.status()}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--seed", type=int, default=None, help="scene seed (default 3; see --random)")
+    ap.add_argument("--split", default=None, help="train | val | test (with --random: draw from this split)")
+    ap.add_argument("--random", action="store_true", help="random scene")
+    ap.add_argument("--host", default="127.0.0.1", help="web UI bind address (Tailscale IP for the laptop)")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--avoidance", default="vfh", help="initial avoidance layer (vfh | straight_shield | none | policy:<ref>)")
+    ap.add_argument("--camera", choices=["follow", "top", "free"], default="follow")
+    ap.add_argument("--rtf", type=float, default=1.0, help="max real-time factor of the sim (0 = unlimited)")
+    ap.add_argument("--render-hz", type=float, default=30.0, help="Isaac viewport frames per simulated second")
+    ap.add_argument("--headless", action="store_true", help="no Isaac GUI (web UI only)")
+    ap.add_argument("--no-sim", action="store_true", help="do not start Isaac (attach to a running one)")
+    ap.add_argument("--no-profile", action="store_true", help="do not write the indoor parameter profile on connect")
+    ap.add_argument("--gcs-url", default="udpout:127.0.0.1:18570",
+                    help="MAVLink GCS link of PX4 instance 0 (pymavlink URL)")
+    ap.add_argument("--no-gcs", action="store_true", help="do not open the MAVLink GCS link (e.g. QGC owns 14550)")
+    args = ap.parse_args(argv)
+    seed, split = choose_scene(None if args.random else (3 if args.seed is None else args.seed), args.split)
+
+    import uvicorn
+
+    from dn_demo.web.server import DemoContext, GroundTruthReceiver, create_app
+
+    lc = Launcher(args)
+    gcs = None
+    stop = threading.Event()
+    if not args.no_gcs:
+        from dn_demo.gcs_link import INDOOR_PROFILE, GcsLink
+        gcs = GcsLink(args.gcs_url, auto_profile=None if args.no_profile else INDOOR_PROFILE)
+        threading.Thread(target=gcs.run, args=(stop,), daemon=True).start()
+    autonomy = None
+    try:
+        from dn_demo.ros_client import AutonomyClient
+        autonomy = AutonomyClient()
+    except ImportError as err:
+        print(f"[launch] autonomy console disabled (no ROS 2 python: {err})", flush=True)
+    ctx = DemoContext(gcs=gcs, autonomy=autonomy, launcher=lc, gt=GroundTruthReceiver())
+    lc.start(seed, split)
+    server = uvicorn.Server(uvicorn.Config(create_app(ctx), host=args.host, port=args.port, log_level="warning"))
+    lc.server = server
+
+    def _term(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _term)
+    print(f"[launch] scene seed {seed} ({split}); web GCS on http://{args.host}:{args.port}  (Ctrl-C to stop)",
+          flush=True)
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        print("[launch] shutting down ...", flush=True)
+        stop.set()
+        lc.stop_all()
+        if autonomy is not None:
+            autonomy.close()
+        print("[launch] all processes stopped", flush=True)
+
+
+if __name__ == "__main__":
+    main()
