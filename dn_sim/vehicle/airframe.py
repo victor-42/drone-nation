@@ -187,7 +187,11 @@ def aos7_gains() -> PX4Gains:
 
 
 # filled in by the tuning (ADR 0009); keep in sync with 22002_dn_aos7 (tests/test_px4_airframe.py)
-AOS7_GAINS: dict = {}
+AOS7_GAINS: dict = {
+    "rate_rp_p": 0.03, "rate_rp_i": 0.04, "rate_rp_d": 0.001,
+    "att_roll_p": 7.0, "att_pitch_p": 7.0,
+    "tilt_max_deg": 35.0, "vel_xy_max": 3.0, "vel_z_max_up": 1.0, "vel_z_max_down": 1.0,
+}
 
 
 @dataclass
