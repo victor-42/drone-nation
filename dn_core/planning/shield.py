@@ -23,7 +23,8 @@ from dn_core.interfaces import RangeMap
 
 @dataclass
 class ShieldConfig:
-    d_safe: float = 0.6          # m between drone centre and obstacle surface (radius + margin)
+    d_safe: float = 0.45         # m between drone centre and obstacle surface (X500 radius 0.38 + margin);
+                                 # must stay <= the planner inflation radius, or planned corridors are infeasible
     gamma: float = 1.5           # 1/s barrier rate
     max_constraints: int = 24    # closest bins only
     max_abs_elevation_deg: float = 16.0   # only near-horizontal bins constrain horizontal motion
@@ -115,8 +116,12 @@ def shield_velocity(v_des_heading: np.ndarray, rm: RangeMap, cfg: ShieldConfig |
     violation = float(np.max(A @ v - b)) if len(A) else 0.0
     feasible = violation <= cfg.infeasible_tol
     if not feasible:
-        # e.g. a gap narrower than 2*d_safe: no velocity satisfies all barriers -> brake, never fail open.
-        # Allow only motion that increases every violated distance (here: none) -> stop.
-        v = np.zeros(3)
+        # Already inside the margin on opposite sides (gap narrower than 2*d_safe): relax the violated
+        # barriers to "do not approach" (b >= 0). Motion along the corridor stays possible, approaching
+        # any obstacle does not. Only if even that fails, stop (never fail open).
+        b_relaxed = np.concatenate([np.maximum(b_obs, 0.0), b_box])
+        v = hildreth_qp(v_des, A, b_relaxed, cfg.iters, cfg.tol)
+        if len(A) and float(np.max(A @ v - b_relaxed)) > cfg.infeasible_tol:
+            v = np.zeros(3)
     n_active = int((A_obs @ v >= b_obs - 1e-3).sum()) if len(A_obs) else 0
     return ShieldResult(v, bool(np.linalg.norm(v - v_ref) > cfg.intervention_eps), n_active, rmin, feasible)

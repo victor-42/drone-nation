@@ -1,7 +1,7 @@
 """Versioned observation / action schemas (lesson §5: changing semantics breaks checkpoints).
 
 A checkpoint stores the schema it was trained with (`as_dict()` + `fingerprint()`);
-loading into a different schema fails loudly (dn_learning.checkpoint).
+loading into a different schema fails loudly (dn_learning.infra.load_checkpoint).
 Every producer of policy inputs (Isaac Lab task, CPU stand-in env, ROS node on
 the drone) builds the observation from the *same* spec object.
 """

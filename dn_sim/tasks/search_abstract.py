@@ -61,6 +61,9 @@ class SearchEnvConfig:
     sense_dt: float = 0.25                 # s between sensor frames
     time_budget: float = 300.0             # s
     max_leg_time: float = 12.0             # s; replanning period
+    # Reachability is decided on the ground-truth flight map (a real drone only learns it by trying).
+    # Charge a realistic discovery cost so the planner does not learn true reachability for free.
+    unreachable_penalty_s: float = 4.0
     max_decisions: int = 300
     replan_on_new_hypothesis: bool = True
     found_match_radius: float = 0.7
@@ -236,12 +239,12 @@ class AbstractSearchEnv:
         start = nearest_free_cell(free, spec.world_to_cell(self.position[:2]), 10)
         target = nearest_free_cell(free, spec.world_to_cell(goal.position[:2]), 15)
         if start is None or target is None:
-            self._tick()                  # replanning is not free
+            self._penalty_ticks()
             return "unreachable"
         field_ = DistanceField(free, spec, start)
         cells = field_.path_to(target)
         if cells is None:
-            self._tick()
+            self._penalty_ticks()
             return "unreachable"
         pts = spec.cell_to_world(cells)
         pts[0] = self.position[:2]
@@ -308,6 +311,10 @@ class AbstractSearchEnv:
             self.yaw = float(wrap_to_pi(self.yaw + np.clip(d, -max_step, max_step)))
             self._tick()
 
+    def _penalty_ticks(self):
+        for _ in range(max(1, int(round(self.cfg.unreachable_penalty_s / self.cfg.sense_dt)))):
+            self._tick()
+
     def _tick(self):
         c = self.cfg
         self.time += c.sense_dt
@@ -327,17 +334,15 @@ class AbstractSearchEnv:
 
     def _score_confirmation(self, hid: int):
         h = self.wm.belief.hypotheses[hid]
-        best, best_d = None, self.cfg.found_match_radius
-        for o in self.scene.objects:
-            d = float(np.linalg.norm(o.position - h.position))
-            if d < best_d:
-                best, best_d = o.id, d
-        if best is None:
-            self.false_confirms += 1
-        elif best in self.found:
+        r = self.cfg.found_match_radius
+        dists = {o.id: float(np.linalg.norm(o.position - h.position)) for o in self.scene.objects}
+        unfound = [(d, oid) for oid, d in dists.items() if d < r and oid not in self.found]
+        if unfound:
+            self.found[min(unfound)[1]] = self.time
+        elif any(d < r for d in dists.values()):
             self.duplicate_confirms += 1      # second hypothesis of an already found object: neutral
         else:
-            self.found[best] = self.time
+            self.false_confirms += 1
 
 
 def run_episode(env: AbstractSearchEnv, planner, seed: int) -> dict:

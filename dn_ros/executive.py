@@ -140,8 +140,9 @@ class MissionExecutive:
                 cmd.stream = False
                 return cmd
         elif self.mode == Mode.ARMING:
-            if not est_ok:
-                self._set(Mode.IDLE, now, "estimate lost before arming")
+            if not est_ok or not offboard:
+                # never arm unless PX4 is (still) in offboard: otherwise it would arm in the pilot's mode
+                self._set(Mode.IDLE, now, "estimate lost or offboard left before arming")
                 cmd.stream = False
                 return cmd
             cmd.request_arm = True

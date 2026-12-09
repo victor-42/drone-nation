@@ -86,8 +86,8 @@ class CoverageMap:
         oin = occ_spec.in_bounds(oij)
         oc = occ_spec.clip(oij)
         solid = occ_blocked[oc[..., 0], oc[..., 1]] | ~oin
-        blocked_before = np.cumsum(solid, axis=-1) > 0
-        visible = ~blocked_before
+        # the first blocked sample is still visible (that is the surface the camera sees)
+        visible = (np.cumsum(solid, axis=-1) - solid) == 0
         cij = self.spec.world_to_cell(pts)
         cin = self.spec.in_bounds(cij) & visible
         weight = (~self.seen).astype(float) if unseen_weight is None else unseen_weight

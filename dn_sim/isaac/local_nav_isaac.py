@@ -23,7 +23,7 @@ What this module has to add inside Isaac Lab (phase 0/1 work items):
      task (phase 0 gate).
 
 Keeping the scaffold importable without Isaac lets the CI check that its config
-stays in sync with the CPU task (tests/test_isaac_scaffold.py).
+stays in sync with the CPU task (tests/test_ros_isaac.py::test_isaac_scaffold_config_consistent).
 """
 from __future__ import annotations
 

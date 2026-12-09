@@ -139,9 +139,26 @@ def _rm_two_walls(left, right, spec=None):
     return RangeMap(0.0, ranges, valid, np.array(spec.az_edges()), np.array(spec.el_edges()), spec.max_range)
 
 
-def test_shield_fails_closed_in_too_narrow_gap():
+def test_shield_narrow_gap_allows_motion_along_but_never_towards_walls():
+    """Inside the margin on both sides: barriers relax to 'do not approach' instead of a permanent stop."""
+    spec = RangeMapSpec()
     r = shield_velocity(np.array([1.5, 0.0, 0.0]), _rm_two_walls(0.45, 0.45), ShieldConfig(d_safe=0.6))
-    assert not r.feasible and np.allclose(r.velocity, 0)
+    assert not r.feasible
+    assert r.velocity[0] > 1.0                                  # keeps moving along the corridor
+    az_c = 0.5 * (np.array(spec.az_edges()[:-1]) + np.array(spec.az_edges()[1:]))
+    for target in (math.pi / 2, -math.pi / 2):
+        a = az_c[int(np.argmin(np.abs(az_c - target)))]
+        towards = r.velocity[0] * math.cos(a) + r.velocity[1] * math.sin(a)
+        assert towards <= 0.05                                  # never closes in on either wall
+
+
+def test_shield_stops_when_every_direction_is_blocked():
+    spec = RangeMapSpec()
+    ranges = np.full((spec.n_el, spec.n_az), 0.3, dtype=np.float32)
+    valid = np.ones_like(ranges, dtype=bool)
+    rm = RangeMap(0.0, ranges, valid, np.array(spec.az_edges()), np.array(spec.el_edges()), spec.max_range)
+    r = shield_velocity(np.array([1.5, 0.5, 0.0]), rm, ShieldConfig(d_safe=0.6))
+    assert np.linalg.norm(r.velocity[:2]) < 0.1
 
 
 def test_shield_ignores_floor_returns():

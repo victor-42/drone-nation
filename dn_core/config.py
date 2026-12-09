@@ -5,7 +5,7 @@ checkpoints, and a resume restores *everything* from it. Plain YAML +
 dataclasses, no Hydra dependency (can be added later without changing callers).
 
 Usage:
-    cfg = load_config(SearchEnvConfig, "configs/tasks/search_abstract.yaml",
+    cfg = load_config(SearchEnvConfig, None,
                       overrides=["scene.num_objects=4", "sensor.max_range=6"])
     save_config(cfg, run_dir / "config.yaml")
 """
@@ -33,7 +33,7 @@ def repo_path(*parts: str) -> Path:
 
 
 def env_path(var: str, default: str | None = None) -> Path:
-    """Resolve an external asset location from an environment variable (e.g. DN_ISAAC_ASSETS)."""
+    """Resolve an external asset location from an environment variable (e.g. DN_ASSET_ROOT)."""
     value = os.environ.get(var, default)
     if value is None:
         raise KeyError(f"environment variable {var} is not set (see docs/SETUP.md)")

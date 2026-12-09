@@ -346,7 +346,10 @@ class LocalNavEnv:
         dist_goal = (self.goal - pos).norm(dim=1)
         reached = dist_goal < c.reach_radius
         r = c.reward
-        reward = r.progress * (self.prev_ctg - ctg).clamp(-1.0, 1.0)
+        progress = (self.prev_ctg - ctg).clamp(-1.0, 1.0)
+        # no progress credit while inside an obstacle (soft stage): cutting through walls must not pay
+        progress = torch.where(penetration > 0, progress.clamp(max=0.0), progress)
+        reward = r.progress * progress
         reward = reward + r.reach * reached.float()
         reward = reward + r.clearance * (r.clearance_target - clear).clamp(min=0.0, max=1.0)
         reward = reward + r.actor_clearance * (r.actor_clearance_target - actor_d).clamp(min=0.0, max=1.0)
@@ -455,9 +458,10 @@ class LocalNavEnv:
             hist = self.range_hist[ids]
             self.range_hist[ids] = torch.cat([rm[:, None], hist[:, :-1]], dim=1)
 
-    def _clear_memory(self, ids, pos, quat, dist, valid_ray, tol: float = 0.2, cone_deg: float = 2.5):
-        """Drop memory points that the new frame sees through (same rule as LocalObstacleMemory._clear:
-        a valid ray within `cone_deg` of the point's bearing measured clearly beyond it)."""
+    def _clear_memory(self, ids, pos, quat, dist, valid_ray, tol: float = 0.2):
+        """Drop memory points that the new frame sees through: the nearest (valid) ray, within half a ray
+        spacing of the point's bearing, measured clearly beyond it. (The real camera is dense, so its
+        LocalObstacleMemory uses a fixed small cone; here the cone is the sparse sim ray spacing.)"""
         c = self.cfg.camera
         P = self.mem_pts[ids].reshape(len(ids), -1, 3)
         rel = P - pos[:, None, :]
@@ -475,8 +479,9 @@ class LocalNavEnv:
         ie = torch.round((hv - el) / (2 * hv) * (c.n_el - 1)).long()
         inside = (cx > 0) & (ia >= 0) & (ia < c.n_az) & (ie >= 0) & (ie < c.n_el)
         ray = ie.clamp(0, c.n_el - 1) * c.n_az + ia.clamp(0, c.n_az - 1)
-        cone = math.radians(cone_deg)
-        close = ((az - self.cam_az[ray]).abs() <= cone) & ((el - self.cam_el[ray]).abs() <= cone)
+        half_az = 2 * ha / max(1, c.n_az - 1) / 2 + 1e-6
+        half_el = 2 * hv / max(1, c.n_el - 1) / 2 + 1e-6
+        close = ((az - self.cam_az[ray]).abs() <= half_az) & ((el - self.cam_el[ray]).abs() <= half_el)
         ray_d = torch.gather(dist, 1, ray)
         ray_ok = torch.gather(valid_ray, 1, ray)
         see_through = inside & close & ray_ok & (ray_d > r + tol)

@@ -30,16 +30,17 @@ dn_learning/    actor-critic + attention scorer, recurrent asymmetric PPO, BC/DA
                 run logging, collapse guard, ONNX export, eval scripts
 dn_ros/         PX4 frame conversions, offboard mission executive (failsafes), ROS 2 bridge node (draft)
 tools/          physics sanity suite, baseline evaluation with confidence intervals
-configs/        YAML configs (train/, tasks/, vehicle/)
-tests/          pytest suite (CPU only, ~5 min)
+configs/        YAML configs (train/)
+tests/          pytest suite (CPU only, ~2 min on 4 cores)
 docker/         pinned images (CPU CI image; Isaac/Pegasus/PX4 image draft)
 ```
 
 ## Quick start (CPU)
 
 ```bash
-uv venv --python 3.11 .venv && uv pip install --python .venv/bin/python -e ".[learning,dev]"
-uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cpu
+uv venv --python 3.11 .venv
+uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cpu   # CPU torch first
+uv pip install --python .venv/bin/python -e ".[learning,dev,export]"
 
 .venv/bin/python -m pytest                                   # full suite
 .venv/bin/python -m tools.physics_sanity                     # lesson #2: physics before training

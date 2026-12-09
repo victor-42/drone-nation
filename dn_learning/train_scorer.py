@@ -6,7 +6,7 @@ Pipeline (CPU, abstract env):
   2. train     - masked cross-entropy over candidates (+ optional value regression later);
   3. evaluate  - wrap the model as a `Planner` and run the same baseline harness.
 
-    python -m dn_learning.train_scorer --episodes 40 --epochs 30 --teacher classical
+    python -m dn_learning.train_scorer train_episodes=40 epochs=30 teacher=classical
 
 PPO with expert-guided dense reward (HEADER) comes after this gate, once the
 student matches the teacher on held-out layouts.

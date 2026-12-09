@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 
 import numpy as np
 import torch
 
-from dn_core.config import load_config
+from dn_core.config import apply_overrides, from_dict, load_config
 from dn_core.interfaces import RangeMap
 from dn_core.planning.local_baselines import straight_with_shield, vfh_plus
 from dn_core.schemas import local_nav_schema_from_dict
@@ -54,7 +55,7 @@ class _Quota:
 
 def evaluate_policy(env: LocalNavEnv, policy: LocalNavActorCritic, episodes: int, max_steps: int = 100000) -> dict:
     col = Collector(env, policy)
-    q = _Quota(env.n, max(1, episodes // env.n))
+    q = _Quota(env.n, max(1, math.ceil(episodes / env.n)))
     for _ in range(max_steps):
         _, _, _, _, done, extras = col.step(deterministic=True)
         q.add(extras, done)
@@ -82,7 +83,7 @@ def baseline_action(env: LocalNavEnv, obs: torch.Tensor, kind: str) -> torch.Ten
 
 def evaluate_baseline(env: LocalNavEnv, kind: str, episodes: int, max_steps: int = 100000) -> dict:
     obs = env.reset_all()
-    q = _Quota(env.n, max(1, episodes // env.n))
+    q = _Quota(env.n, max(1, math.ceil(episodes / env.n)))
     for _ in range(max_steps):
         obs, _, done, extras = env.step(baseline_action(env, obs["policy"], kind))
         q.add(extras, done)
@@ -112,7 +113,13 @@ def main(argv=None):
     ap.add_argument("--config", default=None)
     ap.add_argument("overrides", nargs="*")
     args = ap.parse_args(argv)
-    cfg = load_config(LocalNavConfig, args.config, args.overrides)
+    if args.checkpoint and args.config is None:
+        # evaluate in the env the policy was trained for (saved run config), then apply CLI overrides
+        blob = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+        env_dict = dict(((blob.get("config") or {}).get("env")) or {})
+        cfg = from_dict(LocalNavConfig, apply_overrides(env_dict, args.overrides))
+    else:
+        cfg = load_config(LocalNavConfig, args.config, args.overrides)
     cfg.split = args.split
     cfg.collision_mode = "hard"
     env = LocalNavEnv(cfg)

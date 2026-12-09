@@ -7,7 +7,7 @@
 curl -LsSf https://astral.sh/uv/install.sh | sh
 uv venv --python 3.11 .venv
 uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cpu
-uv pip install --python .venv/bin/python -e ".[learning,dev]" onnx onnxruntime
+uv pip install --python .venv/bin/python -e ".[learning,dev,export]"
 .venv/bin/python -m pytest
 ```
 
@@ -16,8 +16,10 @@ Environment variables (no machine-specific paths in code):
 | Variable        | Meaning                                              | Default            |
 |-----------------|------------------------------------------------------|--------------------|
 | `DN_RUNS_DIR`   | where runs, checkpoints and `index.jsonl` go         | `<repo>/runs`      |
-| `DN_ASSET_ROOT` | furniture / teddy-bear meshes for Isaac scenes       | unset (cuboids)    |
-| `PX4_ROOT`      | PX4-Autopilot checkout for SITL                      | unset              |
+| `DN_ASSET_ROOT` | furniture / teddy-bear meshes for Isaac scenes (reserved, not read yet) | unset (cuboids) |
+| `PX4_ROOT`      | PX4-Autopilot checkout for SITL (reserved, not read yet) | unset |
+
+CPU Docker image: `docker build -f docker/Dockerfile.cpu -t dn-cpu .` (context = repo root).
 
 ## GPU machine (Tier 1 / Tier 2) — not set up yet
 

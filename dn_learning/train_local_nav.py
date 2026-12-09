@@ -1,7 +1,7 @@
 """Train the local-nav policy with recurrent asymmetric PPO on the torch stand-in env.
 
     python -m dn_learning.train_local_nav --name smoke iterations=5 env.num_envs=16
-    python -m dn_learning.train_local_nav --config configs/train/local_nav.yaml
+    python -m dn_learning.train_local_nav --config configs/train/local_nav_dry.yaml
 
 The curriculum is declarative (lesson §5): a list of stages, each with a number
 of iterations and dotted overrides applied to the *env* config; every

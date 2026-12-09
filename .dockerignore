@@ -1,0 +1,10 @@
+.venv
+runs
+.git
+*.pt
+*.onnx
+*.log
+**/__pycache__
+.pytest_cache
+.ruff_cache
+*.egg-info
