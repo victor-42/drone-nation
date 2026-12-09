@@ -84,7 +84,7 @@ class Collector:
     def pop_episode_stats(self) -> dict:
         if not self.episodes:
             return {}
-        keys = self.episodes[0].keys()
+        keys = [k for k in self.episodes[0].keys() if k != "episode_id"]
         cat = {k: torch.cat([e[k] for e in self.episodes]) for k in keys}
         self.episodes = []
         out = {f"ep/{k}": float(v.float().mean()) for k, v in cat.items()}

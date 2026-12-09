@@ -355,10 +355,10 @@ class PX4LikeQuad:
         force_w[:, 2] -= self.mass * G
         self.vel = self.vel + force_w / self.mass[:, None] * dt
         self.pos = self.pos + self.vel * dt
+        # unconditional (no `ground.any()` host sync per physics step; identical result)
         ground = self.pos[:, 2] < 0
-        if ground.any():
-            self.pos[:, 2] = self.pos[:, 2].clamp_min(0.0)
-            self.vel[:, 2] = torch.where(ground, self.vel[:, 2].clamp_min(0.0), self.vel[:, 2])
+        self.pos[:, 2] = self.pos[:, 2].clamp_min(0.0)
+        self.vel[:, 2] = torch.where(ground, self.vel[:, 2].clamp_min(0.0), self.vel[:, 2])
         inertia = self.inertia
         omega_dot = (torque_b - torch.cross(self.omega, inertia * self.omega, dim=-1)) / inertia
         self.omega = self.omega + omega_dot * dt

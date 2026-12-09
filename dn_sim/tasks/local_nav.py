@@ -25,9 +25,10 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 from scipy import ndimage
+from scipy.sparse.csgraph import dijkstra
 
 from dn_core.grid import GridSpec, max_pool
-from dn_core.planning.distance import DistanceField, clearance_map
+from dn_core.planning.distance import DistanceField, clearance_map, grid_graph
 from dn_core.planning.envelope import FlightEnvelope
 from dn_core.schemas import LocalNavSchema
 from dn_sim.scenes.indoor import IndoorSceneGenerator, SceneConfig, seeds_for_split
@@ -93,6 +94,11 @@ class LocalNavConfig:
     yaw_mode_probs: tuple[float, float, float] = (0.5, 0.3, 0.2)   # face_goal, fixed, spin
     risk_dist: float = 1.0
     reset_noise_vel: float = 0.3
+    # episode pool (vectorised resets): per scene `goals_per_scene` goals with precomputed cost-to-go
+    # fields and up to `start_candidates` start cells within `pool_max_dist` (path length) of each goal
+    goals_per_scene: int = 32
+    start_candidates: int = 256
+    pool_max_dist: float = 8.0
 
 
 # Config fields that may change while the env is running (curriculum stages). Everything else is
@@ -113,6 +119,7 @@ class LocalNavEnv:
         self.rng = np.random.default_rng(c.seed)
         self.tgen = torch.Generator(device=self.device).manual_seed(c.seed)
         self._build_scenes()
+        self._build_episode_pool()
         self._build_camera()
         if c.vehicle_model == "px4_like":
             self.vehicle = PX4LikeQuad(c.vehicle, self.n, device=self.device, seed=c.seed)
@@ -131,13 +138,16 @@ class LocalNavEnv:
         self.range_hist = torch.ones(self.n, self.schema.history, rm.n_el, rm.n_az, **self.kw)
         self.scene_idx = torch.zeros(self.n, dtype=torch.long, device=self.device)
         self.goal = torch.zeros(self.n, 3, **self.kw)
-        self.ctg = torch.zeros(self.n, *self.grid_shape, **self.kw)
+        self.goal_idx = torch.zeros(self.n, dtype=torch.long, device=self.device)   # into ctg_pool
+        self.ep_id = torch.full((self.n,), -1, dtype=torch.long, device=self.device)  # episode-plan id
+        self.ep_ctg0 = torch.zeros(self.n, **self.kw)
+        self.plan: dict | None = None
         self.t = torch.zeros(self.n, **self.kw)
         self.prev_action = torch.zeros(self.n, self.schema.action_dim, **self.kw)
         self.prev_ctg = torch.zeros(self.n, **self.kw)
         self.yaw_mode = torch.zeros(self.n, dtype=torch.long, device=self.device)
         self.yaw_param = torch.zeros(self.n, **self.kw)
-        self.ep_stats = {k: torch.zeros(self.n, **self.kw) for k in ("return", "length", "min_clear")}
+        self.ep_stats = {k: torch.zeros(self.n, **self.kw) for k in ("return", "length", "min_clear", "path")}
         self.reset_all()
 
     @property
@@ -260,40 +270,131 @@ class LocalNavEnv:
         self._sense(ids, fresh=True)
         return self._obs()
 
-    def _reset(self, ids: torch.Tensor):
+    def _build_episode_pool(self):
+        """Precompute, per scene, `goals_per_scene` goals with their cost-to-go fields (on the device) and
+        up to `start_candidates` start cells (with path distance) within `pool_max_dist` of each goal.
+        Resets then only index into this pool (vectorised, no Dijkstra in the step loop)."""
         c = self.cfg
+        rng = np.random.default_rng([c.seed, 7919])
+        K, M = c.goals_per_scene, c.start_candidates
+        S = len(self.scenes)
+        nx, ny = self.grid_shape
+        ctg = np.zeros((S * K, nx, ny), dtype=np.float32)
+        goal_cells = np.zeros((S * K, 2), dtype=np.int64)
+        start_cells = np.zeros((S * K, M, 2), dtype=np.int64)
+        start_dist = np.full((S * K, M), np.inf, dtype=np.float32)
+        count = np.zeros(S * K, dtype=np.int64)
+        for s in range(S):
+            free, nav = self.free_np[s], self.nav_np[s]
+            cells = np.argwhere(free)
+            goals = cells[rng.integers(len(cells), size=K)]
+            g_free = grid_graph(free, self.res)
+            g_nav = grid_graph(nav, self.res)
+            src_free = goals[:, 0] * ny + goals[:, 1]
+            d_free = dijkstra(g_free, directed=False, indices=src_free, limit=c.pool_max_dist).reshape(K, nx, ny)
+            d_nav = dijkstra(g_nav, directed=False, indices=src_free).reshape(K, nx, ny)
+            for k in range(K):
+                p = s * K + k
+                goal_cells[p] = goals[k]
+                ctg[p] = self._fill_unreachable(d_nav[k])
+                cand = np.argwhere(np.isfinite(d_free[k]) & (d_free[k] >= 0.5))
+                if len(cand) > M:
+                    cand = cand[rng.choice(len(cand), size=M, replace=False)]
+                count[p] = len(cand)
+                start_cells[p, :len(cand)] = cand
+                start_dist[p, :len(cand)] = d_free[k][cand[:, 0], cand[:, 1]]
+        self.ctg_pool = torch.tensor(ctg, **self.kw)
+        self.pool_goal = goal_cells
+        self.pool_start = start_cells
+        self.pool_start_dist = start_dist
+        self.pool_count = count
+
+    def _fill_unreachable(self, d: np.ndarray) -> np.ndarray:
+        """Dijkstra cost-to-go over the *collision-free* mask (not the inflated one), so there is no
+        reward cliff in the band between planning margin and real collision. Cells outside the mask
+        get the value of their nearest reachable cell plus the distance to it (smooth, finite)."""
+        ok = np.isfinite(d)
+        if not ok.all():
+            dist, (ii, jj) = ndimage.distance_transform_edt(~ok, return_indices=True)
+            d = np.where(ok, d, d[ii, jj] + dist * self.res)
+        return d.astype(np.float32)
+
+    def sample_episodes(self, k: int, rng: np.random.Generator | None = None) -> dict:
+        """k episode specs (numpy): scene, pool entry, start/goal positions, start yaw, yaw schedule,
+        initial velocity. Drawn from the pool with the current cfg.subgoal_dist / yaw_mode_probs."""
+        c = self.cfg
+        rng = self.rng if rng is None else rng
+        d0, d1 = c.subgoal_dist
+        K, S = c.goals_per_scene, len(self.scenes)
+        pool = np.zeros(k, dtype=np.int64)
+        start = np.zeros((k, 2), dtype=np.int64)
+        todo = np.arange(k)
+        for _ in range(200):
+            if len(todo) == 0:
+                break
+            p = rng.integers(S, size=len(todo)) * K + rng.integers(K, size=len(todo))
+            cnt = self.pool_count[p]
+            j = rng.integers(0, 1 << 30, size=(len(todo), 16)) % np.maximum(cnt, 1)[:, None]
+            dist = self.pool_start_dist[p[:, None], j]
+            ok = (dist >= d0) & (dist <= d1) & (cnt[:, None] > 0)
+            has = ok.any(1)
+            first = ok.argmax(1)
+            sel = todo[has]
+            pool[sel] = p[has]
+            start[sel] = self.pool_start[p[has], j[has, first[has]]]
+            todo = todo[~has]
+        if len(todo):
+            raise RuntimeError(f"could not sample start/goal pairs with path distance in {c.subgoal_dist}")
+        goal = self.pool_goal[pool]
+        z0 = c.envelope.cruise_z + rng.uniform(-0.2, 0.2, k)
+        zg = c.envelope.cruise_z + rng.uniform(-0.3, 0.3, k)
+        probs = np.array(c.yaw_mode_probs, dtype=float)
+        mode = rng.choice(3, size=k, p=probs / probs.sum())
+        yaw_param = np.where(mode == 1, rng.uniform(-math.pi, math.pi, k), rng.choice([-0.6, 0.6], size=k))
+        return {
+            "scene": pool // K, "pool": pool,
+            "start": np.column_stack([(start + 0.5) * self.res, z0]),
+            "goal": np.column_stack([(goal + 0.5) * self.res, zg]),
+            "yaw0": rng.uniform(-math.pi, math.pi, k), "yaw_mode": mode, "yaw_param": yaw_param,
+            "vel0": rng.uniform(-1, 1, (k, 2)) * c.reset_noise_vel,
+        }
+
+    def make_episode_plan(self, n_episodes: int, seed: int = 0) -> dict:
+        """A fixed list of episodes (same specs for every policy/baseline -> paired comparisons)."""
+        plan = self.sample_episodes(n_episodes, np.random.default_rng([seed, 4242]))
+        plan["n"] = n_episodes
+        return plan
+
+    def set_episode_plan(self, plan: dict | None):
+        """Run planned episodes: env k plays plan episodes k, k+n, k+2n, ...; once its share is used up it
+        falls back to random episodes (episode_id -1). Resets all envs."""
+        self.plan = plan
+        self._plan_next = np.arange(self.n)
+        return self.reset_all()
+
+    def _reset(self, ids: torch.Tensor):
         if len(ids) == 0:
             return
-        starts, goals, yaws = [], [], []
-        for k in ids.tolist():
-            s = int(self.rng.integers(len(self.scenes)))
-            self.scene_idx[k] = s
-            free = self.free_np[s]
-            for _ in range(50):
-                cells = np.argwhere(free)
-                st = cells[int(self.rng.integers(len(cells)))]
-                field_ = DistanceField(free, self._spec_of(s), st)
-                ok = np.argwhere((field_.dist >= c.subgoal_dist[0]) & (field_.dist <= c.subgoal_dist[1]))
-                if len(ok):
-                    gl = ok[int(self.rng.integers(len(ok)))]
-                    break
-            else:
-                raise RuntimeError("could not sample a start/goal pair")
-            self.ctg[k] = torch.tensor(self._cost_to_go(s, gl), **self.kw)
-            z0 = c.envelope.cruise_z + float(self.rng.uniform(-0.2, 0.2))
-            zg = c.envelope.cruise_z + float(self.rng.uniform(-0.3, 0.3))
-            starts.append([(st[0] + 0.5) * self.res, (st[1] + 0.5) * self.res, z0])
-            goals.append([(gl[0] + 0.5) * self.res, (gl[1] + 0.5) * self.res, zg])
-            yaws.append(float(self.rng.uniform(-math.pi, math.pi)))
-            mode = int(self.rng.choice(3, p=np.array(c.yaw_mode_probs) / sum(c.yaw_mode_probs)))
-            self.yaw_mode[k] = mode
-            self.yaw_param[k] = float(self.rng.uniform(-math.pi, math.pi)) if mode == 1 else \
-                float(self.rng.choice([-0.6, 0.6]))
-        starts_t = torch.tensor(starts, **self.kw)
+        ids_np = ids.cpu().numpy()
+        spec = self.sample_episodes(len(ids_np))
+        ep_id = np.full(len(ids_np), -1, dtype=np.int64)
+        if self.plan is not None:
+            nxt = self._plan_next[ids_np]
+            use = nxt < self.plan["n"]
+            for key in spec:
+                spec[key][use] = self.plan[key][nxt[use]]
+            ep_id[use] = nxt[use]
+            self._plan_next[ids_np] = nxt + self.n
+        self.ep_id[ids] = torch.as_tensor(ep_id, device=self.device)
+        self.scene_idx[ids] = torch.as_tensor(spec["scene"], device=self.device)
+        self.goal_idx[ids] = torch.as_tensor(spec["pool"], device=self.device)
+        self.yaw_mode[ids] = torch.as_tensor(spec["yaw_mode"], device=self.device)
+        self.yaw_param[ids] = torch.as_tensor(spec["yaw_param"], **self.kw)
         vel0 = torch.zeros(len(ids), 3, **self.kw)
-        vel0[:, :2] = (torch.rand(len(ids), 2, generator=self.tgen, **self.kw) * 2 - 1) * c.reset_noise_vel
-        self.vehicle.reset(ids, pos=starts_t, yaw=torch.tensor(yaws, **self.kw), vel=vel0)
-        self.goal[ids] = torch.tensor(goals, **self.kw)
+        vel0[:, :2] = torch.as_tensor(spec["vel0"], **self.kw)
+        self.vehicle.reset(ids, pos=torch.as_tensor(spec["start"], **self.kw),
+                           yaw=torch.as_tensor(spec["yaw0"], **self.kw), vel=vel0)
+        self.goal[ids] = torch.as_tensor(spec["goal"], **self.kw)
         self.t[ids] = 0
         self.prev_action[ids] = 0
         self.mem_valid[ids] = False
@@ -301,20 +402,13 @@ class LocalNavEnv:
         for k in self.ep_stats:
             self.ep_stats[k][ids] = 0
         self.ep_stats["min_clear"][ids] = 10.0
-        self.prev_ctg[ids] = self._ctg_now()[ids]
+        ctg0 = self._ctg_now()[ids]
+        self.prev_ctg[ids] = ctg0
+        self.ep_ctg0[ids] = ctg0
 
     def _cost_to_go(self, s: int, goal_ij) -> np.ndarray:
-        """Dijkstra cost-to-go over the *collision-free* mask (not the inflated one), so there is no
-        reward cliff in the band between planning margin and real collision. Cells outside the mask
-        get the value of their nearest reachable cell plus the distance to it (smooth, finite)."""
-        nav = self.nav_np[s]
-        field_ = DistanceField(nav, self._spec_of(s), goal_ij)
-        d = field_.dist
-        ok = np.isfinite(d)
-        if not ok.all():
-            dist, (ii, jj) = ndimage.distance_transform_edt(~ok, return_indices=True)
-            d = np.where(ok, d, d[ii, jj] + dist * self.res)
-        return d.astype(np.float32)
+        """Cost-to-go field of one goal cell (kept for tools/tests; training uses the pool)."""
+        return self._fill_unreachable(DistanceField(self.nav_np[s], self._spec_of(s), goal_ij).dist)
 
     def _spec_of(self, s: int) -> GridSpec:
         return GridSpec((0.0, 0.0), self.res, self.free_np[s].shape)
@@ -333,10 +427,12 @@ class LocalNavEnv:
         cy, sy = torch.cos(yaw), torch.sin(yaw)
         v_w = torch.stack([cy * v_h[:, 0] - sy * v_h[:, 1], sy * v_h[:, 0] + cy * v_h[:, 1], v_h[:, 2]], 1)
         yaw_sp, yaw_rate = self._yaw_command()
+        pos_before = self.vehicle.pos.clone()
         self.vehicle.step(v_w, yaw_sp, yaw_rate, c.control_dt)
         self.t += c.control_dt
 
         pos = self.vehicle.pos
+        self.ep_stats["path"] += (pos - pos_before).norm(dim=1)
         coll, penetration, out_of_bounds = self._collision(pos)
         clear = self._lookup(self.clear2d, self.scene_idx, pos[:, :2], 0.0) - c.envelope.robot_radius
         apos, _, arad, _, aon = self.actor_state(self.t)
@@ -383,6 +479,10 @@ class LocalNavEnv:
                 "timeout": time_out[ids].float(), "return": self.ep_stats["return"][ids].clone(),
                 "length_s": self.ep_stats["length"][ids] * c.control_dt,
                 "min_clearance": self.ep_stats["min_clear"][ids].clone(),
+                "path_m": self.ep_stats["path"][ids].clone(),
+                "avg_speed": self.ep_stats["path"][ids] / (self.ep_stats["length"][ids] * c.control_dt),
+                "ctg0": self.ep_ctg0[ids].clone(),
+                "episode_id": self.ep_id[ids].clone(),
             }
             self._reset(ids)
             self._sense(ids, fresh=True)
@@ -417,8 +517,7 @@ class LocalNavEnv:
 
     def _ctg_now(self) -> torch.Tensor:
         pos = self.vehicle.pos
-        idx = torch.arange(self.n, device=self.device)
-        horiz = self._lookup(self.ctg, idx, pos[:, :2], 50.0)
+        horiz = self._lookup(self.ctg_pool, self.goal_idx, pos[:, :2], 50.0)
         return horiz + (self.goal[:, 2] - pos[:, 2]).abs()
 
     # ------------------------------------------------------------------ sensing
