@@ -331,3 +331,73 @@ def test_executive_standby_pilot_engages_and_takes_back():
     kw["armed"], kw["position"] = True, np.array([0.0, 0.0, 0.05])
     tick(1.4, "offboard")                                          # armed on the ground -> autonomy take-off
     assert ex.mode == Mode.TAKEOFF
+
+
+# ---------------------------------------------------------------------------------------- web server
+def test_web_api_without_ros_or_sim(tmp_path, monkeypatch, gcs):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+
+    from dn_demo.session import write_session
+    from dn_demo.web.server import DemoContext, create_app
+    _fake_run(tmp_path, monkeypatch)
+    link, conn, t = gcs
+    _heartbeat(conn, 3)
+    link.poll()
+    write_session({"session": "s1", "seed": 3, "split": "train", "ready": True, "spawn": [1.0, 2.0, 0.06]})
+    client = TestClient(create_app(DemoContext(gcs=link)))
+    assert "DroneNation" in client.get("/").text
+    st = client.get("/api/state").json()
+    assert st["gcs"]["mode"] == "Position" and st["session"]["seed"] == 3 and st["autonomy"] == {"available": False}
+    assert client.post("/api/gcs/mode", json={"mode": "Offboard"}).json()["ok"]
+    assert client.post("/api/gcs/mode", json={"mode": "Warp"}).status_code == 400
+    assert client.post("/api/gcs/arm").json()["ok"]
+    sent = [m for m in conn.sent() if m.get_type() == "COMMAND_LONG"]
+    assert [(m.command, m.param2) for m in sent] == [(176, 6.0), (400, 0.0)]
+    assert client.post("/api/autonomy", json={"op": "goto"}).status_code == 503       # no ROS here
+    sc = client.get("/api/scene").json()
+    assert sc["seed"] == 3 and sc["walls"] and sc["session"]["spawn"] == [1.0, 2.0, 0.06]
+    runs = client.get("/api/runs").json()
+    assert runs[0]["name"] == "unit" and runs[0]["exports"] == ["it000002.onnx"]
+    d = client.get(f"/api/runs/local_nav/{runs[0]['id']}").json()
+    assert d["metric_keys"] == ["ep/success"] and len(d["series"]["ep/success"]) == 3
+    assert client.get("/api/runs/local_nav/../../etc").status_code == 404
+    with client.websocket_connect("/ws") as ws:
+        assert ws.receive_json()["gcs"]["connected"]
+        ws.send_json({"type": "sticks", "x": 0.3, "y": 0, "z": 0.6, "r": 0})
+        ws.receive_json()
+    assert link.current_sticks()[0] == pytest.approx(0.3)
+
+
+def test_supervisor_starts_stops_process_groups(tmp_path):
+    import sys
+
+    from dn_demo.supervisor import ProcSpec, Supervisor
+    sup = Supervisor(tmp_path)
+    # parent that spawns a child in the same group and ignores SIGINT -> escalation to SIGTERM
+    code = "import signal,subprocess,sys,time; signal.signal(signal.SIGINT, signal.SIG_IGN); " \
+           "subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); print('up', flush=True); time.sleep(60)"
+    sup.start(ProcSpec("p", [sys.executable, "-c", code], stop_timeout=0.5))
+    import time
+    for _ in range(50):
+        if "up" in sup.tail("p"):
+            break
+        time.sleep(0.1)
+    assert sup.running("p") and "up" in sup.tail("p")
+    sup.stop("p")
+    assert not sup.running("p") and sup.status()["p"]["returncode"] is not None
+
+
+def test_choose_scene_and_progress_downsample():
+    import random
+
+    from dn_demo.progress import downsample
+    from dn_demo.session import choose_scene
+    from dn_sim.scenes.indoor import split_of_seed
+    assert choose_scene(7) == (7, split_of_seed(7))
+    s, sp = choose_scene(None, "test", random.Random(1))
+    assert sp == "test" and split_of_seed(s) == "test"
+    rows = [{"step": i} for i in range(1000)]
+    d = downsample(rows, 100)
+    assert len(d) <= 101 and d[0]["step"] == 0 and d[-1]["step"] == 999
