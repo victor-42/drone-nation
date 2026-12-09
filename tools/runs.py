@@ -3,6 +3,7 @@
     python -m tools.runs list [--task local_nav] [--all]
     python -m tools.runs show <run id | name | latest>
     python -m tools.runs compare <run> <run> [...]
+    python -m tools.runs table <eval report .json>        # markdown tables (Tier-1 suite or Tier 2)
 
 `list`: state, current stage, iteration, best validation metric, number of checkpoints, exports.
 `show`: stages as run, status, best, latest validation per condition, held-out / Tier-2 evals.
@@ -134,6 +135,43 @@ def cmd_compare(args):
                           f"{_fmt(s['success'][2])}]  collision {_fmt(s['collision'][0])}")
 
 
+def _ci(v, nd=3):
+    if not v or v[0] is None:
+        return "-"
+    return f"{v[0]:.{nd}f} [{v[1]:.{nd}f}, {v[2]:.{nd}f}]"
+
+
+def cmd_table(args):
+    """Markdown tables from an evaluation report (eval/test_*.json or eval/tier2_*.json)."""
+    rep = json.loads(Path(args.report).read_text())
+    if "conditions" in rep:            # Tier-1 suite
+        for c, block in rep["conditions"].items():
+            print(f"\n**{c}** ({next(iter(block['summary'].values()))['episodes']} episodes per controller)\n")
+            print("| controller | success | collision | time-out | speed, successful (m/s) | shield interventions |")
+            print("|---|---|---|---|---|---|")
+            for name, s in block["summary"].items():
+                sh = s.get("shield_intervention_rate")
+                print(f"| {name} | {_ci(s['success'])} | {_ci(s['collision'])} | {_ci(s['timeout'])} | "
+                      f"{_ci(s['avg_speed_success'], 2)} | {'-' if sh is None else f'{sh:.2f}'} |")
+            print("\n| paired difference (success) | mean [95% CI] |\n|---|---|")
+            for k, v in block["paired"].items():
+                print(f"| {k} | {_ci(v['success'])} |")
+    elif "summary" in rep:             # Tier 2
+        print(f"\nTier 2: {len(rep['seeds'])} {rep['split']} scenes x {rep['legs_per_scene']} legs, yaw {rep.get('yaw', 'face_goal')}\n")
+        print("| controller | legs flown | success (flown legs) | success (all planned legs) | collision | time-out | "
+              "collision-free scenes | speed, successful (m/s) | min clearance (m) |")
+        print("|---|---|---|---|---|---|---|---|---|")
+        for name, s in rep["summary"].items():
+            if name == "paired":
+                continue
+            print(f"| {name} | {s['legs_flown']} | {_ci(s['success'])} | {_ci(s['success_all_planned'])} | "
+                  f"{_ci(s['collision'])} | {_ci(s['timeout'])} | {_ci(s['scene_collision_free'])} | "
+                  f"{_ci(s['avg_speed_success'], 2)} | {_ci(s['min_clearance'], 2)} |")
+        print("\n| paired (same scenes) | first-leg success diff | per-scene success diff | scenes |\n|---|---|---|---|")
+        for k, v in rep["summary"].get("paired", {}).items():
+            print(f"| {k} | {_ci(v['first_leg_success'])} | {_ci(v['scene_success_all_planned'])} | {v['scenes']} |")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", default="local_nav")
@@ -148,6 +186,9 @@ def main(argv=None):
     p = sub.add_parser("compare")
     p.add_argument("runs", nargs="+")
     p.set_defaults(fn=cmd_compare)
+    p = sub.add_parser("table", help="markdown tables of an eval report (test_*.json / tier2_*.json)")
+    p.add_argument("report")
+    p.set_defaults(fn=cmd_table)
     args = ap.parse_args(argv)
     args.fn(args)
 
