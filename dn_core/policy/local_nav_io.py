@@ -141,4 +141,36 @@ class BaselineRuntime:
         return np.clip(v / np.array([sch.v_max_xy, sch.v_max_xy, sch.v_max_z]), -1, 1).astype(np.float32)
 
 
-__all__ = ["LocalNavObsBuilder", "OnnxPolicyRuntime", "BaselineRuntime", "gravity_body"]
+def _current_range_map(obs: np.ndarray, schema: LocalNavSchema) -> RangeMap:
+    spec = schema.range_map
+    ranges = obs[:spec.n_el * spec.n_az].reshape(spec.n_el, spec.n_az) * spec.max_range
+    return RangeMap(0.0, ranges, ranges < spec.max_range - 1e-4, np.array(spec.az_edges()),
+                    np.array(spec.el_edges()), spec.max_range)
+
+
+class ShieldedRuntime:
+    """Any runtime's action passed through the CBF velocity shield on the current range map (the deployed
+    safety layer, PLAN §3.2). Counts interventions (a key health metric)."""
+
+    def __init__(self, inner, schema: LocalNavSchema | None = None, shield_cfg=None):
+        self.inner = inner
+        self.schema = schema or getattr(inner, "schema", None) or LocalNavSchema()
+        self.shield_cfg = shield_cfg
+        self.steps = 0
+        self.interventions = 0
+
+    def reset(self):
+        self.inner.reset()
+
+    def act(self, obs: np.ndarray) -> np.ndarray:
+        from dn_core.planning.shield import shield_velocity
+        sch = self.schema
+        scale = np.array([sch.v_max_xy, sch.v_max_xy, sch.v_max_z])
+        a = np.clip(np.asarray(self.inner.act(obs), dtype=float), -1, 1)
+        res = shield_velocity(a * scale, _current_range_map(obs, sch), self.shield_cfg)
+        self.steps += 1
+        self.interventions += int(res.intervened)
+        return np.clip(res.velocity / scale, -1, 1).astype(np.float32)
+
+
+__all__ = ["LocalNavObsBuilder", "OnnxPolicyRuntime", "BaselineRuntime", "ShieldedRuntime", "gravity_body"]

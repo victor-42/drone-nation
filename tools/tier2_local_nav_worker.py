@@ -32,6 +32,7 @@ parser.add_argument("--seed", type=int, required=True)
 parser.add_argument("--split", default="test")
 parser.add_argument("--policy", default="vfh", help="vfh | straight_shield | <onnx path or run id>")
 parser.add_argument("--legs", type=int, default=3)
+parser.add_argument("--shield", action="store_true", help="policy action through the CBF shield")
 parser.add_argument("--leg_timeout_s", type=float, default=20.0)
 parser.add_argument("--reach_radius", type=float, default=0.3)
 parser.add_argument("--vehicle_id", type=int, default=1)
@@ -50,7 +51,12 @@ import omni.timeline  # noqa: E402
 from dn_core.perception.range_map import LocalObstacleMemory  # noqa: E402
 from dn_core.planning.distance import DistanceField, nearest_free_cell  # noqa: E402
 from dn_core.planning.envelope import FlightEnvelope  # noqa: E402
-from dn_core.policy.local_nav_io import BaselineRuntime, LocalNavObsBuilder, OnnxPolicyRuntime  # noqa: E402
+from dn_core.policy.local_nav_io import (  # noqa: E402
+    BaselineRuntime,
+    LocalNavObsBuilder,
+    OnnxPolicyRuntime,
+    ShieldedRuntime,
+)
 from dn_sim.scenes.indoor import IndoorSceneGenerator, split_of_seed  # noqa: E402
 from dn_sim.sensors.depth import DepthCamera, DepthCameraConfig  # noqa: E402
 from dn_sim.tasks.local_nav import LocalNavConfig  # noqa: E402
@@ -123,6 +129,8 @@ def main():
     else:
         from dn_learning.registry import find_policy
         runtime = OnnxPolicyRuntime(find_policy(args.policy))
+    if args.shield:
+        runtime = ShieldedRuntime(runtime)
     cam = DepthCamera(tier1_depth_camera_config())
     mem = LocalObstacleMemory(builder.schema.range_map)
     ob = Offboard(f"udpin:0.0.0.0:{14540 + args.vehicle_id}", target_system=args.vehicle_id + 1)
@@ -214,7 +222,8 @@ def main():
             ob.send_velocity(t, v_cmd if phase != "prestream" else (0, 0, 0), yaw_cmd)
             last_send = t
     timeline.stop()
-    rep = {"seed": args.seed, "split": args.split, "policy": args.policy, "vehicle": "x500",
+    rep = {"seed": args.seed, "split": args.split, "policy": args.policy, "shield": args.shield, "vehicle": "x500",
+           "shield_intervention_rate": (runtime.interventions / max(1, runtime.steps)) if args.shield else None,
            "vehicle_id": args.vehicle_id, "legs_planned": legs, "legs": results, "abort": abort,
            "phase": phase, "wall_s": time.time() - wall0, "sim_s": step * dt, "status_text": ob.status_text[-20:]}
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)

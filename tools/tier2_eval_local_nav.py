@@ -66,21 +66,25 @@ def aggregate(reports: dict[str, list[dict]], n_legs_planned: int) -> dict:
             "min_clearance": bootstrap_ci(arr["min_clearance"]) if legs else None,
         }
     names = list(reports)
-    if len(names) >= 2:
-        a, b = names[0], names[1]
-        # pair the first leg of every scene (always flown from the same take-off hover point)
-        ra = {r["seed"]: r for r in reports[a]}
-        rb = {r["seed"]: r for r in reports[b]}
-        common = sorted(set(ra) & set(rb))
-        pa = [float(ra[s]["legs"][0]["success"]) if ra[s]["legs"] else 0.0 for s in common]
-        pb = [float(rb[s]["legs"][0]["success"]) if rb[s]["legs"] else 0.0 for s in common]
-        sa = [np.mean([leg["success"] for leg in ra[s]["legs"]] + [0.0] * (len(ra[s]["legs_planned"]) - len(ra[s]["legs"])))
-              for s in common]
-        sb = [np.mean([leg["success"] for leg in rb[s]["legs"]] + [0.0] * (len(rb[s]["legs_planned"]) - len(rb[s]["legs"])))
-              for s in common]
-        out["paired"] = {f"{a} - {b}": {"first_leg_success": paired_difference_ci(pa, pb),
-                                        "scene_success_all_planned": paired_difference_ci(sa, sb),
-                                        "scenes": len(common)}}
+    out["paired"] = {}
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            # first leg of every scene: always flown from the same take-off hover point
+            ra = {r["seed"]: r for r in reports[a]}
+            rb = {r["seed"]: r for r in reports[b]}
+            common = sorted(set(ra) & set(rb))
+
+            def first(r):
+                return float(r["legs"][0]["success"]) if r["legs"] else 0.0
+
+            def scene_rate(r):
+                return float(np.mean([leg["success"] for leg in r["legs"]] +
+                                     [0.0] * (len(r["legs_planned"]) - len(r["legs"]))))
+            out["paired"][f"{a} - {b}"] = {
+                "first_leg_success": paired_difference_ci([first(ra[s]) for s in common], [first(rb[s]) for s in common]),
+                "scene_success_all_planned": paired_difference_ci([scene_rate(ra[s]) for s in common],
+                                                                  [scene_rate(rb[s]) for s in common]),
+                "scenes": len(common)}
     return out
 
 
@@ -88,6 +92,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--policy", default=None, help="run id/name[:best|:latest] or .onnx path")
     ap.add_argument("--baseline", nargs="*", default=["vfh"])
+    ap.add_argument("--shielded", action="store_true", help="also fly the policy behind the CBF shield")
     ap.add_argument("--split", default="test")
     ap.add_argument("--n_scenes", type=int, default=20)
     ap.add_argument("--seed_start", type=int, default=0)
@@ -105,6 +110,8 @@ def main(argv=None):
         if onnx.suffix != ".onnx":
             raise SystemExit(f"{onnx} is not an ONNX export (Tier 2 runs the deployable model)")
         controllers[f"policy:{onnx.parent.parent.name}/{onnx.name}"] = str(onnx)
+        if args.shielded:
+            controllers[f"policy+shield:{onnx.parent.parent.name}/{onnx.name}"] = str(onnx)
         run_dir = onnx.parent.parent if onnx.parent.name == "exports" else None
     for b in args.baseline:
         controllers[b] = b
@@ -118,13 +125,14 @@ def main(argv=None):
     t_start = time.time()
     for seed in seeds:
         for name, spec in controllers.items():
-            tag = "policy" if name.startswith("policy:") else name
+            tag = "policy" if name.startswith("policy:") else "policy_shield" if name.startswith("policy+shield:") \
+                else name
             out = work / f"{tag}_seed{seed}.json"
             if not out.exists():
                 _kill_px4_instance(args.vehicle_id)
                 cmd = [py, "-m", "tools.tier2_local_nav_worker", "--headless", "--seed", str(seed), "--split",
                        args.split, "--policy", spec, "--legs", str(args.legs), "--vehicle_id", str(args.vehicle_id),
-                       "--out", str(out)]
+                       "--out", str(out)] + (["--shield"] if name.startswith("policy+shield:") else [])
                 t0 = time.time()
                 log = work / f"{tag}_seed{seed}.log"
                 with open(log, "w") as f:

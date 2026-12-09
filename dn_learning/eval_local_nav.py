@@ -65,6 +65,39 @@ class PolicyActor:
         self.h = self.h * (1.0 - done.float())[None, :, None]
 
 
+class ShieldedActor:
+    """Wraps an actor: its velocity command goes through the CBF shield on the same range map (deployed
+    safety layer). Records the intervention rate."""
+
+    def __init__(self, inner, name: str | None = None):
+        self.inner, self.name = inner, name or f"{inner.name}+shield"
+        self.steps = self.interventions = 0
+
+    def reset(self, env: LocalNavEnv):
+        self.inner.reset(env)
+        self.steps = self.interventions = 0
+
+    def act(self, env: LocalNavEnv, obs: dict) -> torch.Tensor:
+        from dn_core.planning.shield import shield_velocity
+        a = self.inner.act(env, obs).cpu().numpy()
+        dec = env.decode_policy_obs(obs["policy"])
+        sch, rmspec = env.schema, env.schema.range_map
+        ranges = dec["ranges"].cpu().numpy()
+        az, el = np.array(rmspec.az_edges()), np.array(rmspec.el_edges())
+        scale = np.array([sch.v_max_xy, sch.v_max_xy, sch.v_max_z])
+        out = np.zeros_like(a)
+        for i in range(env.n):
+            rm = RangeMap(0.0, ranges[i], ranges[i] < rmspec.max_range - 1e-4, az, el, rmspec.max_range)
+            res = shield_velocity(a[i] * scale, rm)
+            out[i] = res.velocity / scale
+            self.interventions += int(res.intervened)
+        self.steps += env.n
+        return torch.tensor(out, dtype=torch.float32, device=env.device).clamp(-1, 1)
+
+    def done(self, done: torch.Tensor):
+        self.inner.done(done)
+
+
 class BaselineActor:
     """VFH+ / straight-line, both behind the CBF shield, on the same decoded actor observation."""
 
@@ -204,6 +237,8 @@ def evaluate_suite(suite: EvalSuiteConfig, actors: list, log=print) -> dict:
             raw[actor.name] = eps
             per_actor[actor.name] = summarize(eps)
             per_actor[actor.name]["wall_s"] = (_dt.datetime.now() - t0).total_seconds()
+            if isinstance(actor, ShieldedActor):
+                per_actor[actor.name]["shield_intervention_rate"] = actor.interventions / max(1, actor.steps)
             s = per_actor[actor.name]
             log(f"[eval] {cond.name:8s} {actor.name:20s} success {s['success'][0]:.3f} "
                 f"[{s['success'][1]:.3f}, {s['success'][2]:.3f}] collision {s['collision'][0]:.3f} "
@@ -263,6 +298,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--policy", action="append", default=[], help="run id/name[:best|:latest] or ckpt path")
     ap.add_argument("--baselines", nargs="*", default=[], choices=["vfh", "straight_shield"])
+    ap.add_argument("--shielded", action="store_true", help="also evaluate every policy behind the CBF shield")
     ap.add_argument("--split", default="test")
     ap.add_argument("--episodes", type=int, default=None)
     ap.add_argument("--device", default=None)
@@ -286,6 +322,8 @@ def main(argv=None):
         pol = load_policy(ck)
         label = f"{run.name if run else ck.stem}:{ck.stem}"
         actors.append(PolicyActor(pol, label))
+        if args.shielded:
+            actors.append(ShieldedActor(PolicyActor(pol, label)))
         run_dirs.append(run)
         ckpts.append(str(ck))
     actors += [BaselineActor(b) for b in args.baselines]
