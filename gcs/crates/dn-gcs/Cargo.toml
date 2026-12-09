@@ -1,0 +1,23 @@
+[package]
+name = "dn-gcs"
+description = "DroneNation desktop ground control station (egui)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["gamepad"]
+gamepad = ["dep:gilrs"]
+
+[dependencies]
+dn-gcs-core.workspace = true
+eframe.workspace = true
+egui_plot.workspace = true
+gilrs = { workspace = true, optional = true }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+log.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "dn-gcs-cli"
+description = "Headless DroneNation GCS: scripted SITL flight checks, link probes, tlog tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+dn-gcs-core.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+env_logger.workspace = true
+log.workspace = true

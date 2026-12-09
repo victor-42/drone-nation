@@ -1,0 +1,45 @@
+# DroneNation GCS configuration. The simulator and the real drone use the same GCS; only the
+# endpoints below differ. Copy to ~/.config/dn-gcs/gcs.toml (or pass --config) to change them.
+default_profile = "sim"
+
+[gcs]
+record = true
+record_dir = "~/dn_runs/gcs/recordings"   # MAVLink .tlog + ROS/Zenoh status per session
+sound = false                              # beep on new warnings (needs paplay/aplay)
+system_id = 255                            # GCS MAVLink ids (QGroundControl uses 255/190 too)
+component_id = 190
+takeoff_alt = 1.3
+
+[profiles.sim]
+description = "Isaac Sim + Pegasus + PX4 SITL instance 0 on this machine (tools/demo.sh --no-gcs)"
+# PX4 SITL instance i: GCS link on udp 18570+i. We talk first, PX4 adopts us as its GCS partner.
+mavlink = "udpout:127.0.0.1:18570"
+# zenoh-bridge-ros2dds started by the demo supervisor (ROS 2 Humble DDS graph -> Zenoh)
+zenoh = ["tcp/127.0.0.1:7447"]
+# sim control API of the demo supervisor (scene manager, processes, training runs)
+simctl = "http://127.0.0.1:8080"
+params_on_connect = "indoor"
+
+[profiles.real]
+description = "Real drone (future): telemetry over WiFi/radio, autonomy over WiFi"
+# e.g. a WiFi MAVLink bridge sending to the GCS on 14550, or a radio: "serial:/dev/ttyUSB0:57600"
+mavlink = "udpin:0.0.0.0:14550"
+zenoh = ["tcp/192.168.144.10:7447"]
+simctl = ""
+# parameters live on the vehicle; write them explicitly from the Parameters tab
+params_on_connect = ""
+floorplan = ""
+floorplan_origin = [0.0, 0.0, 0.0]
+
+[param_profiles.indoor]
+# same values as the web GCS (dn_demo/gcs_link.py INDOOR_PROFILE)
+MIS_TAKEOFF_ALT = 1.3
+RTL_RETURN_ALT = 1.3
+RTL_DESCEND_ALT = 1.3
+MPC_VEL_MANUAL = 1.5
+MPC_XY_VEL_MAX = 2.0
+MPC_Z_VEL_MAX_UP = 1.0
+MPC_Z_VEL_MAX_DN = 0.7
+MPC_TKO_SPEED = 0.8
+MPC_LAND_SPEED = 0.5
+NAV_MC_ALT_RAD = 0.15
