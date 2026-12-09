@@ -43,7 +43,7 @@ Cumulative stage overrides; a stage that changes scenes or the vehicle rebuilds 
 `px4_static` (px4_like + DR) -> `px4_dynamic` (0-3 walking people per scene).
 
 ### 5. Reward balance (lesson: dense penalties vs. termination)
-The first run (`20261209-184718_p3_main`, stopped at iteration 144) used the default weights
+The first run (`20261209-184555_p3_main_d56a20d15b4b`, stopped at iteration 144) used the default weights
 (clearance -0.5/m, collision -10). The discounted sum of the dense near-wall penalty (~-0.13 per step,
 horizon ~100 steps) exceeded the crash penalty, so the policy learned to end episodes by diving out of
 the flight volume (success 0 %, collision 100 %, episodes ~2 s). The main config uses collision -25,
