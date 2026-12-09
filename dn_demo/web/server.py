@@ -199,6 +199,10 @@ def create_app(ctx: DemoContext) -> FastAPI:
         lc = need(ctx.launcher, "launcher")
         return {"name": name, "text": lc.sup.tail(name, n)}
 
+    @app.post("/api/procs/{name}/restart")
+    def restart_proc(name: str):
+        return need(ctx.launcher, "launcher").restart_node(name)
+
     @app.post("/api/shutdown")
     def shutdown():
         lc = need(ctx.launcher, "launcher")

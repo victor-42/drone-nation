@@ -128,6 +128,13 @@ class Launcher:
             self.sup.stop(n)
         self._start_scene(seed, split)
 
+    def restart_node(self, name: str) -> dict:
+        """Restart one ROS 2 node (e.g. after editing its code) without touching the simulator."""
+        if name not in ("bridge", "autonomy", "depth"):
+            return {"ok": False, "error": f"cannot restart {name!r} alone (use the scene restart for the sim)"}
+        threading.Thread(target=self.sup.restart, args=(self.spec(name),), daemon=True).start()
+        return {"ok": True}
+
     def request_shutdown(self):
         self.shutdown_requested.set()
         if self.server is not None:

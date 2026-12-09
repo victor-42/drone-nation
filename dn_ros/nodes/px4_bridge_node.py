@@ -55,6 +55,11 @@ class PX4BridgeNode(Node):
     def __init__(self):
         super().__init__("dn_px4_bridge")
         self.declare_parameter("engage_on_start", True)
+        # timestamp 0 = "PX4 stamps on receipt" (uxrce_dds_client). Needed with a lock-stepped simulator
+        # that runs slower than real time: the XRCE time-sync offset then lags the drifting clocks by
+        # seconds and PX4 rejects offboard ("Switching to OFFBOARD is currently not available").
+        self.declare_parameter("stamp_on_receipt", True)
+        self.stamp_on_receipt = bool(self.get_parameter("stamp_on_receipt").value)
         self.exec = MissionExecutive(ExecConfig())
         self.position = None
         self.yaw = None
@@ -140,7 +145,7 @@ class PX4BridgeNode(Node):
         now = self._now()
         cmd = self.exec.tick(now, est_stamp=self.est_stamp, position=self.position, yaw=self.yaw,
                              armed=self.armed, nav_state=self.nav_state, autonomy_sp=self.sp)
-        ts_us = int(now * 1e6)
+        ts_us = 0 if self.stamp_on_receipt else int(now * 1e6)
         self.streaming = cmd.stream
         if cmd.stream:
             mode = OffboardControlMode()
