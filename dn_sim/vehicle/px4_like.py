@@ -170,6 +170,14 @@ class PX4LikeQuad:
         """Hold a velocity(+yaw / yaw-rate) setpoint for `duration` seconds.
         yaw_sp: (N,) or None; NaN entries mean "use yaw_rate_sp" (PX4 TrajectorySetpoint semantics)."""
         n_sub = max(1, int(round(duration / self.dt)))
+        cmd = self.make_command(vel_sp, yaw_sp, yaw_rate_sp)
+        for _ in range(n_sub):
+            force_b, torque_b = self.control_substep(cmd)
+            self._integrate(force_b, torque_b)
+
+    def make_command(self, vel_sp: torch.Tensor, yaw_sp: torch.Tensor | None = None,
+                     yaw_rate_sp: torch.Tensor | None = None) -> torch.Tensor:
+        """Pack a TrajectorySetpoint-like command (N, 6): vx vy vz yaw yaw_rate use_yaw."""
         cmd = torch.zeros(self.n, 6, **self._kw)
         cmd[:, :3] = vel_sp
         if yaw_sp is not None:
@@ -178,17 +186,31 @@ class PX4LikeQuad:
             cmd[:, 5] = use.to(self.dtype)
         if yaw_rate_sp is not None:
             cmd[:, 4] = yaw_rate_sp
-        for _ in range(n_sub):
-            self.cmd_buf[self.buf_idx] = cmd
-            read = (self.buf_idx - self.delay_steps) % self.max_delay_steps
-            delayed = self.cmd_buf[read, torch.arange(self.n, device=self.device)]
-            self.buf_idx = (self.buf_idx + 1) % self.max_delay_steps
-            if self.step_count % self.cfg.velocity_loop_decimation == 0:
-                self._velocity_loop(delayed, self.dt * self.cfg.velocity_loop_decimation)
-            self._attitude_loop()
-            torque_n = self._rate_loop()
-            self._plant(self._allocate(self.thrust_n_sp, torque_n))
-            self.step_count += 1
+        return cmd
+
+    def control_substep(self, cmd: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """One physics step of the controller + motors, WITHOUT integrating the rigid body.
+
+        Returns the body-frame (FLU) force and torque acting on the vehicle (rotor thrust + drag, no
+        gravity). The CPU model integrates them itself (`_integrate`); Tier 1 in Isaac Lab applies them
+        to a PhysX rigid body and writes the resulting state back with `set_state` before the next call.
+        """
+        self.cmd_buf[self.buf_idx] = cmd
+        read = (self.buf_idx - self.delay_steps) % self.max_delay_steps
+        delayed = self.cmd_buf[read, torch.arange(self.n, device=self.device)]
+        self.buf_idx = (self.buf_idx + 1) % self.max_delay_steps
+        if self.step_count % self.cfg.velocity_loop_decimation == 0:
+            self._velocity_loop(delayed, self.dt * self.cfg.velocity_loop_decimation)
+        self._attitude_loop()
+        torque_n = self._rate_loop()
+        f_cmd = self._allocate(self.thrust_n_sp, torque_n)
+        self.step_count += 1
+        return self._motor_wrench(f_cmd)
+
+    def set_state(self, pos: torch.Tensor, vel: torch.Tensor, quat: torch.Tensor, omega_b: torch.Tensor):
+        """Overwrite the rigid-body state (world ENU pos/vel, quat wxyz body->world, body rates FLU)."""
+        self.pos, self.vel = pos.to(**self._kw), vel.to(**self._kw)
+        self.quat, self.omega = quat.to(**self._kw), omega_b.to(**self._kw)
 
     # ------------------------------------------------------------------ controllers
     def _velocity_loop(self, cmd: torch.Tensor, dt: float):
@@ -266,30 +288,37 @@ class PX4LikeQuad:
         return f.clamp(0.0, self.f_max)
 
     # ------------------------------------------------------------------ plant
-    def _plant(self, f_cmd: torch.Tensor):
-        dt = self.dt
+    def _motor_wrench(self, f_cmd: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """First-order motor lag, then body force (thrust + drag) and torque (rotors - angular drag)."""
         tau = torch.where(f_cmd > self.motor_f, self.tau_up[:, None], self.tau_down[:, None])
-        self.motor_f = self.motor_f + (f_cmd - self.motor_f) * (dt / tau).clamp(max=1.0)
+        self.motor_f = self.motor_f + (f_cmd - self.motor_f) * (self.dt / tau).clamp(max=1.0)
         wrench = self.motor_f @ self.B.T                                    # (N,4)
-        thrust_b = torch.zeros(self.n, 3, **self._kw)
-        thrust_b[:, 2] = wrench[:, 0]
+        force_b = torch.zeros(self.n, 3, **self._kw)
+        force_b[:, 2] = wrench[:, 0]
         v_b = quat_rotate_inv(self.quat, self.vel)
-        drag_b = -(self.drag_lin * v_b + self.drag_quad * v_b.abs() * v_b)
-        force_w = quat_rotate(self.quat, thrust_b + drag_b)
+        force_b = force_b - (self.drag_lin * v_b + self.drag_quad * v_b.abs() * v_b)
+        torque_b = wrench[:, 1:] - self.ang_drag * self.omega
+        return force_b, torque_b
+
+    def _integrate(self, force_b: torch.Tensor, torque_b: torch.Tensor):
+        """Semi-implicit Euler rigid body with a flat ground at z=0 (CPU stand-in for PhysX)."""
+        dt = self.dt
+        force_w = quat_rotate(self.quat, force_b)
         force_w[:, 2] -= self.mass * G
-        acc = force_w / self.mass[:, None]
-        self.vel = self.vel + acc * dt
+        self.vel = self.vel + force_w / self.mass[:, None] * dt
         self.pos = self.pos + self.vel * dt
         ground = self.pos[:, 2] < 0
         if ground.any():
             self.pos[:, 2] = self.pos[:, 2].clamp_min(0.0)
             self.vel[:, 2] = torch.where(ground, self.vel[:, 2].clamp_min(0.0), self.vel[:, 2])
         inertia = self.inertia
-        torque = wrench[:, 1:] - self.ang_drag * self.omega
-        omega_dot = (torque - torch.cross(self.omega, inertia * self.omega, dim=-1)) / inertia
+        omega_dot = (torque_b - torch.cross(self.omega, inertia * self.omega, dim=-1)) / inertia
         self.omega = self.omega + omega_dot * dt
         dq = quat_from_axis_angle(self.omega * dt)
         self.quat = quat_normalize(quat_mul(self.quat, dq))
+
+    def _plant(self, f_cmd: torch.Tensor):
+        self._integrate(*self._motor_wrench(f_cmd))
 
     # ------------------------------------------------------------------ views
     @property

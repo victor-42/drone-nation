@@ -170,3 +170,22 @@ def test_shield_ignores_floor_returns():
     rm = RangeMap(0.0, ranges, valid, np.array(spec.az_edges()), np.array(spec.el_edges()), spec.max_range)
     r = shield_velocity(np.array([1.5, 0.0, 0.0]), rm)
     assert not r.intervened and r.velocity[0] == pytest.approx(1.5)
+
+
+def test_control_substep_plus_external_integration_equals_step():
+    """Tier 1 (Isaac) drives PX4LikeQuad via control_substep/set_state; must equal the built-in step."""
+    from dn_sim.vehicle.airframe import VehicleConfig
+    from dn_sim.vehicle.px4_like import PX4LikeQuad
+    vc = VehicleConfig()
+    vc.randomization.enabled = False
+    a, b = PX4LikeQuad(vc, 2), PX4LikeQuad(vc, 2)
+    v = torch.tensor([[1.0, 0.0, 0.3], [0.0, -0.5, 0.0]])
+    a.step(v, torch.tensor([0.5, float("nan")]), torch.tensor([0.0, 0.4]), duration=0.5)
+    cmd = b.make_command(v, torch.tensor([0.5, float("nan")]), torch.tensor([0.0, 0.4]))
+    for _ in range(int(round(0.5 / b.dt))):
+        f, t = b.control_substep(cmd)
+        ext = PX4LikeQuad.__new__(PX4LikeQuad)          # stand-in "physics engine": integrate a copy
+        ext.__dict__.update(b.__dict__)
+        ext._integrate(f, t)
+        b.set_state(ext.pos, ext.vel, ext.quat, ext.omega)
+    assert torch.allclose(a.vel, b.vel, atol=1e-6) and torch.allclose(a.quat, b.quat, atol=1e-6)
