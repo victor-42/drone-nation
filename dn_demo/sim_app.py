@@ -56,11 +56,25 @@ class ViewCam:
         self.center = np.array([(x0 + x1) / 2, (y0 + y1) / 2, 0.0])
         self.size = max(x1 - x0, y1 - y0)
         self.eye = None
+        self.scene = scene
+        self.ceiling = float(scene.ceiling)
         try:
             from isaacsim.core.utils.viewports import set_camera_view
             self._set = set_camera_view
         except ImportError:                     # older module layout
             self._set = None
+
+    def _boom(self, pos, back, max_len: float = 3.2) -> float:
+        """Longest camera boom (behind and above the drone) that stays in free space of the height field."""
+        sc = self.scene
+        d = 0.3
+        while d < max_len:
+            q = pos - d * back + np.array([0.0, 0.0, 0.5 * d])
+            ij = sc.spec.world_to_cell(q[None, :2])[0]
+            if not sc.spec.in_bounds(ij) or sc.height[ij[0], ij[1]] > q[2] - 0.15 or q[2] > self.ceiling - 0.1:
+                break
+            d += 0.05
+        return max(0.6, d - 0.3)
 
     def update(self, pos, yaw):
         if self._set is None or self.mode == "free":
@@ -68,9 +82,11 @@ class ViewCam:
         if self.mode == "top":
             eye = self.center + np.array([0.0, -0.35 * self.size, 1.25 * self.size])
             target = self.center
-        else:                                   # chase camera, smoothed
+        else:                                   # chase camera, smoothed, boom shortened by walls
             back = np.array([math.cos(yaw), math.sin(yaw), 0.0])
-            eye = np.asarray(pos) - 3.2 * back + np.array([0.0, 0.0, 1.6])
+            boom = self._boom(np.asarray(pos, dtype=float), back)
+            eye = np.asarray(pos) - boom * back + np.array([0.0, 0.0, 0.5 * boom])
+            eye[2] = min(eye[2], self.ceiling - 0.15)
             target = np.asarray(pos) + 1.5 * back
         self.eye = eye if self.eye is None or self.mode == "top" else 0.9 * self.eye + 0.1 * eye
         try:
