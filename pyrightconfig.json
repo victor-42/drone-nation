@@ -1,0 +1,9 @@
+{
+  "venvPath": ".",
+  "venv": ".venv",
+  "pythonVersion": "3.11",
+  "typeCheckingMode": "basic",
+  "exclude": ["tests", ".venv", "runs", "**/__pycache__"],
+  "reportMissingImports": "warning",
+  "reportOptionalMemberAccess": "none"
+}

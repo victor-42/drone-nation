@@ -1,0 +1,18 @@
+# Target settings for the Isaac Lab run (phase 3). Not runnable until dn_sim.isaac is implemented.
+env:
+  num_envs: 4096
+  n_scenes: 256
+  vehicle_model: px4_like
+  device: cuda
+  vehicle:
+    randomization: {enabled: true}
+ppo:
+  rollout_steps: 24
+  minibatches: 8
+stages:
+  - name: soft_static
+    iterations: 300
+    env_overrides: {collision_mode: soft}
+  - name: hard
+    iterations: 1500
+    env_overrides: {collision_mode: hard}

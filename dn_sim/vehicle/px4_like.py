@@ -1,0 +1,370 @@
+"""Batched (torch) "PX4-like" multicopter: PX4's velocity -> attitude -> rate cascade on a
+rigid body with motor lag, drag and setpoint delay (PLAN §3.1, Tier 1).
+
+This is NOT PX4. It imitates the structure and default gains of PX4's
+mc_pos_control (velocity PID -> thrust vector), mc_att_control (quaternion P with
+yaw weight) and mc_rate_control (PID), and a control allocator with yaw-first
+desaturation. It must be calibrated against PX4 SITL step responses (sysID gate,
+phase 1) before any policy trained on it is trusted.
+
+All tensors are batched over N vehicles. Units SI, world frame ENU (z up), body FLU.
+The controller *believes* `hover_thrust_est`; the plant uses the true airframe,
+so hover errors are integrated out like on the real vehicle.
+"""
+from __future__ import annotations
+
+import math
+
+import torch
+
+from dn_sim.vehicle.airframe import VehicleConfig
+from dn_sim.vehicle.torch_math import (
+    quat_conj,
+    quat_from_axis_angle,
+    quat_from_yaw,
+    quat_mul,
+    quat_normalize,
+    quat_rotate,
+    quat_rotate_inv,
+    quat_shortest_arc,
+    wrap_to_pi,
+    yaw_of,
+)
+
+G = 9.81
+
+
+class PX4LikeQuad:
+    def __init__(self, cfg: VehicleConfig, num_envs: int, device: str | torch.device = "cpu",
+                 dtype: torch.dtype = torch.float32, seed: int = 0):
+        self.cfg = cfg
+        self.n = num_envs
+        self.device = torch.device(device)
+        self.dtype = dtype
+        self.gen = torch.Generator(device="cpu").manual_seed(seed)
+        af, g = cfg.airframe, cfg.gains
+        kw = {"device": self.device, "dtype": dtype}
+        self._kw = kw
+
+        xy = torch.tensor(af.rotor_xy, **kw)
+        dirs = torch.tensor(af.rotor_dir, **kw)
+        # effectiveness: [thrust, tau_x, tau_y, tau_z] = B @ f   (f = per-motor thrust, N)
+        self.B = torch.stack([torch.ones(4, **kw), xy[:, 1], -xy[:, 0], -dirs * af.moment_constant])
+        self.B_inv = torch.linalg.inv(self.B)
+        self.f_max = af.max_motor_thrust
+        self.tau_max = 0.5 * self.f_max * self.B[1:].abs().sum(dim=1)   # torque for normalised command 1
+
+        self.kp_vel = torch.tensor([g.vel_xy_p, g.vel_xy_p, g.vel_z_p], **kw)
+        self.ki_vel = torch.tensor([g.vel_xy_i, g.vel_xy_i, g.vel_z_i], **kw)
+        self.kd_vel = torch.tensor([g.vel_xy_d, g.vel_xy_d, g.vel_z_d], **kw)
+        self.kp_att = torch.tensor([g.att_roll_p, g.att_pitch_p, g.att_yaw_p * g.yaw_weight], **kw)
+        self.kp_rate = torch.tensor([g.rate_rp_p, g.rate_rp_p, g.rate_yaw_p], **kw)
+        self.ki_rate = torch.tensor([g.rate_rp_i, g.rate_rp_i, g.rate_yaw_i], **kw)
+        self.kd_rate = torch.tensor([g.rate_rp_d, g.rate_rp_d, g.rate_yaw_d], **kw)
+        self.rate_max = torch.tensor([math.radians(g.rate_max_rp_deg)] * 2 + [math.radians(g.rate_max_yaw_deg)], **kw)
+        self.tilt_max = math.radians(g.tilt_max_deg)
+
+        self.dt = cfg.physics_dt
+        self.max_delay_steps = int(round(max(cfg.command_delay_s, cfg.randomization.command_delay_s[1]) / self.dt)) + 1
+        self._alloc_state()
+        self.sample_params(torch.arange(self.n, device=self.device))
+        self.reset(torch.arange(self.n, device=self.device))
+
+    # ------------------------------------------------------------------ state
+    def _alloc_state(self):
+        n, kw = self.n, self._kw
+        self.pos = torch.zeros(n, 3, **kw)
+        self.vel = torch.zeros(n, 3, **kw)
+        self.quat = torch.zeros(n, 4, **kw)
+        self.quat[:, 0] = 1
+        self.omega = torch.zeros(n, 3, **kw)
+        self.motor_f = torch.zeros(n, 4, **kw)
+        self.vel_int = torch.zeros(n, 3, **kw)
+        self.vel_prev = torch.zeros(n, 3, **kw)
+        self.rate_int = torch.zeros(n, 3, **kw)
+        self.omega_prev = torch.zeros(n, 3, **kw)
+        self.q_sp = self.quat.clone()
+        self.thrust_n_sp = torch.zeros(n, **kw)
+        self.rate_sp = torch.zeros(n, 3, **kw)
+        self.yaw_rate_ff = torch.zeros(n, **kw)
+        self.cmd_buf = torch.zeros(self.max_delay_steps, n, 6, **kw)   # vx vy vz yaw yaw_rate use_yaw
+        self.buf_idx = 0
+        self.step_count = 0
+        # per-env physical parameters
+        self.mass = torch.zeros(n, **kw)
+        self.inertia = torch.zeros(n, 3, **kw)
+        self.tau_up = torch.zeros(n, **kw)
+        self.tau_down = torch.zeros(n, **kw)
+        self.hover_thrust_est = torch.zeros(n, **kw)
+        self.drag_lin = torch.zeros(n, 3, **kw)
+        self.drag_quad = torch.zeros(n, 3, **kw)
+        self.delay_steps = torch.zeros(n, dtype=torch.long, device=self.device)
+
+    def _u(self, k, lo, hi):
+        return lo + (hi - lo) * torch.rand(k, generator=self.gen).to(**self._kw)
+
+    def sample_params(self, ids: torch.Tensor):
+        af, r = self.cfg.airframe, self.cfg.randomization
+        k = len(ids)
+        one = torch.ones(k, **self._kw)
+        if r.enabled:
+            ms, isc = self._u(k, *r.mass_scale), self._u(k, *r.inertia_scale)
+            ts, ds = self._u(k, *r.motor_tau_scale), self._u(k, *r.drag_scale)
+            he = self._u(k, *r.hover_thrust_error)
+            delay = self._u(k, *r.command_delay_s)
+        else:
+            ms = isc = ts = ds = one
+            he = torch.zeros(k, **self._kw)
+            delay = one * self.cfg.command_delay_s
+        self.mass[ids] = af.mass * ms
+        self.inertia[ids] = torch.tensor(af.inertia, **self._kw) * isc[:, None]
+        self.tau_up[ids] = af.motor_tau_up * ts
+        self.tau_down[ids] = af.motor_tau_down * ts
+        self.drag_lin[ids] = torch.tensor(af.drag_linear, **self._kw) * ds[:, None]
+        self.drag_quad[ids] = torch.tensor(af.drag_quadratic, **self._kw) * ds[:, None]
+        true_hover = self.mass[ids] * G / (4 * self.f_max)
+        self.hover_thrust_est[ids] = (true_hover + he).clamp(0.1, 0.9)
+        self.delay_steps[ids] = (delay / self.dt).round().long().clamp(0, self.max_delay_steps - 1)
+
+    def reset(self, ids: torch.Tensor, pos: torch.Tensor | None = None, yaw: torch.Tensor | None = None,
+              vel: torch.Tensor | None = None, resample: bool = True):
+        k = len(ids)
+        if resample:
+            self.sample_params(ids)
+        self.pos[ids] = torch.zeros(k, 3, **self._kw) if pos is None else pos.to(**self._kw)
+        self.vel[ids] = torch.zeros(k, 3, **self._kw) if vel is None else vel.to(**self._kw)
+        yaw = torch.zeros(k, **self._kw) if yaw is None else yaw.to(**self._kw)
+        self.quat[ids] = quat_from_yaw(yaw)
+        self.omega[ids] = 0
+        hover_f = (self.mass[ids] * G / 4)[:, None].expand(k, 4)
+        self.motor_f[ids] = hover_f
+        # PX4's hover-thrust estimator has converged by the time a mission starts: preload the
+        # vertical integrator so the controller's hover-thrust error is compensated at t=0.
+        self.vel_int[ids] = 0
+        true_hover = self.mass[ids] * G / (4 * self.f_max)
+        self.vel_int[ids, 2] = G * (true_hover / self.hover_thrust_est[ids] - 1.0) / self.ki_vel[2]
+        self.vel_prev[ids] = self.vel[ids]
+        self.rate_int[ids] = 0
+        self.omega_prev[ids] = 0
+        self.q_sp[ids] = self.quat[ids]
+        self.thrust_n_sp[ids] = self.hover_thrust_est[ids]
+        self.rate_sp[ids] = 0
+        hold = torch.zeros(k, 6, **self._kw)
+        hold[:, 3] = yaw
+        hold[:, 5] = 1.0
+        self.cmd_buf[:, ids] = hold
+
+    # ------------------------------------------------------------------ public step
+    def step(self, vel_sp: torch.Tensor, yaw_sp: torch.Tensor | None = None,
+             yaw_rate_sp: torch.Tensor | None = None, duration: float = 0.02) -> None:
+        """Hold a velocity(+yaw / yaw-rate) setpoint for `duration` seconds.
+        yaw_sp: (N,) or None; NaN entries mean "use yaw_rate_sp" (PX4 TrajectorySetpoint semantics)."""
+        n_sub = max(1, int(round(duration / self.dt)))
+        cmd = torch.zeros(self.n, 6, **self._kw)
+        cmd[:, :3] = vel_sp
+        if yaw_sp is not None:
+            use = ~torch.isnan(yaw_sp)
+            cmd[:, 3] = torch.where(use, yaw_sp, torch.zeros_like(yaw_sp))
+            cmd[:, 5] = use.to(self.dtype)
+        if yaw_rate_sp is not None:
+            cmd[:, 4] = yaw_rate_sp
+        for _ in range(n_sub):
+            self.cmd_buf[self.buf_idx] = cmd
+            read = (self.buf_idx - self.delay_steps) % self.max_delay_steps
+            delayed = self.cmd_buf[read, torch.arange(self.n, device=self.device)]
+            self.buf_idx = (self.buf_idx + 1) % self.max_delay_steps
+            if self.step_count % self.cfg.velocity_loop_decimation == 0:
+                self._velocity_loop(delayed, self.dt * self.cfg.velocity_loop_decimation)
+            self._attitude_loop()
+            torque_n = self._rate_loop()
+            self._plant(self._allocate(self.thrust_n_sp, torque_n))
+            self.step_count += 1
+
+    # ------------------------------------------------------------------ controllers
+    def _velocity_loop(self, cmd: torch.Tensor, dt: float):
+        g = self.cfg.gains
+        v_sp = cmd[:, :3].clone()
+        vxy = v_sp[:, :2].norm(dim=1, keepdim=True)
+        v_sp[:, :2] = v_sp[:, :2] * torch.clamp(g.vel_xy_max / vxy.clamp_min(1e-6), max=1.0)
+        v_sp[:, 2] = v_sp[:, 2].clamp(-g.vel_z_max_down, g.vel_z_max_up)
+        err = v_sp - self.vel
+        vel_dot = (self.vel - self.vel_prev) / dt
+        self.vel_prev = self.vel.clone()
+        acc = self.kp_vel * err + self.ki_vel * self.vel_int - self.kd_vel * vel_dot
+        # thrust direction (specific force) and tilt limit
+        f = acc + torch.tensor([0.0, 0.0, G], **self._kw)
+        f[:, 2] = f[:, 2].clamp_min(0.1 * G)
+        fxy = f[:, :2].norm(dim=1)
+        max_xy = f[:, 2] * math.tan(self.tilt_max)
+        scale = torch.clamp(max_xy / fxy.clamp_min(1e-6), max=1.0)
+        f[:, :2] = f[:, :2] * scale[:, None]
+        body_z = f / f.norm(dim=1, keepdim=True)
+        # collective thrust (PX4: vertical thrust = (az + g) * hover / g, projected on body z)
+        thr_z = (acc[:, 2] + G) * self.hover_thrust_est / G
+        thr = thr_z / body_z[:, 2].clamp_min(0.1)
+        sat = (thr > g.thr_max) | (thr < g.thr_min)
+        self.thrust_n_sp = thr.clamp(g.thr_min, g.thr_max)
+        # integrator with simple anti-windup: freeze when thrust saturates
+        self.vel_int = self.vel_int + torch.where(sat[:, None], torch.zeros_like(err), err) * dt
+        self.vel_int = self.vel_int.clamp(-5.0, 5.0)
+        # yaw target
+        use_yaw = cmd[:, 5] > 0.5
+        cur_yaw = yaw_of(self.quat)
+        yaw_target = torch.where(use_yaw, cmd[:, 3], cur_yaw)
+        self.yaw_rate_ff = torch.where(use_yaw, torch.zeros_like(cmd[:, 4]), cmd[:, 4])
+        q_tilt = quat_shortest_arc(torch.tensor([0.0, 0.0, 1.0], **self._kw).expand_as(body_z), body_z)
+        self.q_sp = quat_mul(q_tilt, quat_from_yaw(yaw_target))
+
+    def _attitude_loop(self):
+        q_err = quat_mul(quat_conj(self.quat), self.q_sp)
+        q_err = torch.where(q_err[:, :1] < 0, -q_err, q_err)
+        e = 2.0 * q_err[:, 1:]
+        rate_sp = self.kp_att * e
+        ff_world = torch.zeros(self.n, 3, **self._kw)
+        ff_world[:, 2] = self.yaw_rate_ff
+        rate_sp = rate_sp + quat_rotate_inv(self.quat, ff_world)
+        self.rate_sp = torch.maximum(torch.minimum(rate_sp, self.rate_max), -self.rate_max)
+
+    def _rate_loop(self) -> torch.Tensor:
+        g = self.cfg.gains
+        err = self.rate_sp - self.omega
+        d = (self.omega - self.omega_prev) / self.dt
+        self.omega_prev = self.omega.clone()
+        out = self.kp_rate * err + self.ki_rate * self.rate_int - self.kd_rate * d
+        self.rate_int = (self.rate_int + err * self.dt).clamp(-g.rate_i_lim, g.rate_i_lim)
+        return out.clamp(-1.0, 1.0)
+
+    def _allocate(self, thrust_n: torch.Tensor, torque_n: torch.Tensor) -> torch.Tensor:
+        """Normalised collective thrust + torques -> per-motor thrust (N). Yaw is sacrificed first,
+        then collective thrust is shifted (airmode-like), then clipped."""
+        T = thrust_n * 4 * self.f_max
+        tau = torque_n * self.tau_max
+        wrench = torch.cat([T[:, None], tau], dim=1)
+        f = wrench @ self.B_inv.T
+        bad = ((f < 0) | (f > self.f_max)).any(dim=1)
+        if bad.any():
+            w2 = wrench.clone()
+            w2[:, 3] = 0.0
+            f_noyaw = w2 @ self.B_inv.T
+            f = torch.where(bad[:, None], f_noyaw, f)
+            lo = f.min(dim=1).values
+            hi = f.max(dim=1).values
+            shift = torch.where(lo < 0, -lo, torch.where(hi > self.f_max, self.f_max - hi, torch.zeros_like(lo)))
+            f = f + shift[:, None]
+        return f.clamp(0.0, self.f_max)
+
+    # ------------------------------------------------------------------ plant
+    def _plant(self, f_cmd: torch.Tensor):
+        dt = self.dt
+        tau = torch.where(f_cmd > self.motor_f, self.tau_up[:, None], self.tau_down[:, None])
+        self.motor_f = self.motor_f + (f_cmd - self.motor_f) * (dt / tau).clamp(max=1.0)
+        wrench = self.motor_f @ self.B.T                                    # (N,4)
+        thrust_b = torch.zeros(self.n, 3, **self._kw)
+        thrust_b[:, 2] = wrench[:, 0]
+        v_b = quat_rotate_inv(self.quat, self.vel)
+        drag_b = -(self.drag_lin * v_b + self.drag_quad * v_b.abs() * v_b)
+        force_w = quat_rotate(self.quat, thrust_b + drag_b)
+        force_w[:, 2] -= self.mass * G
+        acc = force_w / self.mass[:, None]
+        self.vel = self.vel + acc * dt
+        self.pos = self.pos + self.vel * dt
+        ground = self.pos[:, 2] < 0
+        if ground.any():
+            self.pos[:, 2] = self.pos[:, 2].clamp_min(0.0)
+            self.vel[:, 2] = torch.where(ground, self.vel[:, 2].clamp_min(0.0), self.vel[:, 2])
+        inertia = self.inertia
+        torque = wrench[:, 1:]
+        omega_dot = (torque - torch.cross(self.omega, inertia * self.omega, dim=-1)) / inertia
+        self.omega = self.omega + omega_dot * dt
+        dq = quat_from_axis_angle(self.omega * dt)
+        self.quat = quat_normalize(quat_mul(self.quat, dq))
+
+    # ------------------------------------------------------------------ views
+    @property
+    def yaw(self) -> torch.Tensor:
+        return yaw_of(self.quat)
+
+    def body_velocity(self) -> torch.Tensor:
+        return quat_rotate_inv(self.quat, self.vel)
+
+    def gravity_body(self) -> torch.Tensor:
+        g = torch.zeros(self.n, 3, **self._kw)
+        g[:, 2] = -1.0
+        return quat_rotate_inv(self.quat, g)
+
+
+class ReducedVelocityModel:
+    """First-order + delay + accel-limit velocity response; fast stand-in fitted to the full model or
+    to PX4 SITL logs (dn_sim.vehicle.sysid). Same step() signature as PX4LikeQuad (yaw handled kinematically)."""
+
+    def __init__(self, num_envs: int, tau_xy: float = 0.35, tau_z: float = 0.25, tau_yaw: float = 0.15,
+                 acc_max: float = 6.0, yaw_rate_max: float = 3.5, delay: float = 0.04, dt: float = 0.01,
+                 device="cpu", dtype=torch.float32):
+        kw = {"device": torch.device(device), "dtype": dtype}
+        self._kw = kw
+        self.n = num_envs
+        self.tau = torch.tensor([tau_xy, tau_xy, tau_z], **kw)
+        self.tau_yaw, self.acc_max, self.yaw_rate_max, self.dt = tau_yaw, acc_max, yaw_rate_max, dt
+        self.delay_steps = int(round(delay / dt))
+        self.pos = torch.zeros(num_envs, 3, **kw)
+        self.vel = torch.zeros(num_envs, 3, **kw)
+        self.yaw_ = torch.zeros(num_envs, **kw)
+        self.yaw_rate = torch.zeros(num_envs, **kw)
+        self.buf = torch.zeros(self.delay_steps + 1, num_envs, 5, **kw)
+        self.idx = 0
+
+    def reset(self, ids, pos=None, yaw=None, vel=None, resample=True):
+        k = len(ids)
+        self.pos[ids] = torch.zeros(k, 3, **self._kw) if pos is None else pos.to(**self._kw)
+        self.vel[ids] = torch.zeros(k, 3, **self._kw) if vel is None else vel.to(**self._kw)
+        self.yaw_[ids] = torch.zeros(k, **self._kw) if yaw is None else yaw.to(**self._kw)
+        self.yaw_rate[ids] = 0
+        self.buf[:, ids] = 0
+        self.buf[:, ids, 3] = self.yaw_[ids]
+
+    def step(self, vel_sp, yaw_sp=None, yaw_rate_sp=None, duration: float = 0.02):
+        n_sub = max(1, int(round(duration / self.dt)))
+        cmd = torch.zeros(self.n, 5, **self._kw)
+        cmd[:, :3] = vel_sp
+        if yaw_sp is not None:
+            use = ~torch.isnan(yaw_sp)
+            cmd[:, 3] = torch.where(use, yaw_sp, self.yaw_)
+            cmd[:, 4] = torch.where(use, torch.full_like(yaw_sp, float("nan")), cmd[:, 4])
+        if yaw_rate_sp is not None:
+            cmd[:, 4] = torch.where(torch.isnan(cmd[:, 4]), cmd[:, 4], yaw_rate_sp)
+        for _ in range(n_sub):
+            self.buf[self.idx] = cmd
+            c = self.buf[(self.idx - self.delay_steps) % (self.delay_steps + 1)]
+            self.idx = (self.idx + 1) % (self.delay_steps + 1)
+            acc = (c[:, :3] - self.vel) / self.tau
+            acc = acc * torch.clamp(self.acc_max / acc.norm(dim=1, keepdim=True).clamp_min(1e-6), max=1.0)
+            self.vel = self.vel + acc * self.dt
+            self.pos = self.pos + self.vel * self.dt
+            yaw_mode = torch.isnan(c[:, 4])
+            rate_target = torch.where(yaw_mode, wrap_to_pi(c[:, 3] - self.yaw_) / self.tau_yaw,
+                                      torch.nan_to_num(c[:, 4]))
+            rate_target = rate_target.clamp(-self.yaw_rate_max, self.yaw_rate_max)
+            self.yaw_rate = self.yaw_rate + (rate_target - self.yaw_rate) * min(1.0, self.dt / self.tau_yaw)
+            self.yaw_ = wrap_to_pi(self.yaw_ + self.yaw_rate * self.dt)
+
+    @property
+    def yaw(self):
+        return self.yaw_
+
+    @property
+    def quat(self):
+        return quat_from_yaw(self.yaw_)
+
+    @property
+    def omega(self):
+        w = torch.zeros(self.n, 3, **self._kw)
+        w[:, 2] = self.yaw_rate
+        return w
+
+    def body_velocity(self):
+        return quat_rotate_inv(self.quat, self.vel)
+
+    def gravity_body(self):
+        g = torch.zeros(self.n, 3, **self._kw)
+        g[:, 2] = -1.0
+        return g

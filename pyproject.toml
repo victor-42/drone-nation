@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "drone-nation"
+version = "0.1.0"
+description = "DroneNation v1: indoor object search with PX4 as the flight controller"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "pyyaml>=6",
+]
+
+[project.optional-dependencies]
+learning = ["torch>=2.2"]
+dev = ["pytest>=7", "ruff>=0.4"]
+
+[tool.setuptools.packages.find]
+include = ["dn_core*", "dn_sim*", "dn_learning*", "dn_ros*", "tools*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = [
+    "ignore::DeprecationWarning:torch.*",
+    "ignore:.*legacy TorchScript-based ONNX export.*:DeprecationWarning",
+    "ignore::torch.jit.TracerWarning",
+    "ignore:Constant folding.*:UserWarning",
+    "ignore:Exporting a model to ONNX with a batch_size.*:UserWarning",
+]
+markers = [
+    "slow: longer smoke tests (still CPU-only, still no Isaac)",
+    "isaac: needs Isaac Sim / Isaac Lab (skipped automatically when absent)",
+    "ros: needs rclpy + px4_msgs (skipped automatically when absent)",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "NPY"]
+ignore = ["E501", "B905"]

@@ -1,0 +1,153 @@
+"""Offboard mission executive: a pure-Python state machine (no ROS imports, unit-testable).
+
+It sits between the autonomy stack and PX4 and owns everything safety-related
+that must not depend on learning (principle 6):
+  * PX4 offboard handshake: stream setpoints >= `prestream_s` before requesting
+    offboard, keep streaming >= 2 Hz (PX4 drops out of offboard otherwise);
+  * staleness checks on the state estimate and on the autonomy setpoint;
+  * geofence (box) on velocity commands;
+  * failsafe: hover on stale autonomy input, land on stale estimate or after a
+    hover timeout, hand-over on RC override.
+
+The ROS 2 node (dn_ros.nodes.px4_bridge_node) only translates messages in and out.
+"""
+from __future__ import annotations
+
+import enum
+from dataclasses import dataclass, field
+
+import numpy as np
+
+
+class Mode(str, enum.Enum):
+    IDLE = "idle"
+    PRESTREAM = "prestream"
+    ARMING = "arming"
+    TAKEOFF = "takeoff"
+    MISSION = "mission"
+    HOVER_FAILSAFE = "hover_failsafe"
+    LANDING = "landing"
+    MANUAL = "manual"          # RC override: we stop commanding
+    DONE = "done"
+
+
+@dataclass
+class ExecConfig:
+    prestream_s: float = 1.0
+    takeoff_z: float = 1.3
+    takeoff_speed: float = 0.5
+    max_estimate_age: float = 0.2
+    max_setpoint_age: float = 0.5
+    hover_timeout: float = 5.0
+    geofence_min: tuple[float, float, float] = (-50.0, -50.0, 0.3)
+    geofence_max: tuple[float, float, float] = (50.0, 50.0, 2.5)
+    geofence_margin: float = 0.5
+    land_speed: float = 0.4
+    request_period: float = 0.5       # re-send mode/arm/land requests at most this often
+
+
+@dataclass
+class Command:
+    """What the bridge should send to PX4 this tick."""
+    velocity: np.ndarray = field(default_factory=lambda: np.zeros(3))   # world ENU
+    yaw: float | None = None
+    yaw_rate: float = 0.0
+    request_offboard: bool = False
+    request_arm: bool = False
+    request_land: bool = False
+    stream: bool = True
+
+
+class MissionExecutive:
+    def __init__(self, cfg: ExecConfig | None = None):
+        self.cfg = cfg or ExecConfig()
+        self.mode = Mode.IDLE
+        self.mode_since = 0.0
+        self.events: list[tuple[float, str]] = []
+        self._hold_yaw: float | None = None
+        self._last_request = -1e9
+
+    def _set(self, mode: Mode, now: float, why: str):
+        if mode != self.mode:
+            self.events.append((now, f"{self.mode.value} -> {mode.value}: {why}"))
+            self.mode, self.mode_since = mode, now
+
+    def start(self, now: float):
+        if self.mode == Mode.IDLE:
+            self._set(Mode.PRESTREAM, now, "start requested")
+
+    def geofence(self, position: np.ndarray, velocity: np.ndarray) -> np.ndarray:
+        """Zero any velocity component that pushes further out of (or within margin of) the fence."""
+        c = self.cfg
+        v = np.asarray(velocity, dtype=float).copy()
+        lo = np.asarray(c.geofence_min) + c.geofence_margin
+        hi = np.asarray(c.geofence_max) - c.geofence_margin
+        p = np.asarray(position, dtype=float)
+        v = np.where((p <= lo) & (v < 0), 0.0, v)
+        v = np.where((p >= hi) & (v > 0), 0.0, v)
+        return v
+
+    def tick(self, now: float, *, est_stamp: float | None, position: np.ndarray | None, yaw: float | None,
+             armed: bool, offboard: bool, rc_override: bool, autonomy_sp=None, mission_complete: bool = False
+             ) -> Command:
+        """autonomy_sp: dn_core.interfaces.VelocitySetpoint (world frame) or None."""
+        c = self.cfg
+        cmd = Command()
+        if rc_override and self.mode not in (Mode.IDLE, Mode.DONE):
+            self._set(Mode.MANUAL, now, "RC override")
+        if self.mode in (Mode.MANUAL, Mode.IDLE, Mode.DONE):
+            cmd.stream = False          # not commanding PX4 in these modes
+            return cmd
+        est_ok = est_stamp is not None and (now - est_stamp) <= c.max_estimate_age and position is not None
+        if not est_ok and self.mode in (Mode.TAKEOFF, Mode.MISSION, Mode.HOVER_FAILSAFE):
+            self._set(Mode.LANDING, now, "state estimate stale")
+        if self._hold_yaw is None and yaw is not None:
+            self._hold_yaw = yaw
+
+        if self.mode == Mode.PRESTREAM:
+            if now - self.mode_since >= c.prestream_s:
+                cmd.request_offboard = True
+                if offboard:
+                    self._set(Mode.ARMING, now, "offboard active")
+        elif self.mode == Mode.ARMING:
+            cmd.request_arm = True
+            if armed:
+                self._set(Mode.TAKEOFF, now, "armed")
+        elif self.mode == Mode.TAKEOFF:
+            assert position is not None
+            err = c.takeoff_z - float(position[2])
+            cmd.velocity = np.array([0.0, 0.0, float(np.clip(err, -c.takeoff_speed, c.takeoff_speed))])
+            cmd.yaw = self._hold_yaw
+            if abs(err) < 0.1:
+                self._set(Mode.MISSION, now, "takeoff altitude reached")
+        elif self.mode == Mode.MISSION:
+            if mission_complete:
+                self._set(Mode.LANDING, now, "mission complete")
+            elif autonomy_sp is None or autonomy_sp.is_stale(now, c.max_setpoint_age):
+                self._set(Mode.HOVER_FAILSAFE, now, "autonomy setpoint stale")
+            else:
+                assert position is not None
+                cmd.velocity = self.geofence(position, autonomy_sp.velocity)
+                cmd.yaw = autonomy_sp.yaw
+                cmd.yaw_rate = autonomy_sp.yaw_rate
+                if yaw is not None:
+                    self._hold_yaw = yaw
+        if self.mode == Mode.HOVER_FAILSAFE:
+            cmd.velocity = np.zeros(3)
+            cmd.yaw = self._hold_yaw
+            if autonomy_sp is not None and not autonomy_sp.is_stale(now, c.max_setpoint_age):
+                self._set(Mode.MISSION, now, "autonomy setpoint resumed")
+            elif now - self.mode_since > c.hover_timeout:
+                self._set(Mode.LANDING, now, "hover timeout")
+        if self.mode == Mode.LANDING:
+            cmd.request_land = True
+            cmd.velocity = np.array([0.0, 0.0, -c.land_speed])
+            if not armed:
+                self._set(Mode.DONE, now, "disarmed after landing")
+        # rate-limit vehicle commands (PX4 acks each one; spamming floods the link)
+        if cmd.request_offboard or cmd.request_arm or cmd.request_land:
+            if now - self._last_request < c.request_period:
+                cmd.request_offboard = cmd.request_arm = cmd.request_land = False
+            else:
+                self._last_request = now
+        return cmd

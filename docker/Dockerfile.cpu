@@ -1,0 +1,10 @@
+# CPU image: everything that runs without Isaac / ROS / PX4 (CI, abstract env, dry training).
+FROM python:3.11-slim
+
+ENV PIP_NO_CACHE_DIR=1 PYTHONDONTWRITEBYTECODE=1
+WORKDIR /dn
+RUN pip install --index-url https://download.pytorch.org/whl/cpu torch==2.* \
+ && pip install numpy scipy pyyaml pytest ruff onnx onnxruntime
+COPY . /dn
+RUN pip install -e ".[learning,dev]"
+CMD ["python", "-m", "pytest", "-q"]

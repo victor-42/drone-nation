@@ -1,0 +1,116 @@
+"""Export a `Scene` so Tier 1 (Isaac Lab) and Tier 2 (Isaac Sim + Pegasus) build the *same* layout.
+
+`scene_to_dict` / `scene_from_dict` give a JSON description (boxes, walls as
+boxes, doors, objects, start pose, actors) that is simulator-agnostic.
+`build_usd_stage` turns it into USD prims (cubes for walls/furniture, a
+placeholder for each object) and requires `pxr` (Isaac Sim). DRAFT: the USD
+builder has not been run inside Isaac yet; asset paths for real furniture /
+teddy-bear meshes come from DN_ASSET_ROOT (lessons §3: no hard-coded paths).
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+from scipy import ndimage
+
+from dn_sim.scenes.indoor import IndoorSceneGenerator, Scene
+
+FORMAT_VERSION = 1
+
+
+def wall_boxes(scene: Scene, min_cells: int = 1) -> list[dict]:
+    """Decompose full-height cells (walls) into axis-aligned boxes (row-run merging)."""
+    walls = scene.height >= scene.ceiling - 1e-6
+    lab, n = ndimage.label(walls)
+    res = scene.spec.resolution
+    x0, y0 = scene.spec.origin
+    out = []
+    for sl in ndimage.find_objects(lab):
+        if sl is None:
+            continue
+        sub = walls[sl]
+        # greedy rectangles within the component's bounding box
+        used = np.zeros_like(sub)
+        for i in range(sub.shape[0]):
+            j = 0
+            while j < sub.shape[1]:
+                if sub[i, j] and not used[i, j]:
+                    j1 = j
+                    while j1 < sub.shape[1] and sub[i, j1] and not used[i, j1]:
+                        j1 += 1
+                    i1 = i + 1
+                    while i1 < sub.shape[0] and sub[i1, j:j1].all() and not used[i1, j:j1].any():
+                        i1 += 1
+                    used[i:i1, j:j1] = True
+                    if (i1 - i) * (j1 - j) >= min_cells:
+                        gi, gj = sl[0].start + i, sl[1].start + j
+                        out.append({"x0": x0 + gi * res, "y0": y0 + gj * res,
+                                    "x1": x0 + (sl[0].start + i1) * res, "y1": y0 + (sl[1].start + j1) * res,
+                                    "z0": 0.0, "z1": scene.ceiling, "kind": "wall"})
+                    j = j1
+                else:
+                    j += 1
+    return out
+
+
+def scene_to_dict(scene: Scene) -> dict:
+    return {
+        "format_version": FORMAT_VERSION,
+        "seed": scene.seed, "split": scene.split,
+        "extent": list(scene.spec.extent), "resolution": scene.spec.resolution, "ceiling": scene.ceiling,
+        "walls": wall_boxes(scene),
+        "furniture": [{"x0": b.x0, "y0": b.y0, "x1": b.x1, "y1": b.y1, "z0": b.z0, "z1": b.z1, "kind": b.kind,
+                       "room": b.room} for b in scene.boxes],
+        "rooms": [{"id": r.id, "x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1} for r in scene.rooms],
+        "doors": [{"axis": d.axis, "coord": d.coord, "lo": d.lo, "hi": d.hi, "rooms": list(d.rooms)}
+                  for d in scene.doors],
+        "objects": [{"id": o.id, "class": o.class_name, "position": o.position.tolist(), "size": o.size,
+                     "placement": o.placement, "room": o.room} for o in scene.objects],
+        "start": {"position": scene.start_position.tolist(), "yaw": scene.start_yaw},
+        "actors": [{"a": a.a.tolist(), "b": a.b.tolist(), "speed": a.speed, "radius": a.radius,
+                    "height": a.height, "phase": a.phase} for a in scene.dynamic_actors],
+    }
+
+
+def save_scene_json(scene: Scene, path: str | Path):
+    Path(path).write_text(json.dumps(scene_to_dict(scene), indent=1))
+
+
+def rasterize_dict(d: dict) -> np.ndarray:
+    """Rebuild the height field from the exported boxes (round-trip check for the exporter)."""
+    from dn_core.grid import GridSpec
+    x0, y0, x1, y1 = d["extent"]
+    spec = GridSpec.from_bounds(x0, y0, x1, y1, d["resolution"])
+    h = np.zeros(spec.shape, dtype=np.float32)
+    for b in d["walls"] + d["furniture"]:
+        # same conservative rasterisation as the generator (any partially covered cell is solid)
+        IndoorSceneGenerator._fill(h, spec, b["x0"], b["y0"], b["x1"], b["y1"], b["z1"], mode="max")
+    return h
+
+
+def build_usd_stage(d: dict, stage_path: str | Path):  # pragma: no cover - needs Isaac Sim
+    """Create a USD stage with one cube prim per box. Requires pxr (ships with Isaac Sim)."""
+    from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+    stage = Usd.Stage.CreateNew(str(stage_path))
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    root = UsdGeom.Xform.Define(stage, "/World/Scene")
+    for k, b in enumerate(d["walls"] + d["furniture"]):
+        path = f"/World/Scene/{b['kind']}_{k:04d}"
+        cube = UsdGeom.Cube.Define(stage, path)
+        cube.CreateSizeAttr(1.0)
+        xf = UsdGeom.XformCommonAPI(cube)
+        xf.SetTranslate(Gf.Vec3d((b["x0"] + b["x1"]) / 2, (b["y0"] + b["y1"]) / 2, (b["z0"] + b["z1"]) / 2))
+        xf.SetScale(Gf.Vec3f(b["x1"] - b["x0"], b["y1"] - b["y0"], b["z1"] - b["z0"]))
+        UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+    for o in d["objects"]:
+        sph = UsdGeom.Sphere.Define(stage, f"/World/Objects/{o['class']}_{o['id']:02d}")
+        sph.CreateRadiusAttr(o["size"] / 2)
+        UsdGeom.XformCommonAPI(sph).SetTranslate(Gf.Vec3d(*o["position"]))
+        # objects get no collider (v0 lesson: depth ray-casts must not treat bears as walls)
+    stage.SetDefaultPrim(root.GetPrim())
+    stage.GetRootLayer().Save()
+    return stage

@@ -1,0 +1,39 @@
+# DRAFT - NOT BUILT YET. One pinned image for Tier 1 (Isaac Lab) and Tier 2 (Isaac Sim + Pegasus + PX4 SITL).
+# PLAN §3.7 / risk table: pin versions, upgrade only on purpose, re-run tools.physics_sanity after upgrades.
+#
+# Versions (Pegasus docs list Isaac Sim 5.1 + PX4 v1.14.3 as tested):
+ARG ISAAC_SIM_TAG=5.1.0
+FROM nvcr.io/nvidia/isaac-sim:${ISAAC_SIM_TAG}
+
+ARG ISAACLAB_REF=v2.3.0          # TODO: confirm the Isaac Lab release that matches Isaac Sim 5.1
+ARG PEGASUS_REF=main             # TODO: pin to a commit once verified
+ARG PX4_REF=v1.14.3
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git build-essential cmake ninja-build python3-pip python3-dev wget unzip \
+      libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev && rm -rf /var/lib/apt/lists/*
+
+# Isaac Lab
+RUN git clone --depth 1 --branch ${ISAACLAB_REF} https://github.com/isaac-sim/IsaacLab.git /opt/IsaacLab \
+ && cd /opt/IsaacLab && ./isaaclab.sh --install none
+
+# Pegasus Simulator
+RUN git clone https://github.com/PegasusSimulator/PegasusSimulator.git /opt/PegasusSimulator \
+ && cd /opt/PegasusSimulator && git checkout ${PEGASUS_REF} \
+ && /isaac-sim/python.sh -m pip install -e extensions/pegasus.simulator
+
+# PX4 SITL (lockstep)
+RUN git clone --recursive --depth 1 --branch ${PX4_REF} https://github.com/PX4/PX4-Autopilot.git /opt/PX4-Autopilot \
+ && cd /opt/PX4-Autopilot && bash ./Tools/setup/ubuntu.sh --no-nuttx --no-sim-tools \
+ && make px4_sitl_default
+
+# Micro XRCE-DDS agent for ROS 2 <-> PX4
+RUN git clone --depth 1 --branch v2.4.2 https://github.com/eProsima/Micro-XRCE-DDS-Agent.git /opt/xrce \
+ && cd /opt/xrce && mkdir build && cd build && cmake .. && make -j && make install && ldconfig
+
+# DroneNation itself (no venv in the image: use Isaac's python)
+COPY . /opt/drone-nation
+RUN /isaac-sim/python.sh -m pip install -e /opt/drone-nation[learning,dev]
+ENV DN_ASSET_ROOT=/assets DN_RUNS_DIR=/runs PX4_ROOT=/opt/PX4-Autopilot
+WORKDIR /opt/drone-nation

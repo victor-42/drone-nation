@@ -1,0 +1,15 @@
+# Dry (CPU) local-nav training: proves the pipeline learns something, not a real policy.
+env:
+  num_envs: 32
+  n_scenes: 8
+  vehicle_model: reduced
+ppo:
+  rollout_steps: 32
+stages:
+  - name: soft
+    iterations: 30
+    env_overrides: {collision_mode: soft}
+  - name: hard
+    iterations: 120
+    env_overrides: {collision_mode: hard}
+checkpoint_every: 50

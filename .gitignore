@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Run artifacts: never in git (lesson #10). Use an artifact store / git-LFS.
+runs/
+outputs/
+wandb/
+mlruns/
+*.pt
+*.pth
+*.onnx
+*.engine
+*.ckpt
+*.log
+
+# Large binaries
+*.pdf
+*.usd
+*.usda
+*.usdc
+
+.DS_Store
+.idea/
+.vscode/

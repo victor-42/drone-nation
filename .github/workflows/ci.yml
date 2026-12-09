@@ -1,0 +1,24 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install -e ".[learning,dev]" onnx onnxruntime
+      - name: Lint
+        run: ruff check .
+      - name: Physics sanity (lesson #2)
+        run: python -m tools.physics_sanity
+      - name: Tests
+        run: python -m pytest -q
