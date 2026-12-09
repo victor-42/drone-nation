@@ -105,6 +105,7 @@ class GcsLink:
         self._lock = threading.RLock()
         self.target_system, self.target_component = 1, 1
         self.auto_profile = auto_profile
+        self.raw: dict[str, tuple[float, object]] = {}
 
     # ------------------------------------------------------------------ receive
     def poll(self, max_msgs: int = 500):
@@ -123,6 +124,8 @@ class GcsLink:
     def handle(self, msg):
         t = msg.get_type()
         tel = self.tel
+        if t != "BAD_DATA":
+            self.raw[t] = (time.time(), msg)          # MAVLink inspector (latest message of each type)
         if t == "HEARTBEAT":
             if msg.type == mavlink.MAV_TYPE_GCS or msg.autopilot != mavlink.MAV_AUTOPILOT_PX4:
                 return
@@ -260,6 +263,18 @@ class GcsLink:
             self.set_param(k, v)
 
     # ------------------------------------------------------------------ state
+    def inspector(self) -> dict:
+        """Latest message of every type received (like QGC's MAVLink inspector)."""
+        with self._lock:
+            items = list(self.raw.items())
+        out = {}
+        for k, (t, m) in sorted(items):
+            d = m.to_dict()
+            d.pop("mavpackettype", None)
+            out[k] = {"age": round(time.time() - t, 2),
+                      **{f: (v.decode(errors="replace") if isinstance(v, bytes | bytearray) else v) for f, v in d.items()}}
+        return out
+
     def _event(self, text: str):
         self.events.append({"t": time.time(), "text": text})
 

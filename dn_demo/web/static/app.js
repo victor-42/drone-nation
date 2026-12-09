@@ -102,6 +102,10 @@ $("btn-scene").onclick = () => {
 };
 $("btn-scene-random").onclick = () => { if (confirm("Restart the simulator with a random scene?")) post("/api/scene", {seed: null, split: $("scene-split").value}).then(() => (trail = [])); };
 $("btn-log").onclick = async () => { const r = await (await fetch(`/api/logs/${$("log-name").value}?n=80`)).json(); $("log").textContent = r.text || "(empty)"; };
+$("btn-insp").onclick = async () => {
+  const d = await (await fetch("/api/gcs/inspector")).json(), f = $("insp-filter").value.toUpperCase();
+  $("inspector").textContent = Object.entries(d).filter(([k]) => !f || k.includes(f)).map(([k, v]) => `${k} ${JSON.stringify(v)}`).join("\n");
+};
 $("btn-restart-node").onclick = () => post(`/api/procs/${$("log-name").value}/restart`).then((r) => r && !r.ok && toast(r.error));
 $("btn-shutdown").onclick = () => { if (confirm("Stop the whole demo (sim, PX4, nodes, this server)?")) post("/api/shutdown"); };
 document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => {

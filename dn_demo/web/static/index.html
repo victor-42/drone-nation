@@ -101,6 +101,9 @@
           <div><h3>PX4 status texts</h3><div id="statustext" class="log"></div></div>
           <div><h3>GCS events / command acks</h3><div id="gcsevents" class="log"></div></div>
         </div>
+        <details id="inspector-box"><summary>MAVLink inspector (latest message of each type)</summary>
+          <div class="row"><input id="insp-filter" placeholder="filter, e.g. ATTITUDE"><button id="btn-insp">refresh</button></div>
+          <pre id="inspector" class="log"></pre></details>
       </div>
       <div id="tab-progress" class="tab">
         <div class="row"><button id="btn-runs">Refresh runs</button><span class="muted small">$DN_RUNS_DIR, read-only. New runs/checkpoints appear automatically.</span></div>

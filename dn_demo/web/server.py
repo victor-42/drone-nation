@@ -163,6 +163,10 @@ def create_app(ctx: DemoContext) -> FastAPI:
             raise HTTPException(404, f"unknown action {action}")
         return {"ok": True}
 
+    @app.get("/api/gcs/inspector")
+    def gcs_inspector():
+        return JSONResponse(clean(need(ctx.gcs, "MAVLink GCS link").inspector()))
+
     # ------------------------------------------------------------------ autonomy console (ROS 2)
     @app.post("/api/autonomy")
     def autonomy_cmd(body: dict):
