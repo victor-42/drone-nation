@@ -26,6 +26,8 @@ from dn_demo import progress
 from dn_demo.session import GT_PORTS, SIM_CMD_PORT, read_session
 
 STATIC = Path(__file__).parent / "static"
+SIMCTL_API = "dn.simctl"
+SIMCTL_VERSION = 1
 
 
 def clean(o):
@@ -231,6 +233,59 @@ def create_app(ctx: DemoContext) -> FastAPI:
     @app.get("/api/reports")
     def reports():
         return JSONResponse(clean(progress.other_reports()))
+
+    # ------------------------------------------------------------------ sim control API v1 (desktop GCS)
+    # Versioned, sim-only control surface for the Rust GCS (docs/GCS_INTERFACE.md, "Sim control API").
+    # Same functions as the web dashboard's /api routes above; the GCS shows its sim panels only while
+    # /simctl/v1/info answers.
+    @app.get("/simctl/v1/info")
+    def simctl_info():
+        return {"api": SIMCTL_API, "version": SIMCTL_VERSION,
+                "features": ["state", "scene", "camera", "logs", "procs", "shutdown", "runs", "reports"],
+                "procs": ["bridge", "autonomy", "depth"], "logs": ["sim", "bridge", "autonomy", "depth", "xrce",
+                                                                   "zenoh"]}
+
+    @app.get("/simctl/v1/state")
+    def simctl_state():
+        return JSONResponse(clean({"t": time.time(), "session": read_session(),
+                                   "gt": ctx.gt.snapshot() if ctx.gt else None,
+                                   "launcher": ctx.launcher.status() if ctx.launcher else None}))
+
+    @app.get("/simctl/v1/scene")
+    def simctl_scene():
+        return scene()
+
+    @app.post("/simctl/v1/scene")
+    def simctl_change_scene(body: dict):
+        return change_scene(body)
+
+    @app.post("/simctl/v1/camera")
+    def simctl_camera(body: dict):
+        return sim_camera(body)
+
+    @app.get("/simctl/v1/logs/{name}")
+    def simctl_logs(name: str, n: int = 60):
+        return logs(name, n)
+
+    @app.post("/simctl/v1/procs/{name}/restart")
+    def simctl_restart(name: str):
+        return restart_proc(name)
+
+    @app.post("/simctl/v1/shutdown")
+    def simctl_shutdown():
+        return shutdown()
+
+    @app.get("/simctl/v1/runs")
+    def simctl_runs():
+        return runs()
+
+    @app.get("/simctl/v1/runs/{task}/{run_id}")
+    def simctl_run(task: str, run_id: str):
+        return run(task, run_id)
+
+    @app.get("/simctl/v1/reports")
+    def simctl_reports():
+        return reports()
 
     # ------------------------------------------------------------------ live push + sticks
     @app.websocket("/ws")

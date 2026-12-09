@@ -125,6 +125,45 @@ impl FloorPlan {
         Ok(fp)
     }
 
+    /// Free distance from `p` (local frame) along `heading` (ENU yaw, rad) until a wall or furniture
+    /// taller than `min_top` m (metres, capped at `max`). Used by the CLI's scripted flight to pick
+    /// a safe direction; not an autonomy input.
+    pub fn clearance_along(&self, p: [f64; 2], heading: f64, min_top: f64, max: f64) -> f64 {
+        let o = self.to_local.inverse(p);
+        let h = heading - self.to_local.yaw;
+        let d = [h.cos(), h.sin()];
+        let mut best = max;
+        let blocks = self.walls.iter().chain(self.furniture.iter().filter(|r| r.z1.unwrap_or(10.0) >= min_top));
+        for r in blocks {
+            // slab method
+            let (mut t0, mut t1) = (0.0f64, best);
+            let mut hit = true;
+            for (a, lo, hi) in [(0usize, r.x0.min(r.x1), r.x0.max(r.x1)), (1, r.y0.min(r.y1), r.y0.max(r.y1))] {
+                if d[a].abs() < 1e-12 {
+                    if o[a] < lo || o[a] > hi {
+                        hit = false;
+                        break;
+                    }
+                } else {
+                    let (mut ta, mut tb) = ((lo - o[a]) / d[a], (hi - o[a]) / d[a]);
+                    if ta > tb {
+                        std::mem::swap(&mut ta, &mut tb);
+                    }
+                    t0 = t0.max(ta);
+                    t1 = t1.min(tb);
+                    if t0 > t1 {
+                        hit = false;
+                        break;
+                    }
+                }
+            }
+            if hit {
+                best = best.min(t0);
+            }
+        }
+        best
+    }
+
     /// Bounding box in the local frame.
     pub fn local_bounds(&self) -> Option<[f64; 4]> {
         let e = self.extent?;
@@ -273,6 +312,14 @@ mod tests {
         // the spawn point is the PX4 local origin
         assert_eq!(fp.to_local.apply([2.0, 3.0]), [0.0, 0.0]);
         assert_eq!(fp.local_bounds().unwrap(), [-2.0, -3.0, 8.0, 5.0]);
+        // clearance: from the local origin (scene 2,3) south hits the wall at y 0.1 -> 2.9 m;
+        // the 0.8 m table is ignored for min_top 1.0 but blocks for min_top 0.5
+        let south = -std::f64::consts::FRAC_PI_2;
+        assert!((fp.clearance_along([0.0, 0.0], south, 1.0, 10.0) - 2.9).abs() < 1e-9);
+        assert_eq!(fp.clearance_along([0.0, 0.0], 0.0, 1.0, 10.0), 10.0);
+        let sw = (-1.0f64).atan2(-1.0); // towards the table at scene (1..2, 1..2)
+        assert!(fp.clearance_along([0.0, 0.0], sw, 0.5, 10.0) < 1.5);
+        assert!(fp.clearance_along([0.0, 0.0], sw, 1.0, 10.0) > 2.0);
     }
 
     #[test]

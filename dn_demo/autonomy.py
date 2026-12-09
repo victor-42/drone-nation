@@ -36,6 +36,8 @@ from dn_demo.modules import BEHAVIOURS, list_avoidance, load_avoidance
 from dn_demo.sensing import tier1_depth_camera_config
 from dn_sim.sensors.depth import camera_rotation
 
+GCS_IFACE = 1          # major version of the GCS <-> drone ROS interface (docs/GCS_INTERFACE.md)
+
 
 def body_rotation(q_wxyz) -> np.ndarray:
     """3x3 body->world rotation of a unit quaternion (w, x, y, z)."""
@@ -63,6 +65,16 @@ class AutonomyConfig:
 
 
 class AutonomyCore:
+    @property
+    def behaviour(self) -> str:
+        return self._behaviour
+
+    @behaviour.setter
+    def behaviour(self, name: str):
+        if getattr(self, "_behaviour", None) != name:
+            self.behaviour_since = time.time()
+        self._behaviour = name
+
     def __init__(self, cfg: AutonomyConfig | None = None, *, loader=load_avoidance, clock=time.monotonic):
         self.cfg = cfg or AutonomyConfig()
         self.loader = loader
@@ -98,6 +110,10 @@ class AutonomyCore:
         self.step_count = 0
         self.last_plan_ms = 0.0
         self._last_wm = -1e9
+        # GCS interface v1 extras (docs/GCS_INTERFACE.md): wall-clock "since" stamps, candidates, errors
+        self.avoidance_since = time.time()
+        self.last_candidates: list[dict] = []
+        self.last_error: str | None = None
 
     # ------------------------------------------------------------------ inputs
     def reset_map(self):
@@ -187,10 +203,12 @@ class AutonomyCore:
                     self.avoidance_id, self.avoidance_path, self.avoidance_error = module_id, \
                         (str(path) if path else None), None
                     self.avoidance_source = source
+                    self.avoidance_since = time.time()
                     self._event(f"avoidance -> {module_id}" + (f" ({path})" if path else ""))
             except Exception as err:  # noqa: BLE001 - report and keep the previous layer
                 with self.lock:
                     self.avoidance_error = f"{module_id}: {err}"
+                    self.last_error = self.avoidance_error
                     self._event(f"avoidance {module_id} NOT loaded: {err}")
             finally:
                 with self.lock:
@@ -356,12 +374,17 @@ class AutonomyCore:
                 cands, _ = self.cand_gen.generate(self.wm, pos, yaw, self.rng)
             cands = [c for c in cands if c.kind != "fallback"] or cands
             self.n_candidates = len(cands)
+            self.last_candidates = [{"x": round(float(c.position[0]), 3), "y": round(float(c.position[1]), 3),
+                                     "yaw": round(float(c.yaw), 3), "kind": c.kind, "selected": False}
+                                    for c in cands[:40]]
             if not cands:
                 with self.lock:
                     self._enter_hold("search: no candidates left")
                 return
             idx = self.planner.select(PlannerContext(now, pos, yaw, cands, self.wm))
             cd = cands[idx]
+            if idx < len(self.last_candidates):
+                self.last_candidates[idx]["selected"] = True
             with self.lock:
                 if self.behaviour != "search":
                     return
@@ -409,7 +432,38 @@ class AutonomyCore:
                 "n_candidates": self.n_candidates, "v_cmd": r(self.last_v), "action": r(self.last_action),
                 "known_area_m2": round(float(self.wm.occ.known_area()), 1), "plan_ms": round(self.last_plan_ms, 1),
                 "events": list(self.events)[-25:],
+                # GCS interface v1 (additive, docs/GCS_INTERFACE.md)
+                "iface": GCS_IFACE, "behaviour_since": self.behaviour_since, "avoidance_since": self.avoidance_since,
+                "behaviours": list(BEHAVIOURS), "candidates": list(self.last_candidates),
+                "seen_area_m2": round(float(self.wm.coverage.seen.sum()) * self.wm.coverage.spec.resolution ** 2, 1),
+                "shield": {"interventions": getattr(self.runtime, "interventions", None),
+                           "steps": getattr(self.runtime, "steps", None)},
+                "last_error": self.last_error,
             }
+
+    def coverage_grid(self, factor: int = 1) -> dict:
+        """Coverage for display (GCS interface v1): int8 grid, row-major over (ix, iy): -1 = no depth
+        surface known, 0 = surface known but not yet seen by the RGB camera within detection range,
+        100 = seen."""
+        with self.lock:
+            cov = self.wm.coverage
+            seen, surface, spec = cov.seen.copy(), cov.surface.copy(), cov.spec
+        nx, ny = seen.shape[0] // factor, seen.shape[1] // factor
+        s = seen[:nx * factor, :ny * factor].reshape(nx, factor, ny, factor).any(axis=(1, 3))
+        k = surface[:nx * factor, :ny * factor].reshape(nx, factor, ny, factor).any(axis=(1, 3))
+        g = np.full((nx, ny), -1, dtype=np.int8)
+        g[k] = 0
+        g[s] = 100
+        return {"origin": [float(spec.extent[0]), float(spec.extent[1])], "resolution": spec.resolution * factor,
+                "shape": [nx, ny], "data": g}
+
+    def objects(self) -> list[dict]:
+        """Object (bear) belief hypotheses (GCS interface v1). Empty without a detector."""
+        with self.lock:
+            hyps = list(self.wm.belief.hypotheses.values())
+        return [{"id": int(h.id), "class": h.class_name, "position": [round(float(v), 3) for v in h.position],
+                 "confidence": round(float(h.confidence), 3), "confirmed": bool(h.confirmed),
+                 "n_detections": int(h.n_detections)} for h in hyps]
 
     def map_grid(self, factor: int = 2) -> dict:
         """Occupancy for display: int8 grid (-1 unknown, 0 free, 100 occupied), row-major over (ix, iy)

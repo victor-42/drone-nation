@@ -22,6 +22,7 @@ crossbeam-channel = "0.5"
 ureq = { version = "2", default-features = false, features = ["json"] }
 zenoh = { version = "1.10", default-features = false, features = ["transport_tcp", "transport_udp"] }
 serialport = { version = "4", default-features = false }
+egui = ">=0.31, <0.34"
 eframe = { version = ">=0.31, <0.34", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "persistence"] }
 egui_plot = ">=0.31, <0.35"
 gilrs = "0.11"

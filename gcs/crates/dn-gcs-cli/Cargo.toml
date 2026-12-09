@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 dn-gcs-core.workspace = true
+mavlink.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 clap.workspace = true

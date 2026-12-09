@@ -1,0 +1,29 @@
+////
+//// zenoh-bridge-ros2dds configuration for the DroneNation GCS link (docs/GCS_INTERFACE.md).
+//// Started by the demo supervisor (dn_demo/launch.py, process "zenoh"); on the drone the same file is
+//// used with a WiFi listen endpoint:  zenoh-bridge-ros2dds -c configs/zenoh/bridge.json5 -l tcp/0.0.0.0:7447
+////
+//// Only the GCS interface topics are routed (no /fmu/* PX4 topics, no point clouds), so the WiFi link
+//// carries a few kB/s.
+////
+{
+  plugins: {
+    ros2dds: {
+      nodename: "dn_zenoh_bridge",
+      allow: {
+        publishers: ["/dn/autonomy/status", "/dn/executive/status", "/dn/autonomy/map", "/dn/autonomy/coverage",
+                     "/dn/autonomy/objects", "/dn/gcs/pong"],
+        subscribers: ["/dn/autonomy/command"],
+        service_servers: [],
+        service_clients: [],
+        action_servers: [],
+        action_clients: [],
+      },
+      pub_max_frequencies: ["/dn/autonomy/map=2", "/dn/autonomy/coverage=1"],
+      pub_priorities: ["/dn/executive/status=2:express", "/dn/gcs/pong=2:express", "/dn/autonomy/map=6",
+                       "/dn/autonomy/coverage=6"],
+    },
+  },
+  mode: "router",
+  scouting: { multicast: { enabled: false } },
+}

@@ -21,6 +21,7 @@ pub mod mav;
 pub mod px4;
 pub mod record;
 pub mod ros;
+pub mod session;
 pub mod simctl;
 pub mod sticks;
 pub mod util;

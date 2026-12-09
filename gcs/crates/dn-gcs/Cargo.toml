@@ -13,6 +13,7 @@ gamepad = ["dep:gilrs"]
 [dependencies]
 dn-gcs-core.workspace = true
 eframe.workspace = true
+egui.workspace = true
 egui_plot.workspace = true
 gilrs = { workspace = true, optional = true }
 anyhow.workspace = true
