@@ -57,8 +57,11 @@ def run_checks(cfg: VehicleConfig, n: int = 4, seed: int = 0) -> list[Check]:
     model.reset(ids, pos=torch.tensor([[0.0, 0.0, 50.0]] * n), resample=False)
     model.motor_f[:] = 0
     v0 = model.vel[:, 2].clone()
+    # motors stopped: with an ESC map (armed idle omega = offset > 0) a zero command still spins the rotors,
+    # so command the u that gives omega = 0
+    f_off = -af.esc_omega_offset / af.esc_omega_scale * model.f_max if af.esc_omega_scale > 0 else 0.0
     for _ in range(50):
-        model._plant(torch.zeros(n, 4))
+        model._plant(torch.full((n, 4), f_off))
     a = float(((model.vel[:, 2] - v0) / (50 * model.dt)).mean())
     checks.append(Check("free_fall_accel", abs(a + G) < 0.3, round(a, 3), "-9.81 +- 0.3 (small drag)"))
 
