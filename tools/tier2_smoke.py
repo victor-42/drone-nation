@@ -22,6 +22,7 @@ parser.add_argument("--seed", type=int, default=3)
 parser.add_argument("--vehicle", choices=["x500", "iris"], default="x500")
 parser.add_argument("--policy", default="vfh", help="vfh | straight_shield | <onnx path or run id>")
 parser.add_argument("--max_wall_s", type=float, default=600.0)
+parser.add_argument("--empty", action="store_true", help="debug: no scene, start at origin")
 args = parser.parse_args()
 
 from isaacsim import SimulationApp  # noqa: E402
@@ -68,7 +69,8 @@ def main():
     scene = IndoorSceneGenerator().generate(args.seed)
     env = FlightEnvelope()
     goal = pick_subgoal(scene, env)
-    world, vehicle = make_world(scene, args.vehicle)
+    world, vehicle = make_world(None if args.empty else scene, args.vehicle,
+                                start=(0.0, 0.0) if args.empty else None)
     world.reset()
     dt = world.get_physics_dt()
     builder = LocalNavObsBuilder()
