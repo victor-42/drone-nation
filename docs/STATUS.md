@@ -59,6 +59,17 @@ PPO learns (explained variance 0.61, no collapse), but this is far from converge
 that the pipeline works. VFH+ with the shield reaches its goals in the same env (smoke eval).
 Real training belongs on the GPU (Isaac Lab, ≥ 10k steps/s target).
 
+## Phase 1 on the GPU workstation (Isaac Sim 5.1 + Isaac Lab v2.3.2 + PX4 v1.14.3 + Pegasus v5.1.0)
+
+Setup: `tools/setup_workstation.sh` (user space, pinned versions). Details and numbers: ADR 0005.
+- Vehicle env in Isaac Lab (`dn_sim/isaac/quad_isaac.py`) flies with the shared PX4-like controller;
+  hover holds, PhysX and CPU integration agree to 3 decimals.
+- Throughput: 87,900 env-steps/s at 4096 envs (phase-0 gate 10k: passed).
+- PX4 SITL in Pegasus flown in OFFBOARD via MAVLink (`tools/pegasus_sysid.py`).
+- **sysID gate Tier 1 vs Tier 2: PASS on all four axes** (vx, vy, vz, yaw) for the Iris, after fixing
+  the yaw loop and the yaw desaturation in the PX4-like model.
+- Not yet: X500 in Tier 2, repeated/multi-amplitude sysID, the scene in Isaac (local-nav task port).
+
 ## Scaffolds / not run yet
 
 - `dn_sim/isaac/local_nav_isaac.py` — Isaac Lab task (config consistency is tested; no Isaac here).
