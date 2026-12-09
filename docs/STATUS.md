@@ -1,6 +1,6 @@
 # Status of the v1 draft
 
-*Last updated 2026-12-09. Branch `main`.*
+*Last updated 2026-12-09. Branch `phase3` (phase-3 section below; the rest as on `main`).*
 
 ## What exists and is verified (CPU, no Isaac / ROS / PX4)
 
@@ -85,6 +85,88 @@ Setup: `tools/setup_workstation.sh` (user space, pinned versions). Details and n
 - Next: depth noise statistics, RGB camera on the Pegasus X500 in a generated scene, dynamic actors in
   USD, local-nav throughput work.
 
+## Phase 3: local-nav policy (branch `phase3`, RTX 3090) - gate NOT passed
+
+Decisions and setup: ADR 0006. Run store `$DN_RUNS_DIR=~/dn_runs` on the workstation; summary copies of
+every report quoted here are in `docs/results/phase3/`.
+
+**Training runs** (`python -m tools.runs list`):
+
+| run | what | iterations | best val (mean success static+dynamic, val split, 128 eps each) |
+|---|---|---|---|
+| `20261209-184555_p3_main_d56a20d15b4b` | first attempt, default reward weights: learned to crash on purpose (ADR 0006 §5); stopped | 144 | 0.160 (it 25) |
+| `20261209-190747_p3_main_r2_307a0306af2b` | **main run**, `configs/train/local_nav_gpu.yaml`, 5-stage curriculum, 147 M env steps, 1 h 53 min | 1120 | **0.879** (it 975: static 0.906, dynamic 0.852) |
+| `20261209-210145_p3_ft_98d1fbcb44f3` | fine-tune of main best (no entropy bonus, crash -40, lower LR); stopped, no gain | 126 | 0.859 (it 50) |
+| `20261209-211610_p3_ft_facevel_efe67e92b016` | fine-tune with 50 % face-commanded-velocity yaw | 300 | 0.852 (it 175; val mix includes the new yaw mode) |
+
+The policy evaluated below is the main run's `best.pt` / `exports/best.onnx` (iteration 975, chosen on the
+val split only).
+
+**Tier 1 held-out test** (`python -m dn_learning.eval_local_nav --policy <main run>:best --shielded
+--baselines vfh straight_shield --split test --episodes 256`): 32 test-split scenes (held-out furniture
+kinds), Tier-2 vehicle (nominal Pegasus X500 + PX4-like controller, no randomisation), same 256 planned
+episodes for every controller, 1.5-5 m sub-goals, 95 % bootstrap CIs.
+Reports: `test_20261209-212231_main.json`, `test_20261209-213518_main_facevel.json`.
+
+| condition | policy | policy + CBF shield | VFH+ (+shield) | straight + shield | policy - VFH (paired) |
+|---|---|---|---|---|---|
+| static, yaw faces sub-goal | **0.906** [0.871, 0.941] | 0.902 [0.863, 0.941] | 0.789 [0.738, 0.836] | 0.750 [0.695, 0.801] | +0.117 [0.066, 0.168] |
+| dynamic (1-3 people), yaw faces sub-goal | **0.805** [0.758, 0.852] | 0.809 [0.762, 0.855] | 0.668 [0.613, 0.723] | 0.637 [0.582, 0.691] | +0.137 [0.082, 0.191] |
+| static, yaw faces commanded velocity | 0.855 [0.812, 0.898] | 0.887 [0.848, 0.926] | 0.785 [0.734, 0.832] | 0.770 [0.719, 0.820] | +0.070 [0.027, 0.117] |
+| dynamic, yaw faces commanded velocity | 0.727 [0.676, 0.777] | 0.723 [0.668, 0.773] | 0.668 [0.613, 0.723] | 0.664 [0.605, 0.723] | +0.059 [0.016, 0.105] |
+| static, training yaw mix (50 % goal / 30 % fixed / 20 % spin) | 0.844 [0.801, 0.891] | 0.848 [0.801, 0.891] | 0.773 [0.723, 0.824] | 0.734 [0.680, 0.789] | +0.070 [0.016, 0.125] |
+| dynamic, training yaw mix | 0.730 [0.680, 0.785] | 0.727 [0.672, 0.781] | 0.656 [0.602, 0.715] | 0.621 [0.566, 0.676] | +0.074 [0.023, 0.129] |
+
+Success = reaching the sub-goal (0.3 m) within 20 s without collision; failures are almost all collisions
+(time-outs <= 2.7 %). Speed (path length / time, successful episodes): policy 1.37 m/s static and
+1.36 m/s dynamic (yaw facing the goal), VFH 1.11 / 1.09 m/s; the action limit is 2 m/s. The CBF shield
+intervenes in 39 % (static) / 43 % (dynamic) of the policy's steps and does not change its success in
+Tier 1 (paired difference +0.004 [-0.023, 0.031], static).
+The policy beats both baselines in every condition (all paired CIs above 0). The classical planners
+collide often (VFH+ 0.195 static): they command 1.5 m/s and rely on the shield, which assumes a fast
+velocity response, while the PX4-like vehicle responds with tau ~0.55 s plus dead time (ADR 0005).
+
+**Tier 2 through PX4 SITL** (`python -m tools.tier2_eval_local_nav --policy <main run>:best --shielded
+--baseline vfh --split test --n_scenes 30 --legs 3`): Isaac Sim 5.1 + Pegasus X500 + PX4 v1.14.3
+(instance 1), headless, 30 test-split scenes, a chain of 3 sub-goals (3-5 m path distance) per scene,
+static scenes only, yaw faces the sub-goal, collision = the Tier-1 rule on the ground-truth height map.
+After a collision the remaining legs of the scene are not flown. 59 min wall for 90 launches.
+Report: `tier2_20261209-210144.json`.
+
+| controller | legs flown | success (flown legs) | success (all 90 planned legs) | collision | collision-free scenes | speed (succ.) |
+|---|---|---|---|---|---|---|
+| policy (ONNX) | 82 | 0.866 [0.793, 0.939] | 0.789 [0.700, 0.867] | 0.134 [0.061, 0.207] | 0.633 [0.467, 0.800] | 1.48 m/s |
+| **policy + CBF shield** | 88 | **0.943** [0.886, 0.989] | **0.922** [0.867, 0.967] | 0.045 [0.011, 0.091] | 0.867 [0.733, 0.967] | 1.37 m/s |
+| VFH+ (+shield) | 73 | 0.808 [0.712, 0.890] | 0.656 [0.556, 0.744] | 0.192 [0.110, 0.288] | 0.533 [0.367, 0.700] | 1.22 m/s |
+
+Paired over the 30 scenes (share of planned legs reached): policy+shield - VFH = +0.267 [0.111, 0.422];
+policy - VFH = +0.133 [-0.022, 0.289] (not resolved). Unlike Tier 1, the shield clearly helps through
+PX4 (+0.133 [0.033, 0.244] per scene vs. the bare policy).
+
+**Gate (PLAN §5, phase 3): not passed.**
+- Held-out static >= 95 %: no - best 0.906 [0.871, 0.941] (CI excludes 0.95).
+- Held-out dynamic >= 90 % at 1.5-2 m/s: no - 0.805 [0.758, 0.852]; mean speed 1.36 m/s, below 1.5.
+- Beats the baselines: yes, in every Tier-1 condition (paired CIs > 0) and in Tier 2 with the shield.
+- Same policy >= 90 % in Tier 2 through PX4: policy + shield 0.922 of all planned legs (0.943 of flown
+  legs), CI lower bound 0.867; the bare policy 0.789. Static scenes only, 30 scenes.
+- Why it falls short: validation success plateaued from iteration ~550 (val 0.88-0.93 static) and two
+  fine-tunes did not move it; nearly all failures are collisions (time-outs <= 2.7 %), more with people
+  in the scene. Next steps: (1) the depth sensor model - the actor
+  sees an 87 deg camera and a 1.5 s memory; a longer / denser memory or a second camera would remove
+  the blind-side collisions (the mix-yaw conditions are 6-8 points worse than face-goal); (2) make the
+  shield part of training (the policy learns to fly with it - Tier 2 shows the combination is what works
+  through PX4) and tune its margin for the PX4 response; (3) a speed incentive or curriculum on v_max to
+  reach 1.5-2 m/s; (4) people in Tier 2 (moving USD actors) - Tier 2 is static only for now; (5) more
+  Tier-2 scenes (30 scenes gives +-8 points).
+
+**Tooling added in phase 3** (see ADR 0006): resumable runs (`--resume`, SIGTERM-safe), `stages.json`,
+`status.json` with stage/iteration/best, periodic val evals in `eval/`, `best.pt` + `exports/best.onnx`
+/ `final.onnx`, `init_from` fine-tuning, `python -m tools.runs list|show|compare|table`,
+`tools/profile_local_nav.py`, plan-based paired evaluation (`dn_learning/eval_local_nav.py`), Tier-2
+evaluation (`tools/tier2_eval_local_nav.py` + `tools/tier2_local_nav_worker.py`).
+Throughput (4096 envs, `profile_*.json`): reduced 48.4k, px4_like 41.7k env-steps/s (23.9k without the
+CUDA graph); env init 15-17 s.
+
 ## Scaffolds / not run yet
 
 - `dn_sim/isaac/local_nav_isaac.py` — Isaac Lab task (config consistency is tested; no Isaac here).
@@ -99,7 +181,8 @@ Setup: `tools/setup_workstation.sh` (user space, pinned versions). Details and n
 - 2.5D world: no overhangs, bears never occlude, doors floor-to-ceiling (ADR 0002).
 - Fixed cruise height; bears only on supports ≤ 1.4 m (ADR 0003).
 - Drag / angular-drag / yaw normalisation of the PX4-like model are placeholders until the sysID gate.
-- PPO resume from a checkpoint is not implemented yet (optimizer, LR and RNG are saved).
+- Resume restores optimiser, LR, all RNGs, stage and iteration, but episodes in flight restart (not
+  bit-identical to an uninterrupted run).
 - Detector noise model is uncalibrated (phase 4: calibrate against YOLO on rendered frames).
 - Classical planner: 4/20 episodes hit the time budget; mostly objects next to furniture that are
   detected only rarely (partial occlusion). Multi-height / closer verify views would help.

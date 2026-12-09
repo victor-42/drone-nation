@@ -10,19 +10,21 @@ Status: accepted (2026-12-09), branch `phase3`
   passed the sysID gate against PX4 SITL (ADR 0005). An Isaac Lab port would add PhysX contacts and RTX
   sensors, neither of which the 2.5D local-nav task needs (collisions are height-map tests, depth is a
   ray cast in the same height map in Tier 1 *and* in the Tier-2 tool).
-- Throughput after the work below (RTX 3090, 4096 envs, measured with `tools/profile_local_nav.py`,
-  GPU shared with the demo agent's Isaac Sim so numbers fluctuate): reduced vehicle ~51k env-steps/s,
-  px4_like ~25k (before: 9.8k / launch-bound). Enough for ~150 M env steps in a few hours.
+- Throughput after the work below (RTX 3090, 4096 envs, 128 scenes, random actions,
+  `tools/profile_local_nav.py`, reports in `$DN_RUNS_DIR/profiles/local_nav_4096_*.json`; a headless
+  Tier-2 Isaac Sim was running on the same GPU): reduced vehicle 48.4k env-steps/s, px4_like 41.7k with
+  the CUDA graph (23.9k without); phase 2 measured ~9.8k (reduced, launch-bound). The main run
+  (147 M env steps, 1120 iterations, 45 validations) took 1 h 53 min (stages.json: 19:08-21:01).
 - Revisit an Isaac Lab port when the task needs 3D geometry (overhangs, ADR 0002) or rendered depth.
 
 ### 2. Throughput work on the torch env
 - **Episode pool** (`LocalNavConfig.goals_per_scene`, `start_candidates`, `pool_max_dist`): per scene
   32 goals with precomputed cost-to-go fields on the device and up to 256 start cells with path distance
   (multi-source scipy Dijkstra on a reused graph). Resets only index into the pool (vectorised numpy, no
-  Dijkstra in the step loop). Env init 50 s -> 14 s (4096 envs); resets were ~50 % of the step time.
+  Dijkstra in the step loop). Env init ~50 s (phase 2) -> 15-17 s (4096 envs, 128 scenes).
 - **CUDA graph** for the PX4-like vehicle (`LocalNavConfig.cuda_graph`, default on, cuda only): all 25
   physics sub-steps (2 ms) of one 50 ms control step are replayed as one captured graph; vehicle step
-  88 ms -> 24 ms at 4096 envs. Same arithmetic as the eager path (`tests/test_vehicle_graph.py`).
+  88 ms -> 15 ms at 4096 envs. Same arithmetic as the eager path (`tests/test_vehicle_graph.py`).
 - No host sync per physics step (`ground.any()` removed; identical result).
 - Not done: the depth ray cast is compute-bound (128 rays x 100 samples per env) and is now the largest
   cost; a hierarchical (coarse-then-fine) ray march would roughly halve the step time.
@@ -64,8 +66,16 @@ flight restart (not bit-identical to an uninterrupted run). SIGTERM/SIGHUP stop 
   pool: every controller flies exactly the same episodes, each counted once (fixes the old per-env quota
   bias), and differences are paired (`paired_difference_ci`).
 - Held-out test split (32 scenes incl. held-out furniture kinds), 256 episodes per condition, conditions
-  static / dynamic (1-3 people), each with the yaw facing the sub-goal (how Tier 2 and the executive fly)
-  and with the training yaw mix (50 % face goal, 30 % fixed, 20 % spinning).
+  static / dynamic (1-3 people), each with the yaw facing the sub-goal (as in tools/tier2_smoke), facing
+  the commanded velocity (yaw mode 3, `yaw_face_velocity_prob`) and with the training yaw mix (50 % face
+  goal, 30 % fixed, 20 % spinning). Policies are also evaluated behind the CBF shield (`--shielded`).
 - Tier 2: `tools/tier2_eval_local_nav.py`, one headless Isaac Sim + Pegasus + PX4 SITL (instance 1)
   process per scene and controller, the same planned chain of 3-5 m sub-goals for each controller,
   collision = the Tier-1 rule on the ground-truth height map.
+
+## Consequences (results in docs/STATUS.md, phase-3 section)
+- The policy beats VFH+ and straight+shield on every held-out condition, but misses the phase-3 gate
+  (static 0.906, dynamic 0.805 at ~1.4 m/s in Tier 1).
+- Deploy the policy **behind the CBF shield**: in Tier 2 through PX4 the shield lifts the policy from
+  0.789 to 0.922 of planned legs (it does not change Tier-1 success), so the shield belongs into
+  training next (PLAN §3.2), together with a richer depth memory and a speed curriculum.

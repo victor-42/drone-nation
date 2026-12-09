@@ -1,0 +1,26 @@
+{
+ "state": "finished",
+ "updated": "2026-12-09T21:00:53",
+ "stage": "px4_dynamic",
+ "stage_index": 4,
+ "iteration": 1120,
+ "total_iterations": 1120,
+ "last": {
+  "ep/success": 0.8329930305480957,
+  "ep/collision": 0.16088199615478516,
+  "fps": 40362.567947562915
+ },
+ "best": {
+  "checkpoint": "ckpt/best.pt",
+  "metric": "val/success",
+  "value": 0.87890625,
+  "iteration": 975,
+  "stage": "px4_dynamic",
+  "eval": "eval/val_it000975.json",
+  "onnx": "exports/best.onnx"
+ },
+ "final": {
+  "checkpoint": "ckpt/final.pt",
+  "onnx": "exports/final.onnx"
+ }
+}
