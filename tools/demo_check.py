@@ -136,10 +136,10 @@ def main():
         post("/api/gcs/mode", {"mode": "Position"})
         wait_for(lambda s, r: r["mode"] == "Position", 10)
         s, r0 = state()
-        sticks.value = {"x": 0.6, "y": 0.0, "z": 0.5, "r": 0.0}
+        sticks.value = {"x": 1.0, "y": 0.0, "z": 0.5, "r": 0.0}
+        time.sleep(3.5)
+        sticks.value = {"x": 0.0, "y": 0.0, "z": 0.5, "r": 1.0}
         time.sleep(4.0)
-        sticks.value = {"x": 0.0, "y": 0.0, "z": 0.5, "r": 0.5}
-        time.sleep(3.0)
         sticks.value = {"x": 0.0, "y": 0.0, "z": 0.5, "r": 0.0}
         ok, r1 = wait_for(lambda s, r: r["vel"] and math.hypot(*r["vel"][:2]) < 0.15, 20)
         moved = dist(r0["pos"], r1["pos"])

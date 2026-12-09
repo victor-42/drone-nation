@@ -41,6 +41,7 @@ INDOOR_PROFILE: dict[str, float] = {
     "MPC_Z_VEL_MAX_DN": 0.7,
     "MPC_TKO_SPEED": 0.8,
     "MPC_LAND_SPEED": 0.5,
+    "NAV_MC_ALT_RAD": 0.15,      # take-off counts as done within this of the target (default 0.8 m!)
 }
 
 SEVERITY = ["EMERGENCY", "ALERT", "CRITICAL", "ERROR", "WARNING", "NOTICE", "INFO", "DEBUG"]
