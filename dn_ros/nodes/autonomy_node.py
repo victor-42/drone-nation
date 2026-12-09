@@ -34,7 +34,7 @@ except ImportError as err:  # pragma: no cover
 
 from dn_core.interfaces import StateEstimate
 from dn_demo.autonomy import AutonomyConfig, AutonomyCore
-from dn_demo.sensing import unpack_depth
+from dn_demo.sensing import unpack_depth_frames
 from dn_ros.nodes.px4_bridge_node import PX4_SUB_QOS
 from dn_ros.px4_frames import frd_to_flu, ned_to_enu, quat_ned_frd_to_enu_flu
 
@@ -87,7 +87,7 @@ class AutonomyNode(Node):
         self.last_odom = st.stamp
 
     def _on_depth(self, msg):
-        self.core.on_depth(unpack_depth(msg.data, self._now()))
+        self.core.on_depth(unpack_depth_frames(msg.data, self._now()))
         self.n_depth += 1
 
     def _on_command(self, msg):

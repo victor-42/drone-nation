@@ -44,7 +44,7 @@ from dn_core.sensor_rig import SensorRigConfig, mount_rotation, rig_config, rig_
 from dn_sim.scenes.indoor import IndoorSceneGenerator, SceneConfig, seeds_for_split
 from dn_sim.vehicle.airframe import VehicleConfig
 from dn_sim.vehicle.px4_like import PX4LikeQuad, ReducedVelocityModel
-from dn_sim.vehicle.torch_math import quat_rotate, quat_rotate_inv
+from dn_sim.vehicle.torch_math import quat_rotate, quat_to_rotmat
 
 N_PRIV_RAYS = 16
 PRIVILEGED_DIM = N_PRIV_RAYS + 1 + 5 + 1   # ranges, cost-to-go, nearest actor (rel pos, vel, dist), clearance
@@ -78,6 +78,7 @@ class LocalNavConfig:
     rig_preset: str = ""                  # "" = use `rig`; "aos7" | "x500_d435" (old forward camera, ablation)
     ray_step: float = 0.05                # ray-march step of the sensor model (m)
     sense_aux: bool = True                # also cast the up/down single-point ranges (env.aux_ranges)
+    compile_sensing: bool = True          # CUDA: torch.compile the full-batch ray cast / clearing / binning
     reward: LocalNavRewardConfig = field(default_factory=LocalNavRewardConfig)
     vehicle_model: str = "reduced"        # reduced | px4_like
     vehicle: VehicleConfig = field(default_factory=VehicleConfig)
@@ -282,16 +283,21 @@ class LocalNavEnv:
                  ids: torch.Tensor | None = None) -> torch.Tensor:
         """origin (B,3), dirs (B,R,3) world, ts (S,) for the envs `ids` (all if None).
         Returns hit distance (B,R) (ts[-1] if nothing was hit)."""
+        full = ids is None or len(ids) == self.n
         ids = torch.arange(self.n, device=self.device) if ids is None else ids
-        pts = origin[:, None, None, :] + dirs[:, :, None, :] * ts[None, None, :, None]    # (B,R,S,3)
         sc = self.scene_idx[ids]
+        apos, _, arad, aheight, aon = self.actor_state(t, ids)
+        fn = self._maybe_compiled("raycast", self._raycast_core) if full else self._raycast_core
+        return fn(origin, dirs, ts, sc, apos, arad, aheight, aon)
+
+    def _raycast_core(self, origin, dirs, ts, sc, apos, arad, aheight, aon):
+        pts = origin[:, None, None, :] + dirs[:, :, None, :] * ts[None, None, :, None]    # (B,R,S,3)
         h = self._lookup(self.height, sc[:, None, None], pts[..., :2], 1e3)
         z = pts[..., 2]
         solid = (z < h) | (z <= 0.0) | (z >= self.ceiling[sc][:, None, None])
-        apos, _, arad, aheight, aon = self.actor_state(t, ids)
         for j in range(apos.shape[1]):
             d2 = ((pts[..., :2] - apos[:, None, None, j]) ** 2).sum(-1)
-            solid |= (d2 < arad[:, j, None, None] ** 2) & (z < aheight[:, j, None, None]) & aon[:, j, None, None]
+            solid = solid | ((d2 < arad[:, j, None, None] ** 2) & (z < aheight[:, j, None, None]) & aon[:, j, None, None])
         hit = solid.any(-1)
         first = torch.argmax(solid.to(torch.int8), dim=-1)
         return torch.where(hit, ts[first], ts[-1].expand_as(first.to(ts.dtype)))
@@ -611,7 +617,12 @@ class LocalNavEnv:
         self.mem_valid[ids, slot] = valid
         if not fresh and len(ids) == self.n:
             self.mem_idx = (self.mem_idx + 1) % self.mem_frames
-        rm = self._bin_memory(ids, pos, self.vehicle.yaw[ids])
+        if len(ids) == self.n:
+            rm = self._maybe_compiled("bin", self._bin_points)(self.mem_pts.reshape(self.n, -1, 3),
+                                                               self.mem_valid.reshape(self.n, -1), pos,
+                                                               self.vehicle.yaw)
+        else:
+            rm = self._bin_memory(ids, pos, self.vehicle.yaw[ids])
         if fresh:
             self.range_hist[ids] = rm[:, None].expand(-1, self.schema.history, -1, -1)
         else:
@@ -640,28 +651,50 @@ class LocalNavEnv:
         sensor (sensor frame from the sensor's own origin, zone = centre ray +- half the zone width) whose
         valid return is > the point's distance + tol. Same rule as LocalObstacleMemory (zone mode)."""
         B = len(ids)
-        P = self.mem_pts[ids].reshape(B, -1, 3)
-        b = quat_rotate_inv(quat[:, None, :].expand(-1, P.shape[1], -1), P - pos[:, None, :])     # body frame
-        see = torch.zeros(B, P.shape[1], dtype=torch.bool, device=self.device)
+        full = B == self.n
+        P = self.mem_pts if full else self.mem_pts[ids]
+        fn = self._maybe_compiled("see_through", self._see_through) if full else self._see_through
+        see = fn(P.reshape(B, -1, 3), pos, quat, dist, valid_ray, tol)
+        if full:
+            self.mem_valid &= ~see.reshape(B, self.mem_frames, -1)
+        else:
+            self.mem_valid[ids] &= ~see.reshape(B, self.mem_frames, -1)
+
+    def _see_through(self, P, pos, quat, dist, valid_ray, tol: float):
+        Rb = quat_to_rotmat(quat)                                                           # body -> world
+        rel = P - pos[:, None, :]
+        see = torch.zeros(P.shape[:2], dtype=torch.bool, device=P.device)
         for k, s in enumerate(self.sensors):
-            cs = (b - self.sensor_offset[k]) @ self.sensor_rot[k]                                # sensor frame
+            Rk = Rb @ self.sensor_rot[k]                                                    # sensor -> world
+            org = (Rb @ self.sensor_offset[k])                                              # (B,3) world offset
+            cs = torch.bmm(rel - org[:, None, :], Rk)                                       # sensor frame
+            x, y, z = cs[..., 0], cs[..., 1], cs[..., 2]
             ha, hv = math.radians(s.hfov_deg) / 2, math.radians(s.vfov_deg) / 2
-            az = torch.atan2(cs[..., 1], cs[..., 0])
-            el = torch.atan2(cs[..., 2], torch.sqrt(cs[..., 0] ** 2 + cs[..., 1] ** 2))
-            ia = torch.floor((ha - az) / (2 * ha / s.n_az)).long()
-            ie = torch.floor((hv - el) / (2 * hv / s.n_el)).long()
-            inside = (cs[..., 0] > 0) & (ia >= 0) & (ia < s.n_az) & (ie >= 0) & (ie < s.n_el)
-            ray = self.sensor_start[k] + ie.clamp(0, s.n_el - 1) * s.n_az + ia.clamp(0, s.n_az - 1)
-            ray_d = torch.gather(dist, 1, ray)
-            ray_ok = torch.gather(valid_ray, 1, ray)
-            see |= inside & ray_ok & (ray_d > cs.norm(dim=-1) + tol)
-        self.mem_valid[ids] &= ~see.reshape(B, self.mem_frames, -1)
+            fa = torch.floor((ha - torch.atan2(y, x)) * (s.n_az / (2 * ha)))
+            fe = torch.floor((hv - torch.atan2(z, torch.sqrt(x * x + y * y))) * (s.n_el / (2 * hv)))
+            inside = (x > 0) & (fa >= 0) & (fa < s.n_az) & (fe >= 0) & (fe < s.n_el)
+            ray = (self.sensor_start[k] + fe.clamp(0, s.n_el - 1) * s.n_az + fa.clamp(0, s.n_az - 1)).long()
+            ray_d = torch.where(valid_ray, dist, torch.full_like(dist, -1.0))
+            see = see | (inside & (torch.gather(ray_d, 1, ray) > torch.sqrt(x * x + y * y + z * z) + tol))
+        return see
+
+    def _maybe_compiled(self, name: str, fn):
+        """torch.compile'd version of a full-batch sensing kernel on CUDA (fuses the elementwise chains;
+        cfg.compile_sensing). Partial batches (resets) always run eagerly."""
+        if not (self.cfg.compile_sensing and self.device.type == "cuda"):
+            return fn
+        cache = self.__dict__.setdefault("_compiled", {})
+        if name not in cache:
+            cache[name] = torch.compile(fn, dynamic=False)
+        return cache[name]
 
     def _bin_memory(self, ids, pos, yaw) -> torch.Tensor:
-        rm = self.schema.range_map
         B = len(ids)
-        P = self.mem_pts[ids].reshape(B, -1, 3)
-        V = self.mem_valid[ids].reshape(B, -1)
+        return self._bin_points(self.mem_pts[ids].reshape(B, -1, 3), self.mem_valid[ids].reshape(B, -1), pos, yaw)
+
+    def _bin_points(self, P, V, pos, yaw) -> torch.Tensor:
+        rm = self.schema.range_map
+        B = P.shape[0]
         rel = P - pos[:, None, :]
         cy, sy = torch.cos(yaw)[:, None], torch.sin(yaw)[:, None]
         hx = cy * rel[..., 0] + sy * rel[..., 1]
@@ -675,7 +708,7 @@ class LocalNavEnv:
         ok = V & (ie >= 0) & (ie < rm.n_el) & (r < rm.max_range)
         idx = torch.where(ok, ie.clamp(0, rm.n_el - 1) * rm.n_az + ia, torch.zeros_like(ia))
         src = torch.where(ok, r, torch.full_like(r, rm.max_range))
-        out = torch.full((B, rm.n_el * rm.n_az), rm.max_range, **self.kw)
+        out = torch.full((B, rm.n_el * rm.n_az), rm.max_range, device=P.device, dtype=P.dtype)
         out = out.scatter_reduce(1, idx, src, reduce="amin", include_self=True)
         return (out / rm.max_range).reshape(B, rm.n_el, rm.n_az)
 

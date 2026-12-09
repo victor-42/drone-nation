@@ -2,12 +2,12 @@
 
     core = AutonomyCore()
     core.on_state(state)                 # StateEstimate in the PX4 local frame (ENU, origin = take-off spot)
-    core.on_depth(depth_points)          # DepthPoints in the same frame
+    core.on_depth(frames)                # rig frame: list of per-sensor DepthPoints (or one cloud), same frame
     sp = core.step(now)                  # 20 Hz: VelocitySetpoint (world ENU) or None
     core.plan(now)                       # 1-2 Hz, may be slow (global path, search candidates)
     core.command({"op": "set_avoidance", "id": "vfh"})   # runtime switching (see dn_demo.modules)
 
-Data flow per control step: depth -> LocalObstacleMemory -> 360 deg range map -> LocalNavObsBuilder
+Data flow per control step: range rig -> LocalObstacleMemory (per-zone clearing) -> 360 deg range map -> LocalNavObsBuilder
 (the exact Tier-1 observation) -> avoidance layer -> heading-frame action -> world velocity. The sub-goal
 comes from the behaviour: hold (P-controller, no avoidance needed), goto (A*-like path on the world
 model with unknown = free, sub-goal <= `subgoal_dist` ahead) or search (classical planner candidates).
@@ -33,8 +33,9 @@ from dn_core.planning.envelope import FlightEnvelope
 from dn_core.planning.planners import ClassicalPlanner, PlannerContext
 from dn_core.policy.local_nav_io import BaselineRuntime, LocalNavObsBuilder
 from dn_demo.modules import BEHAVIOURS, list_avoidance, load_avoidance
-from dn_demo.sensing import tier1_depth_camera_config
+from dn_demo.sensing import tier1_rig_config
 from dn_sim.sensors.depth import camera_rotation
+from dn_sim.sensors.detector import DetectorConfig
 
 
 def body_rotation(q_wxyz) -> np.ndarray:
@@ -69,7 +70,8 @@ class AutonomyCore:
         self.clock = clock
         self.env = FlightEnvelope(cruise_z=self.cfg.cruise_z)
         self.builder = LocalNavObsBuilder()
-        self.cam_cfg = tier1_depth_camera_config()
+        self.rig = tier1_rig_config()
+        self.det_cfg = DetectorConfig()          # (remote) detection camera: coverage frustum
         self.lock = threading.RLock()
         self.events: deque[dict] = deque(maxlen=60)
         self.avoidance_id = "vfh"
@@ -102,7 +104,7 @@ class AutonomyCore:
     # ------------------------------------------------------------------ inputs
     def reset_map(self):
         with self.lock:
-            self.memory = LocalObstacleMemory(self.builder.schema.range_map)
+            self.memory = LocalObstacleMemory.for_rig(self.builder.schema.range_map, self.rig.selected())
             self.wm = WorldModel.around((0.0, 0.0), self.cfg.map_half_extent, self.env)
             self.wm.occ.mark_free_disk((0.0, 0.0), self.env.inflation_radius + 0.1)
             self.cand_gen = CandidateGenerator()
@@ -117,16 +119,22 @@ class AutonomyCore:
             if first:
                 self._enter_hold("first state estimate")
 
-    def on_depth(self, depth: DepthPoints):
+    def on_depth(self, depth: DepthPoints | list[DepthPoints]):
+        frames = list(depth) if isinstance(depth, (list, tuple)) else [depth]
+        if not frames:
+            return
         with self.lock:
-            self.memory.insert(depth)
+            self.memory.insert_frame(frames)
             st = self.state
-            # no mapping while (nearly) on the floor: the camera then sees the floor at grazing angles and
+            stamp = max(d.stamp for d in frames)
+            # no mapping while (nearly) on the floor: the sensors then see the floor at grazing angles and
             # the 2.5D map gets spurious obstacles
-            if st is not None and st.position[2] > self.cfg.min_map_z and depth.stamp - self._last_wm >= self.cfg.wm_period:
-                self._last_wm = depth.stamp
-                rot = camera_rotation(st.yaw, self.cam_cfg.mount_pitch_deg, body_rotation(st.orientation))
-                self.wm.integrate(depth, rot, [], None)
+            if st is not None and st.position[2] > self.cfg.min_map_z and stamp - self._last_wm >= self.cfg.wm_period:
+                self._last_wm = stamp
+                # coverage ('searched') = returns inside the detection camera's frustum
+                rot = camera_rotation(st.yaw, self.det_cfg.mount_pitch_deg, body_rotation(st.orientation))
+                for d in frames:
+                    self.wm.integrate(d, rot, [], None)
 
     # ------------------------------------------------------------------ commands
     def command(self, cmd: dict) -> dict:

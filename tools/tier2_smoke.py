@@ -1,5 +1,5 @@
 """Tier 2 end-to-end smoke test of the shared basis: generated scene + X500 + PX4 SITL in Pegasus,
-depth (Tier-1 camera model at the true pose) -> LocalObstacleMemory -> LocalNavObsBuilder -> policy
+range rig (Tier-1 sensor-rig model at the true pose, ADR 0010) -> LocalObstacleMemory -> LocalNavObsBuilder -> policy
 runtime (VFH+ baseline or an ONNX policy) -> velocity setpoint over MAVLink offboard.
 
     $ISAACSIM_PYTHON -m tools.tier2_smoke --headless --seed 3 [--policy latest]
@@ -37,21 +37,12 @@ from dn_core.perception.range_map import LocalObstacleMemory  # noqa: E402
 from dn_core.planning.distance import DistanceField, nearest_free_cell  # noqa: E402
 from dn_core.planning.envelope import FlightEnvelope  # noqa: E402
 from dn_core.policy.local_nav_io import BaselineRuntime, LocalNavObsBuilder, OnnxPolicyRuntime  # noqa: E402
+from dn_demo.sensing import tier1_depth_camera_config, tier1_range_rig  # noqa: E402,F401  (legacy name kept)
 from dn_sim.scenes.indoor import IndoorSceneGenerator  # noqa: E402
-from dn_sim.sensors.depth import DepthCamera, DepthCameraConfig  # noqa: E402
-from dn_sim.tasks.local_nav import LocalNavConfig  # noqa: E402
 from dn_sim.tier2.mavlink_offboard import Offboard  # noqa: E402
 from dn_sim.tier2.pegasus_world import body_rotation, make_world, vehicle_state  # noqa: E402
 
 CRUISE_Z = 1.3
-
-
-def tier1_depth_camera_config() -> DepthCameraConfig:
-    """The depth camera exactly as the Tier-1 local-nav task simulates it (same rays, range, noise)."""
-    c = LocalNavConfig().camera
-    return DepthCameraConfig(n_az=c.n_az, n_el=c.n_el, hfov_deg=c.hfov_deg, vfov_deg=c.vfov_deg,
-                             mount_pitch_deg=c.mount_pitch_deg, min_range=c.min_range, max_range=c.max_range,
-                             sigma_base=c.sigma_base, sigma_z2=c.sigma_z2, hole_prob=c.hole_prob, hole_prob_far=0.0)
 
 
 def pick_subgoal(scene, env: FlightEnvelope, dist: float = 4.0) -> np.ndarray:
@@ -79,8 +70,8 @@ def main():
     else:
         from dn_learning.registry import find_policy
         runtime = OnnxPolicyRuntime(find_policy(args.policy))
-    cam = DepthCamera(tier1_depth_camera_config())
-    mem = LocalObstacleMemory(builder.schema.range_map)
+    rig = tier1_range_rig()                       # the Tier-1 sensor rig (ADR 0010) at the true pose
+    mem = LocalObstacleMemory.for_rig(builder.schema.range_map, rig.sensors)
     ob = Offboard()
     timeline = omni.timeline.get_timeline_interface()
     timeline.play()
@@ -119,8 +110,8 @@ def main():
                 runtime.reset()
         if phase in ("hover", "fly") and t - last_sense >= 0.05:          # 20 Hz like the Tier-1 control step
             last_sense = t
-            depth = cam.capture(scene, st.position, st.yaw, stamp=t, rng=rng, body_rot=body_rotation(st))
-            mem.insert(depth)
+            frames = rig.capture(scene, st.position, st.yaw, stamp=t, rng=rng, body_rot=body_rotation(st))
+            mem.insert_frame(frames)
             builder.push_range(mem.range_map(st.position, st.yaw, t))
             if phase == "fly":
                 obs = builder.build(st, goal)

@@ -1,9 +1,10 @@
-"""Simulated depth sensor node (simulator side, NOT part of the deployable autonomy).
+"""Simulated range-sensor node (simulator side, NOT part of the deployable autonomy).
 
 Receives the vehicle's ground-truth pose from the Isaac simulator (UDP JSON, dn_demo.session.GT_PORTS[0]),
-ray-casts the Tier-1 depth-camera model in the current scene (regenerated from the session's seed/split)
-and publishes the cloud in the PX4 local frame on /dn/sensor/depth (sensor_msgs/PointCloud2, layout in
-dn_demo.sensing) at 20 Hz. On hardware a real depth camera driver replaces this node.
+ray-casts the Tier-1 sensor-rig model (AOS 7: front ToF + 3x VL53L5CX, ADR 0010) in the current scene
+(regenerated from the session's seed/split) and publishes one rig frame in the PX4 local frame on
+/dn/sensor/depth (sensor_msgs/PointCloud2, per-sensor layout in dn_demo.sensing) at 20 Hz. On hardware the
+ToF / VL53L5CX drivers (zone returns) replace this node.
 
     python -m dn_ros.nodes.sim_depth_node
 """
@@ -22,10 +23,9 @@ except ImportError as err:  # pragma: no cover
     raise ImportError("dn_ros.nodes.sim_depth_node needs rclpy") from err
 
 from dn_demo.autonomy import body_rotation
-from dn_demo.sensing import FIELDS, POINT_STEP, pack_depth, shift_depth, tier1_depth_camera_config
+from dn_demo.sensing import FIELDS, POINT_STEP, pack_depth, shift_depth, tier1_range_rig
 from dn_demo.session import GT_PORTS, read_session
 from dn_sim.scenes.indoor import IndoorSceneGenerator
-from dn_sim.sensors.depth import DepthCamera
 
 
 class SimDepthNode(Node):
@@ -35,7 +35,7 @@ class SimDepthNode(Node):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", GT_PORTS[0]))
         self.sock.setblocking(False)
-        self.cam = DepthCamera(tier1_depth_camera_config())
+        self.rig = tier1_range_rig()
         self.rng = np.random.default_rng(0)
         self.session = None
         self.scene = None
@@ -76,17 +76,18 @@ class SimDepthNode(Node):
         rot = body_rotation(self.gt["q"])
         yaw = float(np.arctan2(rot[1, 0], rot[0, 0]))
         now = self.get_clock().now()
-        d = self.cam.capture(self.scene, p, yaw, stamp=now.nanoseconds * 1e-9, rng=self.rng, body_rot=rot)
-        d = shift_depth(d, self.offset)
+        frames = self.rig.capture(self.scene, p, yaw, stamp=now.nanoseconds * 1e-9, rng=self.rng, body_rot=rot)
+        frames = shift_depth(frames, self.offset)
+        n_pts = sum(len(f.points) for f in frames)
         msg = PointCloud2()
         msg.header.stamp = now.to_msg()
         msg.header.frame_id = "dn_local"
-        msg.height, msg.width = 1, len(d.points)
+        msg.height, msg.width = 1, n_pts
         msg.fields = [PointField(name=n, offset=4 * i, datatype=PointField.FLOAT32, count=1)
                       for i, n in enumerate(FIELDS)]
         msg.is_bigendian, msg.point_step = False, POINT_STEP
-        msg.row_step = POINT_STEP * len(d.points)
-        msg.data = pack_depth(d)
+        msg.row_step = POINT_STEP * n_pts
+        msg.data = pack_depth(frames)
         msg.is_dense = True
         self.pub.publish(msg)
         self.n_pub += 1

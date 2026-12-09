@@ -9,7 +9,15 @@ import pytest
 
 from dn_core.interfaces import StateEstimate
 from dn_demo import px4_modes
-from dn_demo.sensing import TIER1_CAMERA, pack_depth, shift_depth, tier1_depth_camera_config, unpack_depth
+from dn_demo.sensing import (
+    TIER1_CAMERA,
+    pack_depth,
+    shift_depth,
+    tier1_depth_camera_config,
+    tier1_range_rig,
+    unpack_depth,
+    unpack_depth_frames,
+)
 from dn_sim.sensors.depth import DepthCamera
 
 
@@ -24,13 +32,16 @@ def test_px4_mode_codes():
         px4_modes.set_mode_params("Warp")
 
 
-def test_tier1_camera_copy_matches_training_env():
+def test_tier1_rig_matches_training_env():
     pytest.importorskip("torch")
-    from dataclasses import asdict
-
-    from dn_sim.tasks.local_nav import LocalNavCameraConfig
-    ref = asdict(LocalNavCameraConfig())
-    assert {k: ref[k] for k in TIER1_CAMERA} == TIER1_CAMERA
+    from dn_core.sensor_rig import rig_config
+    from dn_sim.tasks.local_nav import LocalNavConfig
+    assert tier1_range_rig().sensors == LocalNavConfig().rig.selected()
+    # the legacy camera copy = the env's x500_d435 ablation rig
+    cam = rig_config("x500_d435").selected()[0]
+    assert TIER1_CAMERA == dict(n_az=cam.n_az, n_el=cam.n_el, hfov_deg=cam.hfov_deg, vfov_deg=cam.vfov_deg,
+                                mount_pitch_deg=cam.pitch_deg, max_range=cam.max_range, min_range=cam.min_range,
+                                sigma_base=cam.sigma_base, sigma_z2=cam.sigma_quad, hole_prob=cam.hole_prob)
 
 
 def test_depth_wire_format_roundtrip(small_scene):
@@ -41,6 +52,22 @@ def test_depth_wire_format_roundtrip(small_scene):
     back = unpack_depth(pack_depth(local), 5.0)
     assert np.allclose(back.points, local.points, atol=1e-5) and np.array_equal(back.hit, local.hit)
     assert np.allclose(back.origin, np.asarray(d.origin) - [1.0, 2.0, 0.07], atol=1e-5)
+
+
+def test_rig_frame_wire_format_roundtrip(small_scene):
+    rig = tier1_range_rig()
+    frames = rig.capture(small_scene, np.array([*small_scene.start_position[:2], 1.3]), 0.3, stamp=5.0,
+                         rng=np.random.default_rng(0))
+    assert [f.sensor for f in frames] == ["front_tof", "left_vl53", "right_vl53", "back_vl53"]
+    local = shift_depth(frames, [1.0, 2.0, 0.07])
+    back = unpack_depth_frames(pack_depth(local), 5.0)
+    assert [f.sensor for f in back] == [f.sensor for f in frames if len(f.points)]
+    for a, b in zip([f for f in local if len(f.points)], back):
+        assert np.allclose(a.points, b.points, atol=1e-5) and np.array_equal(a.hit, b.hit)
+        assert np.allclose(a.origin, b.origin, atol=1e-5) and np.allclose(a.rotation, b.rotation, atol=1e-6)
+        assert np.array_equal(a.zone, b.zone)
+    merged = unpack_depth(pack_depth(local), 5.0)
+    assert len(merged.points) == sum(len(f.points) for f in frames)
 
 
 # ---------------------------------------------------------------------------------------- GCS link
@@ -206,11 +233,11 @@ def test_checkpoint_only_run_goes_through_exporter(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------------------- closed loop
 def _fly(core, scene, offset, steps, clock, dt=0.05, start=None, plan_every=10, yaw0=0.0):
     """Kinematic closed loop: PX4 tracks the velocity setpoint with a first-order lag; depth from the
-    Tier-1 camera model at the true pose; everything the core sees is in the local frame (scene - offset)."""
+    Tier-1 sensor rig at the true pose; everything the core sees is in the local frame (scene - offset)."""
     from scipy.ndimage import distance_transform_edt
 
     from dn_core.planning.envelope import FlightEnvelope
-    cam = DepthCamera(tier1_depth_camera_config())
+    rig = tier1_range_rig()
     rng = np.random.default_rng(1)
     pos = np.array(start, dtype=float)
     vel, yaw = np.zeros(3), yaw0
@@ -224,8 +251,8 @@ def _fly(core, scene, offset, steps, clock, dt=0.05, start=None, plan_every=10, 
         core.on_state(StateEstimate(stamp=now, position=pos - offset, velocity=vel, orientation=q,
                                     angular_velocity=np.zeros(3)))
         if k % 1 == 0:
-            d = cam.capture(scene, pos, yaw, stamp=now, rng=rng)
-            core.on_depth(shift_depth(d, offset))
+            frames = rig.capture(scene, pos, yaw, stamp=now, rng=rng)
+            core.on_depth(shift_depth(frames, offset))
         if k % plan_every == 0:
             core.plan(now)
         sp = core.step(now)
