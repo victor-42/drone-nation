@@ -35,6 +35,7 @@ parser.add_argument("--legs", type=int, default=3)
 parser.add_argument("--leg_timeout_s", type=float, default=20.0)
 parser.add_argument("--reach_radius", type=float, default=0.3)
 parser.add_argument("--vehicle_id", type=int, default=1)
+parser.add_argument("--takeoff_clearance", type=float, default=1.0, help="m to anything on the floor")
 parser.add_argument("--max_wall_s", type=float, default=900.0)
 parser.add_argument("--out", required=True)
 args = parser.parse_args()
@@ -92,7 +93,7 @@ def main():
     scene = IndoorSceneGenerator().generate(args.seed)
     assert split_of_seed(args.seed) == args.split, f"seed {args.seed} is not in split {args.split}"
     env = FlightEnvelope()
-    start_xy = takeoff_position(scene)
+    start_xy = takeoff_position(scene, radius=args.takeoff_clearance)
     legs = plan_legs(scene, env, start_xy, args.legs, args.seed)
     from scipy.ndimage import distance_transform_edt
     edt = distance_transform_edt(~env.blocking(scene.height)) * scene.spec.resolution
@@ -157,12 +158,14 @@ def main():
             if t > 60.0:
                 abort = "could not arm / enter offboard"
                 break
-        elif phase == "climb":
-            v_cmd = np.array([0.0, 0.0, 0.8 if st.position[2] < CRUISE_Z - 0.05 else 0.0])
+        elif phase == "climb":       # hold the take-off xy (P on position) while climbing
+            hold = 0.8 * (np.asarray(start_xy) - st.position[:2])
+            v_cmd = np.array([*hold, 0.8 if st.position[2] < CRUISE_Z - 0.05 else 0.0])
             if st.position[2] >= CRUISE_Z - 0.05:
                 phase, t_phase = "hover", t
         elif phase == "hover":
-            v_cmd = np.array([0.0, 0.0, 0.6 * (CRUISE_Z - st.position[2])])
+            hold = 0.8 * (np.asarray(start_xy) - st.position[:2])
+            v_cmd = np.array([*hold, 0.6 * (CRUISE_Z - st.position[2])])
             if t - t_phase > 3.0:
                 phase, t_phase = "fly", t
                 builder.reset()
