@@ -166,7 +166,10 @@ class PX4LikeQuad:
         # vertical integrator so the controller's hover-thrust error is compensated at t=0.
         self.vel_int[ids] = 0
         true_hover = self._true_hover(self.mass[ids])
-        self.vel_int[ids, 2] = G * (true_hover / self.hover_thrust_est[ids] - 1.0) / self.ki_vel[2]
+        ki_z = self.ki_vel[..., 2]
+        if ki_z.dim() > 0:                       # per-env gains (tools/tune_px4_gains)
+            ki_z = ki_z[ids]
+        self.vel_int[ids, 2] = G * (true_hover / self.hover_thrust_est[ids] - 1.0) / ki_z
         self.vel_prev[ids] = self.vel[ids]
         self.rate_int[ids] = 0
         self.omega_prev[ids] = 0
