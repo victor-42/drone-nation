@@ -151,8 +151,20 @@ class EvalCondition:
 
 
 def default_conditions() -> list[EvalCondition]:
+    """Validation during training: static / dynamic, with the training mix of yaw schedules."""
     return [EvalCondition("static", {"scene.num_dynamic_actors": [0, 0]}),
             EvalCondition("dynamic", {"scene.num_dynamic_actors": [1, 3]})]
+
+
+def test_conditions() -> list[EvalCondition]:
+    """Held-out suite: static / dynamic, each with the yaw facing the sub-goal (how Tier 2 and the mission
+    executive fly) and with the training mix of yaw schedules (50% face goal, 30% fixed, 20% spinning:
+    the camera looks elsewhere, the policy must rely on its range memory)."""
+    face = {"yaw_mode_probs": [1.0, 0.0, 0.0]}
+    return [EvalCondition("static_face", {"scene.num_dynamic_actors": [0, 0], **face}),
+            EvalCondition("dynamic_face", {"scene.num_dynamic_actors": [1, 3], **face}),
+            EvalCondition("static_mixyaw", {"scene.num_dynamic_actors": [0, 0]}),
+            EvalCondition("dynamic_mixyaw", {"scene.num_dynamic_actors": [1, 3]})]
 
 
 def default_eval_env() -> LocalNavConfig:
@@ -168,7 +180,7 @@ class EvalSuiteConfig:
     env: LocalNavConfig = field(default_factory=default_eval_env)
     episodes: int = 256
     plan_seed: int = 0
-    conditions: list[EvalCondition] = field(default_factory=default_conditions)
+    conditions: list[EvalCondition] = field(default_factory=test_conditions)
 
 
 def condition_env_config(base: LocalNavConfig, cond: EvalCondition) -> LocalNavConfig:
