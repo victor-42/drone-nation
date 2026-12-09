@@ -21,6 +21,8 @@ parser.add_argument("--split", default=None)
 parser.add_argument("--vehicle", choices=["x500", "iris"], default="x500")
 parser.add_argument("--headless", action="store_true")
 parser.add_argument("--camera", choices=["follow", "top", "free"], default="follow")
+parser.add_argument("--render-hz", type=float, default=30.0,
+                    help="viewport frames per SIMULATED second; physics (250 Hz) and PX4 lock-step run in between")
 args = parser.parse_args()
 
 from isaacsim import SimulationApp  # noqa: E402
@@ -92,11 +94,19 @@ def main():
     cmd.setblocking(False)
     timeline = omni.timeline.get_timeline_interface()
     timeline.play()
-    print(f"[sim_app] scene seed={scene.seed} split={scene.split} physics_dt={dt} session={session}", flush=True)
+    print(f"[sim_app] scene seed={scene.seed} split={scene.split} physics_dt={dt} session={session} "
+          f"render_hz={args.render_hz}", flush=True)
     step, last_gt, last_cam, wall0 = 0, -1.0, -1.0, time.time()
     last_log, last_log_t = wall0, 0.0
+    # A render step advances the app by rendering_dt (Pegasus: 1/60 s, physics sub-stepped); physics-only
+    # steps advance physics_dt. Rendering every frame halves the real-time factor on a shared GPU.
+    render_dt = 1 / 60
+    extra = max(0, round((1.0 / args.render_hz - render_dt) / dt)) if args.render_hz > 0 else 0
+    k = 0
     while app.is_running() and not STOP["flag"]:
-        world.step(render=not args.headless)
+        render = not args.headless and k % (extra + 1) == 0
+        world.step(render=render)
+        k += 1
         step += 1
         t = float(world.current_time)                # simulation time (PX4 is lock-stepped to it)
         if time.time() - last_log >= 30.0:

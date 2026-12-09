@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import socket
 import threading
 import time
@@ -25,6 +26,25 @@ from dn_demo import progress
 from dn_demo.session import GT_PORTS, SIM_CMD_PORT, read_session
 
 STATIC = Path(__file__).parent / "static"
+
+
+def clean(o):
+    """JSON-safe copy: NaN/inf -> None (browsers reject NaN in JSON), numpy scalars -> float."""
+    if isinstance(o, dict):
+        return {str(k): clean(v) for k, v in o.items()}
+    if isinstance(o, list | tuple):
+        return [clean(v) for v in o]
+    if isinstance(o, bool) or o is None or isinstance(o, str | int):
+        return o
+    try:
+        f = float(o)
+    except (TypeError, ValueError):
+        return str(o)
+    return f if math.isfinite(f) else None
+
+
+def dumps(o) -> str:
+    return json.dumps(clean(o), allow_nan=False)
 
 
 class GroundTruthReceiver:
@@ -106,7 +126,7 @@ def create_app(ctx: DemoContext) -> FastAPI:
 
     @app.get("/api/state")
     def state():
-        return JSONResponse(json.loads(json.dumps(ctx.state(), default=float)))
+        return JSONResponse(clean(ctx.state()))
 
     # ------------------------------------------------------------------ pilot (MAVLink)
     @app.post("/api/gcs/{action}")
@@ -155,12 +175,12 @@ def create_app(ctx: DemoContext) -> FastAPI:
     @app.get("/api/autonomy/map")
     def autonomy_map():
         a = need(ctx.autonomy, "autonomy console (ROS 2)")
-        return {"version": a.map_version, "map": a.map}
+        return JSONResponse(clean({"version": a.map_version, "map": a.map}))
 
     # ------------------------------------------------------------------ simulator
     @app.get("/api/scene")
     def scene():
-        return ctx.scene() or {}
+        return JSONResponse(clean(ctx.scene() or {}))
 
     @app.post("/api/scene")
     def change_scene(body: dict):
@@ -193,13 +213,13 @@ def create_app(ctx: DemoContext) -> FastAPI:
     @app.get("/api/runs/{task}/{run_id}")
     def run(task: str, run_id: str):
         try:
-            return JSONResponse(json.loads(json.dumps(progress.run_detail(task, run_id), default=str)))
+            return JSONResponse(clean(progress.run_detail(task, run_id)))
         except FileNotFoundError as err:
             raise HTTPException(404, str(err)) from err
 
     @app.get("/api/reports")
     def reports():
-        return JSONResponse(json.loads(json.dumps(progress.other_reports(), default=str)))
+        return JSONResponse(clean(progress.other_reports()))
 
     # ------------------------------------------------------------------ live push + sticks
     @app.websocket("/ws")
@@ -215,7 +235,7 @@ def create_app(ctx: DemoContext) -> FastAPI:
         task = asyncio.create_task(reader())
         try:
             while not task.done():
-                await sock.send_text(json.dumps(ctx.state(), default=float))
+                await sock.send_text(dumps(ctx.state()))
                 await asyncio.sleep(0.1)
         except (WebSocketDisconnect, RuntimeError):
             pass
