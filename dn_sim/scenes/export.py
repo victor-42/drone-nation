@@ -103,7 +103,7 @@ def build_usd_stage(d: dict, stage_path: str | Path):  # pragma: no cover - need
     stage = Usd.Stage.CreateNew(str(stage_path))
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-    root = UsdGeom.Xform.Define(stage, "/World/Scene")
+    UsdGeom.Xform.Define(stage, "/World/Scene")
     for k, b in enumerate(d["walls"] + d["furniture"]):
         path = f"/World/Scene/{b['kind']}_{k:04d}"
         cube = UsdGeom.Cube.Define(stage, path)
@@ -128,6 +128,7 @@ def build_usd_stage(d: dict, stage_path: str | Path):  # pragma: no cover - need
         sph.CreateDisplayColorAttr([Gf.Vec3f(0.85, 0.45, 0.1)])
         UsdGeom.XformCommonAPI(sph).SetTranslate(Gf.Vec3d(*o["position"]))
         # objects get no collider (v0 lesson: depth ray-casts must not treat bears as walls)
-    stage.SetDefaultPrim(root.GetPrim())
+    # default prim must be a root prim, otherwise references to this file resolve to nothing
+    stage.SetDefaultPrim(stage.GetPrimAtPath("/World"))
     stage.GetRootLayer().Save()
     return stage

@@ -83,7 +83,7 @@ def make_x500_mass(vehicle: Multirotor):
 def scene_usd(scene, out_dir: str | Path | None = None) -> Path:
     out = Path(out_dir or Path(os.environ.get("DN_RUNS_DIR", REPO_ROOT / "runs")) / "scenes" / "usd")
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"scene_{scene.seed}_{scene.split}.usda"
+    path = out / f"scene_{scene.seed}_{scene.split}_v2.usda"      # v2: default prim /World
     if not path.exists():
         build_usd_stage(scene_to_dict(scene), path)
     return path
@@ -100,10 +100,11 @@ def make_world(scene=None, vehicle: str = "x500", *, px4_dir: str | None = None,
     world = pg.world
     stage = omni.usd.get_context().get_stage()
     if scene is not None:
-        add_reference_to_stage(str(scene_usd(scene)), "/World/Scene")
-    else:
-        from isaacsim.core.api.objects import GroundPlane
-        GroundPlane("/World/ground", size=50.0)
+        add_reference_to_stage(str(scene_usd(scene)), "/World/DNScene")
+        if not stage.GetPrimAtPath("/World/DNScene/Scene/floor").IsValid():
+            raise RuntimeError(f"scene USD did not load: {scene_usd(scene)}")
+    from isaacsim.core.api.objects import GroundPlane
+    GroundPlane("/World/ground", size=60.0, z_position=-0.002)          # safety net below the scene floor
     UsdLux.DomeLight.Define(stage, "/World/DomeLight").CreateIntensityAttr(600.0)
     UsdLux.DistantLight.Define(stage, "/World/Sun").CreateIntensityAttr(700.0)
     if start is None:
