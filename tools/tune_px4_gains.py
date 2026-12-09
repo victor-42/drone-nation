@@ -135,19 +135,40 @@ def grid(**axes) -> list[dict]:
     return [dict(zip(keys, vals)) for vals in itertools.product(*axes.values())]
 
 
-def stage_rate(vc):
-    cands = grid(rate_rp_p=[0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.10, 0.15],
-                 rate_rp_d=[0.0, 0.0003, 0.0006, 0.001, 0.0015, 0.002, 0.003])
+VC: VehicleConfig | None = None
+
+
+def worst_case(cands, run, robust: int) -> list[dict]:
+    """Evaluate every candidate on `robust` randomised vehicles (0 = nominal only); keep the worst score."""
+    if robust <= 0:
+        return run(make_model(VC, cands))
+    s = run(make_model(VC, [c for c in cands for _ in range(robust)], randomized=True))
+    out = []
+    for i in range(len(cands)):
+        grp = s[i * robust:(i + 1) * robust]
+        out.append({k: max(g[k] for g in grp) for k in grp[0]})
+    return out
+
+
+def stage_rate(vc, robust: int = 0):
+    cands = grid(rate_rp_p=[0.015, 0.02, 0.025, 0.03, 0.04, 0.05],
+                 rate_rp_d=[0.0, 0.0003, 0.0006, 0.0008, 0.001, 0.0015])
     for c in cands:
         c["rate_rp_i"] = round(c["rate_rp_p"] * 0.2 / 0.15, 4)          # PX4 default I/P ratio
-    t, y = inner_step(make_model(vc, cands), "rate", 2.0, 0.5)
-    return cands, score_traces(t, y, 2.0)
+
+    def run(m):
+        t, y = inner_step(m, "rate", 2.0, 0.6)
+        return score_traces(t, y, 2.0)
+    return cands, worst_case(cands, run, robust)
 
 
-def stage_att(vc, base: dict):
+def stage_att(vc, base: dict, robust: int = 0):
     cands = [dict(base, att_roll_p=p) for p in (3, 4, 5, 6, 6.5, 7, 8, 9, 10, 12)]
-    t, y = inner_step(make_model(vc, cands), "att", 0.2, 1.5)
-    return cands, score_traces(t, y, 0.2)
+
+    def run(m):
+        t, y = inner_step(m, "att", 0.2, 1.5)
+        return score_traces(t, y, 0.2)
+    return cands, worst_case(cands, run, robust)
 
 
 def stage_vel(vc, base: dict):
@@ -196,9 +217,12 @@ def main(argv=None):
     ap.add_argument("--stage", choices=["all", "rate", "att", "vel", "yaw", "check"], default="all")
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--base", default="{}", help="JSON dict of gains fixed for the later stages")
+    ap.add_argument("--robust", type=int, default=0, help="rate/att: worst case over N randomised vehicles")
     args = ap.parse_args(argv)
     torch.set_num_threads(args.threads)
+    global VC
     vc = VehicleConfig(airframe=aos7_evo(), gains=aos7_gains()) if args.airframe == "aos7" else vehicle_x500()
+    VC = vc
     base = json.loads(args.base)
     report = {"airframe": args.airframe, "base": base}
 
@@ -213,10 +237,10 @@ def main(argv=None):
         return (s["osc"] > 1) + (s["overshoot"] > 0.10) * 2 + s["rise"] * 10 + max(0.0, s["overshoot"]) * 3
 
     if args.stage in ("all", "rate"):
-        c, s = stage_rate(vc)
+        c, s = stage_rate(vc, args.robust)
         show("rate", c, s, inner_key)
     if args.stage in ("all", "att"):
-        c, s = stage_att(vc, base)
+        c, s = stage_att(vc, base, args.robust)
         show("att", c, s, inner_key)
     if args.stage in ("all", "vel"):
         c, s, cz, sz = stage_vel(vc, base)
