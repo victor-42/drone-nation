@@ -70,7 +70,7 @@ class TrainLocalNavConfig:
         Stage("soft_static", 50, {"collision_mode": "soft"}),
         Stage("hard", 150, {"collision_mode": "hard"}),
     ])
-    iterations: int = 0               # >0: smoke run, only the LAST stage with this length (recorded as such)
+    iterations: int = 0               # >0: smoke run, one stage = final task (cumulative overrides), recorded as such
     hidden: int = 128
     checkpoint_every: int = 50
     seed: int = 0
@@ -106,9 +106,11 @@ def _with_overrides(env_cfg: LocalNavConfig, overrides: dict) -> LocalNavConfig:
 def effective_stages(cfg: TrainLocalNavConfig) -> list[Stage]:
     if not cfg.stages:
         raise ValueError("at least one curriculum stage is required")
-    if cfg.iterations > 0:
-        last = cfg.stages[-1]
-        return [Stage(last.name, cfg.iterations, dict(last.env_overrides))]
+    if cfg.iterations > 0:      # smoke run: one stage = the final task (all stage overrides, cumulative)
+        acc: dict = {}
+        for s in cfg.stages:
+            acc.update(s.env_overrides)
+        return [Stage(cfg.stages[-1].name, cfg.iterations, acc)]
     return [copy.deepcopy(s) for s in cfg.stages]
 
 
