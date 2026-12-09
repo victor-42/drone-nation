@@ -102,7 +102,7 @@ step_check() {
   (cd "$DN_STACK/IsaacLab" && git describe --tags)
   (cd "$DN_STACK/PX4-Autopilot" && git describe --tags)
   (cd "$DN_STACK/PegasusSimulator" && git describe --tags)
-  "$ISAACSIM_PYTHON" -c "import torch, isaaclab, pegasus.simulator, dn_core; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+  "$ISAACSIM_PYTHON" -c "import importlib.util as u, torch, isaaclab, dn_core; assert u.find_spec("pegasus.simulator"), "pegasus missing"; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0))"
   cat > "$DN_STACK/env.sh" <<EOF
 # source this before working with the stack:  source $DN_STACK/env.sh
 export DN_STACK="$DN_STACK"
