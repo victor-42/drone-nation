@@ -1,0 +1,56 @@
+# Phase-3 fine-tune (see ADR 0006) on the final task: X500 px4_like + DR, furnished rooms,
+# 0-3 walking people (static and dynamic scenes mixed), hard collisions.
+#   $ISAACSIM_PYTHON -m dn_learning.train_local_nav --config configs/train/local_nav_gpu_ft.yaml --name p3_ft \
+#       init_from=<run id>:best
+# Changes vs. the main run: no entropy bonus (lets the exploration noise shrink; the main run kept
+# log_std ~ -0.55), lower learning-rate ceiling, stronger crash penalty, new scenes (seed 7).
+env:
+  num_envs: 4096
+  n_scenes: 128
+  device: cuda
+  vehicle_model: px4_like
+  vehicle:
+    airframe:
+      name: x500_tier2_dr
+      esc_omega_scale: 850.0
+      esc_omega_offset: 150.0
+      alloc_moment_constant: 0.05
+      alloc_rotor_xy: [[0.13, -0.22], [-0.13, 0.20], [0.13, 0.22], [-0.13, -0.20]]
+    randomization:
+      enabled: true
+      mass_scale: [0.85, 1.15]
+      inertia_scale: [0.8, 1.2]
+      motor_tau_scale: [0.08, 1.3]
+      hover_thrust_error: [-0.05, 0.05]
+      command_delay_s: [0.02, 0.08]
+      drag_scale: [0.0, 2.0]
+  scene:
+    num_dynamic_actors: [0, 3]
+  reward:
+    collision: -40.0
+    clearance: -0.2
+    smooth: -0.02
+    time: -0.005
+    actor_clearance: -0.5
+  collision_mode: hard
+  # half of the episodes: yaw follows the commanded velocity (camera looks where the drone flies)
+  yaw_face_velocity_prob: 0.5
+ppo:
+  rollout_steps: 32
+  minibatches: 4
+  epochs: 4
+  entropy_coef: 0.0
+  lr: 3.0e-4
+  lr_max: 3.0e-4
+hidden: 128
+checkpoint_every: 50
+seed: 11
+validation:
+  every: 25
+  episodes: 128
+  num_envs: 128
+  n_scenes: 16
+stages:
+  - name: ft_px4_mixed_facevel
+    iterations: 300
+    env_overrides: {}
