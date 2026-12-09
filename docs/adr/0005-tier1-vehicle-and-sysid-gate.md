@@ -33,11 +33,30 @@ Status: accepted (2026-12-09)
 PhysX vs. CPU integration of the same controller: identical to 3 decimals (tau and dead time).
 Throughput of the vehicle env: 87,900 env-steps/s with 4096 envs (control dt 20 ms), phase-0 gate is 10k.
 
+## X500 (added 2026-12-09)
+Pegasus ships only the Iris, so `tools/pegasus_sysid.py --vehicle x500` re-parameterises its articulation
+as PX4's Gazebo x500 (2.0 kg, I = (0.0217, 0.0217, 0.04), rotors at +-0.174 m, k = 8.54858e-6,
+km = 0.016, 1000 rad/s, ESC map 150 + 850 u) and PX4 runs airframe `22001_dn_x500` (= 4001_gz_x500
+parameters without the Gazebo bridge, configs/px4/airframes). Tier 1 preset: `airframe.pegasus_x500`.
+
+A consistent ~30 ms extra dead time on vz and yaw in both vehicles is explained by latency inside the PX4
+pipeline (estimator, control/actuator path, simulator I/O). Modelled as `VehicleConfig.actuator_delay_s
+= 0.02` (fitted; 0.016-0.024 s pass for both vehicles). With it, Isaac Lab vs. PX4 SITL:
+
+| X500 axis | tau Isaac | tau PX4 | dead Isaac | dead PX4 | ok |
+|---|---|---|---|---|---|
+| vx | 0.557 | 0.602 | 0.147 | 0.142 | yes |
+| vy | 0.557 | 0.613 | 0.147 | 0.152 | yes |
+| vz | 0.114 | 0.116 | 0.041 | 0.038 | yes |
+| yaw | 0.220 | 0.217 | 0.312 | 0.323 | yes |
+
+The Iris gate still passes with the latency. Note: Pegasus has no motor lag and no rotor drag; the Gazebo
+x500 has both, so this validates against *our Pegasus X500*, not against Gazebo.
+
 ## Limits
 - One Tier 2 run per axis, from hover, one amplitude. Repeat with several amplitudes and seeds before
   trusting the drag fit. vz dead time differs by 27 ms (just inside tolerance).
-- The X500 (the planned airframe) is NOT validated: Pegasus ships only the Iris. Either build an X500
-  Pegasus vehicle (PX4 airframe 4001 + x500 USD) or adopt the Iris class for Tier 1/2 until hardware
-  is chosen (PLAN §8 decision 1).
+- The X500 visual is still the Iris mesh (physics are X500). The actuator latency is fitted on one run
+  per vehicle.
 - The MAVLink path has ~0 transport delay; the ROS 2/XRCE path (dn_ros) adds its own - measure it in
   phase 6 and set `command_delay_s` from that measurement.

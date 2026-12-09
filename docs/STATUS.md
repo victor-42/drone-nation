@@ -66,9 +66,19 @@ Setup: `tools/setup_workstation.sh` (user space, pinned versions). Details and n
   hover holds, PhysX and CPU integration agree to 3 decimals.
 - Throughput: 87,900 env-steps/s at 4096 envs (phase-0 gate 10k: passed).
 - PX4 SITL in Pegasus flown in OFFBOARD via MAVLink (`tools/pegasus_sysid.py`).
-- **sysID gate Tier 1 vs Tier 2: PASS on all four axes** (vx, vy, vz, yaw) for the Iris, after fixing
-  the yaw loop and the yaw desaturation in the PX4-like model.
-- Not yet: X500 in Tier 2, repeated/multi-amplitude sysID, the scene in Isaac (local-nav task port).
+- **sysID gate Tier 1 vs Tier 2: PASS on all four axes for the Iris and the X500** (Pegasus X500 +
+  PX4 airframe 22001_dn_x500), after fixing the yaw loop, the yaw desaturation and adding a 20 ms
+  PX4-internal latency. Not yet: repeated / multi-amplitude sysID.
+
+## Phase 2 (started)
+- Scene gate: `python -m tools.scene_gate --n 1000` -> **1000/1000 solvable** (974 on the first draw,
+  26 needed a re-draw; 19 s on 4 cores). runs/scenes/scene_gate_1000.json.
+- Local-nav task on the RTX 3090 (torch env on cuda, no Isaac): ~9,800 env-steps/s at 4096 envs
+  (CPU: ~560). Launch-bound (Python per step), init 50 s for 4096 envs - both to optimise.
+- Generated scenes render in Isaac Sim (`tools/isaac_scene_view.py`, USD export with colours + floor).
+  Lighting/materials are placeholders; the top-down view is too close.
+- Next: depth noise statistics, RGB camera on the Pegasus X500 in a generated scene, dynamic actors in
+  USD, local-nav throughput work.
 
 ## Scaffolds / not run yet
 
