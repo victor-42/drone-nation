@@ -57,14 +57,17 @@ class PX4LikeQuad:
         self.B_alloc = torch.stack([torch.ones(4, **kw), xy_a[:, 1], -xy_a[:, 0], -dirs * km_alloc])
         self.B_inv = torch.linalg.inv(self.B_alloc)
         self.f_max = af.max_motor_thrust
-        # torque produced by a normalised torque command of 1, following PX4's
-        # ControlAllocationPseudoInverse::normalizeControlAllocationMatrix: each torque column of the mix
-        # matrix (pinv of the effectiveness w.r.t. normalised motor commands) is divided by
-        # sqrt(||col||^2 / (n_nonzero / 2)).  (X frame: roll/pitch 2*sqrt(2)*arm*f_max.)
+        # torque produced by a normalised torque command of 1, following PX4 v1.14's
+        # ControlAllocationPseudoInverse::updateControlAllocationMatrixScale: the roll and pitch columns of the
+        # mix matrix (pinv of the effectiveness w.r.t. normalised motor commands) share the scale
+        # max(sqrt(||col||^2 / (n_nonzero / 2))) over roll/pitch; the yaw column is scaled by its max entry.
+        # (X frame: roll/pitch 2*sqrt(2)*arm*f_max; yaw 4*km*f_max.)
         mix = torch.linalg.pinv(self.B_alloc * self.f_max)                 # (4 motors, 4 axes)
-        cols = mix[:, 1:]
-        nnz = (cols.abs() > 1e-9).sum(dim=0).clamp_min(1).to(dtype)
-        self.tau_max = 1.0 / torch.sqrt((cols ** 2).sum(dim=0) / (nnz / 2))
+        cols = mix[:, 1:3]
+        nnz = (cols.abs() > 1e-3).sum(dim=0).clamp_min(1).to(dtype)
+        rp_scale = torch.sqrt((cols ** 2).sum(dim=0) / (nnz / 2)).max()
+        yaw_scale = mix[:, 3].max()
+        self.tau_max = 1.0 / torch.stack([rp_scale, rp_scale, yaw_scale])
 
         self.kp_vel = torch.tensor([g.vel_xy_p, g.vel_xy_p, g.vel_z_p], **kw)
         self.ki_vel = torch.tensor([g.vel_xy_i, g.vel_xy_i, g.vel_z_i], **kw)

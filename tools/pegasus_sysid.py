@@ -133,7 +133,9 @@ def main():
             ob.send_velocity(sim_t, v_cmd if phase != "prestream" else (0, 0, 0), yaw_cmd)
             last_send = sim_t
         if phase == "steps":
-            log.append((sim_t, SCHEDULE[sched_i][0], *map(float, st.linear_velocity), float(z), float(yaw)))
+            ref = vehicle._backends[0].input_reference() if vehicle._backends else [0.0] * 4
+            log.append((sim_t, SCHEDULE[sched_i][0], *map(float, st.linear_velocity), float(z), float(yaw),
+                        [round(float(w), 5) for w in st.angular_velocity], [round(float(u), 2) for u in ref]))
         if phase in ("arming",) and step % 2500 == 0:
             print(f"[pegasus_sysid] t={sim_t:.1f} armed={ob.armed} offboard={ob.offboard} ack={ob.last_ack}",
                   flush=True)
@@ -144,7 +146,8 @@ def main():
               "schedule": SCHEDULE, "segment_s": SEG,
               "log": {"t": [r[0] for r in log], "phase": [r[1] for r in log], "vx": [r[2] for r in log],
                       "vy": [r[3] for r in log], "vz": [r[4] for r in log], "z": [r[5] for r in log],
-                      "yaw": [r[6] for r in log]}}
+                      "yaw": [r[6] for r in log], "body_rates": [r[7] for r in log],
+                      "rotor_omega_cmd": [r[8] for r in log]}}
     out_dir = Path(os.environ.get("DN_RUNS_DIR", REPO_ROOT / "runs")) / "sysid"
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"pegasus_sysid_{args.vehicle}_{time.strftime('%Y%m%d-%H%M%S')}.json"
