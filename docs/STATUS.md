@@ -1,6 +1,6 @@
 # Status of the v1 draft
 
-*Last updated 2026-12-09. Branch `v1-draft`.*
+*Last updated 2026-12-09. Branch `main`.*
 
 ## What exists and is verified (CPU, no Isaac / ROS / PX4)
 
