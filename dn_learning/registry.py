@@ -7,6 +7,7 @@ Layout written by dn_learning.infra.RunLogger (one directory per run, never dele
         config.yaml      full run config (resumable)
         meta.json        task, name, created, config_hash, git commit/dirty, host, torch
         status.json      state (running|finished|failed|stopped), iteration, stage, best={...}, updated
+        eval/*.json      held-out evaluations (val_it<NNNNNN>.json during training, test_*.json, tier2_*.json)
         metrics.jsonl    one JSON row per iteration ("step" + metrics; "stage" when curricula are used)
         stages.json      optional: the curriculum as actually run [{name, start_iter, end_iter, overrides}]
         ckpt/*.pt        checkpoints (schema fingerprint inside); it<NNNNNN>.pt, final.pt, best.pt
@@ -92,6 +93,10 @@ class RunInfo:
         rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
         return rows[-last:] if last else rows
 
+    def evals(self, prefix: str = "") -> list[Path]:
+        d = self.dir / "eval"
+        return sorted(d.glob(f"{prefix}*.json")) if d.exists() else []
+
     def stages(self) -> list[dict]:
         p = self.dir / "stages.json"
         return json.loads(p.read_text()) if p.exists() else []
@@ -133,7 +138,10 @@ def find_policy(spec: str, task: str = "local_nav") -> Path:
     for r in runs:
         ex = r.exports()
         if ex and which != "pt":
-            return ex[-1]
+            # prefer the export matching the request (best.onnx for ''/'best', final.onnx for 'latest')
+            want = "final.onnx" if which == "latest" else "best.onnx"
+            named = [e for e in ex if e.name == want]
+            return named[0] if named else ex[-1]
         ck = r.best_checkpoint() if which in ("", "best") else r.latest_checkpoint()
         if ck:
             return ck

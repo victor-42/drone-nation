@@ -53,6 +53,35 @@ class RunLogger:
             except Exception:
                 self.tb = None
 
+    @classmethod
+    def reopen(cls, run_dir: str | Path, tensorboard: bool = True) -> RunLogger:
+        """Continue logging into an existing run directory (resume). Appends to metrics.jsonl; config,
+        meta and index entry are kept as written by the original run."""
+        self = cls.__new__(cls)
+        self.dir = Path(run_dir)
+        if not (self.dir / "meta.json").exists():
+            raise FileNotFoundError(f"{self.dir} is not a run directory (no meta.json)")
+        (self.dir / "ckpt").mkdir(exist_ok=True)
+        (self.dir / "exports").mkdir(exist_ok=True)
+        self._f = open(self.dir / "metrics.jsonl", "a")
+        self.tb = None
+        if tensorboard:
+            try:
+                from torch.utils.tensorboard import SummaryWriter
+                self.tb = SummaryWriter(str(self.dir / "tb"))
+            except Exception:
+                self.tb = None
+        return self
+
+    def write_json(self, rel_path: str, data) -> Path:
+        """Atomically write a JSON file inside the run dir (e.g. 'stages.json', 'eval/val_it000100.json')."""
+        path = self.dir / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, indent=1, default=float))
+        tmp.replace(path)
+        return path
+
     def set_status(self, state: str, **fields):
         """status.json: state in {running, finished, failed, stopped} plus free fields (iteration, stage,
         best={"checkpoint", "metric", "value"}, ...). Read by dn_learning.registry (demo, eval tools)."""

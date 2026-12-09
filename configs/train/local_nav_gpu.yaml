@@ -1,0 +1,58 @@
+# Phase-3 main run: torch LocalNavEnv on the RTX 3090 (ADR 0006).
+#   $ISAACSIM_PYTHON -m dn_learning.train_local_nav --config configs/train/local_nav_gpu.yaml --name p3_main
+# Curriculum (cumulative overrides): empty rooms (soft -> hard), furniture, PX4-like X500 with domain
+# randomisation, then walking people. Every stage after the first that changes scenes / vehicle rebuilds
+# the env (new scenes, policy + optimiser carry over).
+env:
+  num_envs: 4096
+  n_scenes: 128
+  device: cuda
+  vehicle_model: reduced
+  vehicle:
+    # Tier-2 vehicle (Pegasus X500 + PX4 22001_dn_x500: ESC map, PX4's CA geometry/KM), with the Gazebo
+    # x500 motor lag and placeholder drag as the *nominal* point; the randomisation ranges below include
+    # Pegasus' values (no drag, ~1 ms motor lag).
+    airframe:
+      name: x500_tier2_dr
+      esc_omega_scale: 850.0
+      esc_omega_offset: 150.0
+      alloc_moment_constant: 0.05
+      alloc_rotor_xy: [[0.13, -0.22], [-0.13, 0.20], [0.13, 0.22], [-0.13, -0.20]]
+    randomization:
+      enabled: true
+      mass_scale: [0.85, 1.15]
+      inertia_scale: [0.8, 1.2]
+      motor_tau_scale: [0.08, 1.3]
+      hover_thrust_error: [-0.05, 0.05]
+      command_delay_s: [0.02, 0.08]
+      drag_scale: [0.0, 2.0]
+  scene:
+    num_dynamic_actors: [0, 0]
+ppo:
+  rollout_steps: 32
+  minibatches: 4
+  epochs: 4
+hidden: 128
+checkpoint_every: 50
+seed: 0
+validation:
+  every: 25
+  episodes: 128
+  num_envs: 128
+  n_scenes: 16
+stages:
+  - name: empty_soft
+    iterations: 60
+    env_overrides: {collision_mode: soft, scene.furniture_per_room: [0, 0]}
+  - name: empty_hard
+    iterations: 60
+    env_overrides: {collision_mode: hard}
+  - name: furniture
+    iterations: 250
+    env_overrides: {scene.furniture_per_room: [2, 5]}
+  - name: px4_static
+    iterations: 250
+    env_overrides: {vehicle_model: px4_like}
+  - name: px4_dynamic
+    iterations: 500
+    env_overrides: {scene.num_dynamic_actors: [0, 3]}

@@ -1,67 +1,85 @@
 """Evaluate local-nav policies and classical baselines on held-out scenes.
 
-    python -m dn_learning.eval_local_nav --checkpoint runs/local_nav/.../ckpt/final.pt --split val
-    python -m dn_learning.eval_local_nav --baseline vfh --split val
+Every evaluation runs a fixed *episode plan* (scene, start, goal, yaw schedule, initial velocity drawn once
+from the env's episode pool with a fixed seed), so a policy and the baselines fly exactly the same episodes
+and differences can be tested pairwise (dn_core.stats.paired_difference_ci). Each planned episode is
+counted exactly once (no bias towards short episodes).
 
-Learned policies are evaluated through the same `Collector.step` used in
-training (deterministic mode). Reports success / collision / timeout rates
-with bootstrap 95% CIs.
+    # held-out test suite: policy + baselines, static and dynamic, written into the run's eval/ dir
+    python -m dn_learning.eval_local_nav --policy <run id | ckpt path> --baselines vfh straight_shield \\
+        --split test --episodes 256 --device cuda
+    # one baseline on the val split
+    python -m dn_learning.eval_local_nav --baselines vfh --split val --episodes 64
+
+The env config of the suite is explicit (EvalSuiteConfig, overridable) and NOT taken from the checkpoint,
+so all policies are compared on identical conditions. Learned policies act deterministically (mean action)
+through the same env step as in training.
 """
 from __future__ import annotations
 
 import argparse
+import copy
+import datetime as _dt
 import json
 import math
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 import torch
 
-from dn_core.config import apply_overrides, from_dict, load_config
+from dn_core.config import apply_overrides, from_dict, load_config, to_dict
 from dn_core.interfaces import RangeMap
 from dn_core.planning.local_baselines import straight_with_shield, vfh_plus
 from dn_core.schemas import local_nav_schema_from_dict
-from dn_core.stats import bootstrap_ci
+from dn_core.stats import bootstrap_ci, paired_difference_ci
 from dn_learning.infra import SchemaMismatch, load_checkpoint
 from dn_learning.models import LocalNavActorCritic
-from dn_learning.ppo import Collector
+from dn_sim.scenes.indoor import SceneConfig
 from dn_sim.tasks.local_nav import LocalNavConfig, LocalNavEnv
+from dn_sim.vehicle.airframe import VehicleConfig, pegasus_x500
+
+EPISODE_KEYS = ("success", "collision", "timeout", "return", "length_s", "min_clearance", "path_m", "avg_speed",
+                "ctg0")
 
 
-def _summ(eps: list[dict]) -> dict:
-    cat = {k: torch.cat([e[k] for e in eps]).float().numpy() for k in eps[0]}
-    return {k: bootstrap_ci(v) for k, v in cat.items()} | {"episodes": int(len(cat["success"]))}
+# ----------------------------------------------------------------------------- actors
+class PolicyActor:
+    """Deterministic recurrent policy (mean action), hidden state reset at episode ends."""
+
+    def __init__(self, policy: LocalNavActorCritic, name: str = "policy"):
+        self.policy, self.name = policy.eval(), name
+        self.h = None
+
+    def reset(self, env: LocalNavEnv):
+        dev = env.device
+        self.policy.to(dev)
+        self.h = self.policy.initial_state(env.n, device=dev)
+
+    @torch.no_grad()
+    def act(self, env: LocalNavEnv, obs: dict) -> torch.Tensor:
+        dist, self.h, _ = self.policy.act_step(obs["policy"], self.h)
+        return torch.tanh(dist.mean)
+
+    def done(self, done: torch.Tensor):
+        self.h = self.h * (1.0 - done.float())[None, :, None]
 
 
-class _Quota:
-    """Fixed number of episodes *per env* (otherwise short episodes - early crashes, quick successes -
-    are over-represented and time-outs under-represented)."""
+class BaselineActor:
+    """VFH+ / straight-line, both behind the CBF shield, on the same decoded actor observation."""
 
-    def __init__(self, n_envs: int, per_env: int):
-        self.left = torch.full((n_envs,), per_env, dtype=torch.long)
-        self.eps: list[dict] = []
+    def __init__(self, kind: str):
+        assert kind in ("vfh", "straight_shield")
+        self.kind = self.name = kind
 
-    def add(self, extras: dict, done: torch.Tensor):
-        if "episode" not in extras:
-            return
-        ids = torch.nonzero(done).squeeze(1).cpu()
-        keep = self.left[ids] > 0
-        self.left[ids[keep]] -= 1
-        self.eps.append({k: v.cpu()[keep] for k, v in extras["episode"].items()})
+    def reset(self, env: LocalNavEnv):
+        pass
 
-    @property
-    def finished(self) -> bool:
-        return bool((self.left <= 0).all())
+    def act(self, env: LocalNavEnv, obs: dict) -> torch.Tensor:
+        return baseline_action(env, obs["policy"], self.kind).to(env.device)
 
-
-def evaluate_policy(env: LocalNavEnv, policy: LocalNavActorCritic, episodes: int, max_steps: int = 100000) -> dict:
-    col = Collector(env, policy)
-    q = _Quota(env.n, max(1, math.ceil(episodes / env.n)))
-    for _ in range(max_steps):
-        _, _, _, _, done, extras = col.step(deterministic=True)
-        q.add(extras, done)
-        if q.finished:
-            break
-    return _summ(q.eps)
+    def done(self, done: torch.Tensor):
+        pass
 
 
 def baseline_action(env: LocalNavEnv, obs: torch.Tensor, kind: str) -> torch.Tensor:
@@ -81,54 +99,200 @@ def baseline_action(env: LocalNavEnv, obs: torch.Tensor, kind: str) -> torch.Ten
     return torch.tensor(out).clamp(-1, 1)
 
 
-def evaluate_baseline(env: LocalNavEnv, kind: str, episodes: int, max_steps: int = 100000) -> dict:
-    obs = env.reset_all()
-    q = _Quota(env.n, max(1, math.ceil(episodes / env.n)))
+# ----------------------------------------------------------------------------- plan runner
+def run_plan(env: LocalNavEnv, plan: dict, actor, max_steps: int | None = None) -> dict[str, np.ndarray]:
+    """Fly every planned episode exactly once. Returns per-episode arrays ordered by episode id."""
+    n_ep = plan["n"]
+    obs = env.set_episode_plan(plan)
+    actor.reset(env)
+    got = {k: np.full(n_ep, np.nan) for k in EPISODE_KEYS}
+    seen = np.zeros(n_ep, dtype=bool)
+    max_steps = max_steps or (math.ceil(n_ep / env.n) + 1) * env.max_steps + 10
     for _ in range(max_steps):
-        obs, _, done, extras = env.step(baseline_action(env, obs["policy"], kind))
-        q.add(extras, done)
-        if q.finished:
-            break
-    return _summ(q.eps)
+        obs, _, done, extras = env.step(actor.act(env, obs))
+        actor.done(done)
+        if "episode" in extras:
+            ep = extras["episode"]
+            ids = ep["episode_id"].cpu().numpy()
+            keep = ids >= 0
+            for k in EPISODE_KEYS:
+                got[k][ids[keep]] = ep[k].float().cpu().numpy()[keep]
+            seen[ids[keep]] = True
+            if seen.all():
+                break
+    env.set_episode_plan(None)
+    if not seen.all():
+        raise RuntimeError(f"only {seen.sum()}/{n_ep} planned episodes finished")
+    return got
 
 
-def load_policy(path: str, env: LocalNavEnv) -> LocalNavActorCritic:
+def summarize(eps: dict[str, np.ndarray]) -> dict:
+    """Means with 95% bootstrap CIs; speed and time are also reported over successful episodes."""
+    out = {k: bootstrap_ci(eps[k]) for k in EPISODE_KEYS}
+    ok = eps["success"] > 0.5
+    out["avg_speed_success"] = bootstrap_ci(eps["avg_speed"][ok])
+    out["time_success_s"] = bootstrap_ci(eps["length_s"][ok])
+    # progress speed: initial cost-to-go (path length to the goal) / flight time, successful episodes
+    out["progress_speed_success"] = bootstrap_ci((eps["ctg0"] / np.maximum(eps["length_s"], 1e-6))[ok])
+    out["episodes"] = int(len(eps["success"]))
+    return out
+
+
+def paired(a: dict, b: dict) -> dict:
+    """a - b over the same planned episodes."""
+    return {k: paired_difference_ci(a[k], b[k]) for k in ("success", "collision", "timeout")}
+
+
+# ----------------------------------------------------------------------------- suite
+@dataclass
+class EvalCondition:
+    name: str = "static"
+    env_overrides: dict = field(default_factory=dict)
+
+
+def default_conditions() -> list[EvalCondition]:
+    return [EvalCondition("static", {"scene.num_dynamic_actors": [0, 0]}),
+            EvalCondition("dynamic", {"scene.num_dynamic_actors": [1, 3]})]
+
+
+def default_eval_env() -> LocalNavConfig:
+    """Target task: the Tier-2 vehicle (Pegasus X500 + PX4 airframe 22001_dn_x500, nominal parameters, no
+    randomisation) with the PX4-like controller, furnished rooms, hard collisions."""
+    return LocalNavConfig(num_envs=256, split="test", n_scenes=32, vehicle_model="px4_like", collision_mode="hard",
+                          scene=SceneConfig(num_dynamic_actors=(0, 2)),
+                          vehicle=VehicleConfig(airframe=pegasus_x500()))
+
+
+@dataclass
+class EvalSuiteConfig:
+    env: LocalNavConfig = field(default_factory=default_eval_env)
+    episodes: int = 256
+    plan_seed: int = 0
+    conditions: list[EvalCondition] = field(default_factory=default_conditions)
+
+
+def condition_env_config(base: LocalNavConfig, cond: EvalCondition) -> LocalNavConfig:
+    d = to_dict(base)
+    ovs = [f"{k}={json.dumps(v)}" for k, v in cond.env_overrides.items()]
+    return from_dict(LocalNavConfig, apply_overrides(d, ovs))
+
+
+def evaluate_suite(suite: EvalSuiteConfig, actors: list, log=print) -> dict:
+    """Run every actor on every condition (same plans), with summaries and paired differences
+    (each actor vs every other)."""
+    report = {"created": _dt.datetime.now().isoformat(timespec="seconds"), "suite": to_dict(suite),
+              "conditions": {}}
+    for cond in suite.conditions:
+        env = LocalNavEnv(condition_env_config(suite.env, cond))
+        plan = env.make_episode_plan(suite.episodes, suite.plan_seed)
+        per_actor, raw = {}, {}
+        for actor in actors:
+            t0 = _dt.datetime.now()
+            eps = run_plan(env, plan, actor)
+            raw[actor.name] = eps
+            per_actor[actor.name] = summarize(eps)
+            per_actor[actor.name]["wall_s"] = (_dt.datetime.now() - t0).total_seconds()
+            s = per_actor[actor.name]
+            log(f"[eval] {cond.name:8s} {actor.name:20s} success {s['success'][0]:.3f} "
+                f"[{s['success'][1]:.3f}, {s['success'][2]:.3f}] collision {s['collision'][0]:.3f} "
+                f"speed(succ) {s['avg_speed_success'][0]}")
+        pairs = {}
+        names = [a.name for a in actors]
+        for i, a in enumerate(names):
+            for b in names[i + 1:]:
+                pairs[f"{a} - {b}"] = paired(raw[a], raw[b])
+        report["conditions"][cond.name] = {"summary": per_actor, "paired": pairs,
+                                           "episodes_raw": {k: {m: v.tolist() for m, v in e.items()}
+                                                            for k, e in raw.items()}}
+        del env
+    return report
+
+
+# ----------------------------------------------------------------------------- loading
+def load_policy(path: str | Path, env: LocalNavEnv | None = None) -> LocalNavActorCritic:
     """Rebuild the policy with the hidden size / schema stored in the checkpoint."""
+    from dn_sim.tasks.local_nav import PRIVILEGED_DIM
     blob = torch.load(path, map_location="cpu", weights_only=False)
     schema = local_nav_schema_from_dict(blob["schema"])
-    if schema.fingerprint() != env.schema.fingerprint():
+    if env is not None and schema.fingerprint() != env.schema.fingerprint():
         raise SchemaMismatch("checkpoint schema differs from the env schema")
     hidden = (blob.get("config") or {}).get("hidden", 128)
-    policy = LocalNavActorCritic(schema, schema.obs_dim + env.privileged_dim, hidden=hidden)
+    policy = LocalNavActorCritic(schema, schema.obs_dim + PRIVILEGED_DIM, hidden=hidden)
     load_checkpoint(path, policy, schema)
     return policy.eval()
 
 
+def resolve_checkpoint(spec: str) -> tuple[Path, Path | None]:
+    """(checkpoint path, run dir or None) from a .pt path or a run id/name[:best|:latest]."""
+    p = Path(spec).expanduser()
+    if p.suffix == ".pt" and p.exists():
+        run = p.parent.parent if p.parent.name == "ckpt" else None
+        return p, run
+    from dn_learning.registry import list_runs
+    name, _, which = spec.partition(":")
+    for r in list_runs("local_nav"):
+        if name in (r.id, r.name) or name == "latest":
+            ck = r.latest_checkpoint() if which == "latest" else r.best_checkpoint()
+            if ck:
+                return ck, r.dir
+    raise FileNotFoundError(spec)
+
+
+# ----------------------------------------------------------------------------- legacy helpers
+def evaluate_policy(env: LocalNavEnv, policy: LocalNavActorCritic, episodes: int, seed: int = 0) -> dict:
+    return summarize(run_plan(env, env.make_episode_plan(episodes, seed), PolicyActor(policy)))
+
+
+def evaluate_baseline(env: LocalNavEnv, kind: str, episodes: int, seed: int = 0) -> dict:
+    return summarize(run_plan(env, env.make_episode_plan(episodes, seed), BaselineActor(kind)))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--checkpoint", default=None)
-    ap.add_argument("--baseline", choices=["straight_shield", "vfh"], default=None)
-    ap.add_argument("--split", default="val")
-    ap.add_argument("--episodes", type=int, default=100)
-    ap.add_argument("--config", default=None)
-    ap.add_argument("overrides", nargs="*")
+    ap.add_argument("--policy", action="append", default=[], help="run id/name[:best|:latest] or ckpt path")
+    ap.add_argument("--baselines", nargs="*", default=[], choices=["vfh", "straight_shield"])
+    ap.add_argument("--split", default="test")
+    ap.add_argument("--episodes", type=int, default=None)
+    ap.add_argument("--device", default=None)
+    ap.add_argument("--conditions", nargs="*", default=None, help="subset of condition names")
+    ap.add_argument("--config", default=None, help="EvalSuiteConfig yaml")
+    ap.add_argument("--out", default=None, help="report path (default: <run>/eval/<split>_<time>.json)")
+    ap.add_argument("--tag", default="")
+    ap.add_argument("overrides", nargs="*", help="EvalSuiteConfig overrides, e.g. env.n_scenes=64")
     args = ap.parse_args(argv)
-    if args.checkpoint and args.config is None:
-        # evaluate in the env the policy was trained for (saved run config), then apply CLI overrides
-        blob = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-        env_dict = dict(((blob.get("config") or {}).get("env")) or {})
-        cfg = from_dict(LocalNavConfig, apply_overrides(env_dict, args.overrides))
+    suite = load_config(EvalSuiteConfig, args.config, args.overrides)
+    suite.env.split = args.split
+    if args.episodes:
+        suite.episodes = args.episodes
+    if args.device:
+        suite.env.device = args.device
+    if args.conditions:
+        suite.conditions = [c for c in suite.conditions if c.name in args.conditions]
+    actors, run_dirs, ckpts = [], [], []
+    for spec in args.policy:
+        ck, run = resolve_checkpoint(spec)
+        pol = load_policy(ck)
+        label = f"{run.name if run else ck.stem}:{ck.stem}"
+        actors.append(PolicyActor(pol, label))
+        run_dirs.append(run)
+        ckpts.append(str(ck))
+    actors += [BaselineActor(b) for b in args.baselines]
+    if not actors:
+        ap.error("nothing to evaluate")
+    rep = evaluate_suite(copy.deepcopy(suite), actors, log=lambda m: print(m, flush=True))
+    rep["checkpoints"] = ckpts
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    if args.out:
+        out = Path(args.out)
+    elif run_dirs and run_dirs[0] is not None:
+        out = run_dirs[0] / "eval" / f"{args.split}_{stamp}{('_' + args.tag) if args.tag else ''}.json"
     else:
-        cfg = load_config(LocalNavConfig, args.config, args.overrides)
-    cfg.split = args.split
-    cfg.collision_mode = "hard"
-    env = LocalNavEnv(cfg)
-    if args.baseline:
-        res = evaluate_baseline(env, args.baseline, args.episodes)
-    else:
-        res = evaluate_policy(env, load_policy(args.checkpoint, env), args.episodes)
-    print(json.dumps(res, indent=1))
-    return res
+        from dn_learning.registry import runs_root
+        out = runs_root() / "local_nav_eval" / f"{args.split}_{stamp}{('_' + args.tag) if args.tag else ''}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(rep, indent=1, default=float))
+    print(f"[eval] report: {out}", flush=True)
+    return rep
 
 
 if __name__ == "__main__":
