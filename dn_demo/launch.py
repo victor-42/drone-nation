@@ -66,7 +66,8 @@ class Launcher:
             return ProcSpec("xrce", ["MicroXRCEAgent", "udp4", "-p", "8888"], env=env, stop_signal=signal.SIGTERM,
                             stop_timeout=3)
         if name == "sim":
-            cmd = [self.isaac_py, "-m", "dn_demo.sim_app", "--seed", str(seed), "--camera", self.args.camera]
+            cmd = [self.isaac_py, "-m", "dn_demo.sim_app", "--seed", str(seed), "--camera", self.args.camera,
+                   "--rtf", str(self.args.rtf), "--render-hz", str(self.args.render_hz)]
             if split:
                 cmd += ["--split", split]
             if self.args.headless:
@@ -160,6 +161,8 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--avoidance", default="vfh", help="initial avoidance layer (vfh | straight_shield | none | policy:<ref>)")
     ap.add_argument("--camera", choices=["follow", "top", "free"], default="follow")
+    ap.add_argument("--rtf", type=float, default=1.0, help="max real-time factor of the sim (0 = unlimited)")
+    ap.add_argument("--render-hz", type=float, default=30.0, help="Isaac viewport frames per simulated second")
     ap.add_argument("--headless", action="store_true", help="no Isaac GUI (web UI only)")
     ap.add_argument("--no-sim", action="store_true", help="do not start Isaac (attach to a running one)")
     ap.add_argument("--no-profile", action="store_true", help="do not write the indoor parameter profile on connect")

@@ -21,6 +21,8 @@ parser.add_argument("--split", default=None)
 parser.add_argument("--vehicle", choices=["x500", "iris"], default="x500")
 parser.add_argument("--headless", action="store_true")
 parser.add_argument("--camera", choices=["follow", "top", "free"], default="follow")
+parser.add_argument("--rtf", type=float, default=1.0,
+                    help="max real-time factor (1 = never faster than real time, like hardware; 0 = unlimited)")
 parser.add_argument("--render-hz", type=float, default=30.0,
                     help="viewport frames per SIMULATED second; physics (250 Hz) and PX4 lock-step run in between")
 args = parser.parse_args()
@@ -103,12 +105,19 @@ def main():
     render_dt = 1 / 60
     extra = max(0, round((1.0 / args.render_hz - render_dt) / dt)) if args.render_hz > 0 else 0
     k = 0
+    pace_wall, pace_sim = time.time(), 0.0         # real-time pacing anchor
     while app.is_running() and not STOP["flag"]:
         render = not args.headless and k % (extra + 1) == 0
         world.step(render=render)
         k += 1
         step += 1
         t = float(world.current_time)                # simulation time (PX4 is lock-stepped to it)
+        if args.rtf > 0:
+            ahead = (t - pace_sim) / args.rtf - (time.time() - pace_wall)
+            if ahead > 0.002:
+                time.sleep(ahead)
+            elif ahead < -0.5:                        # running slower than real time: do not sprint later
+                pace_wall, pace_sim = time.time(), t
         if time.time() - last_log >= 30.0:
             w = time.time()
             print(f"[sim_app] sim t={t:.1f} s, steps={step}, real-time factor {(t - last_log_t) / (w - last_log):.2f}",
