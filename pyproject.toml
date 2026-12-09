@@ -19,7 +19,7 @@ dev = ["pytest>=7", "ruff>=0.8"]
 export = ["onnx>=1.15", "onnxruntime>=1.17"]
 
 [tool.setuptools.packages.find]
-include = ["dn_core*", "dn_sim*", "dn_learning*", "dn_ros*", "tools*"]
+include = ["dn_core*", "dn_sim*", "dn_learning*", "dn_ros*", "dn_demo*", "tools*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

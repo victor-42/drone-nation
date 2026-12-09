@@ -55,7 +55,7 @@ function readSticks() {
     }
   }
   if (!s && $("kb-enable").checked) {
-    const f = keys.has("shift") ? 1.0 : 0.6, k = (a) => keys.has(a);
+    const f = keys.has("shift") ? 1.0 : 0.75, k = (a) => keys.has(a);
     s = {x: (k("w") ? f : 0) - (k("s") ? f : 0), y: (k("d") ? f : 0) - (k("a") ? f : 0),
          z: 0.5 + ((k("r") || k("arrowup")) ? 0.35 : 0) - ((k("f") || k("arrowdown")) ? 0.35 : 0),
          r: (k("e") ? f : 0) - (k("q") ? f : 0)};

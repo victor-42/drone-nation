@@ -74,6 +74,7 @@ class AutonomyCore:
         self.avoidance_id = "vfh"
         self.avoidance_path: str | None = None
         self.avoidance_error: str | None = None
+        self.avoidance_source: str | None = None      # registry file the active policy was resolved to
         self.loading: str | None = None
         self.runtime = BaselineRuntime("vfh")
         self.behaviour = "hold"
@@ -150,6 +151,7 @@ class AutonomyCore:
                 return {"ok": False, "error": "click a goal on the map first"}
             self.behaviour = name
             if name == "hold":
+                self.candidate, self.look_until = None, None
                 self._enter_hold("behaviour hold")
             elif name == "search":
                 self.candidate, self.goal, self.path, self.subgoal = None, None, None, None
@@ -170,6 +172,10 @@ class AutonomyCore:
     def set_avoidance(self, module_id: str, background: bool = True) -> dict:
         def work():
             try:
+                source = None
+                if module_id.startswith("policy:"):
+                    from dn_demo.modules import resolve_policy
+                    source = str(resolve_policy(module_id[len("policy:"):], self.cfg.task))
                 runtime, path = self.loader(module_id, task=self.cfg.task)
                 with self.lock:
                     self.runtime = runtime
@@ -177,6 +183,7 @@ class AutonomyCore:
                     self.builder.reset()
                     self.avoidance_id, self.avoidance_path, self.avoidance_error = module_id, \
                         (str(path) if path else None), None
+                    self.avoidance_source = source
                     self._event(f"avoidance -> {module_id}" + (f" ({path})" if path else ""))
             except Exception as err:  # noqa: BLE001 - report and keep the previous layer
                 with self.lock:
@@ -203,12 +210,12 @@ class AutonomyCore:
         with self.lock:
             self.modules = mods
             follow = self.avoidance_id.startswith("policy:") and self.avoidance_id.endswith("latest")
-            current, loading = self.avoidance_path, self.loading
+            current, loading = self.avoidance_source, self.loading
         if follow and not loading:
             from dn_demo.modules import resolve_policy
             try:
                 p = resolve_policy(self.avoidance_id[len("policy:"):], self.cfg.task)
-                if current is None or (str(p) != current and not current.startswith(str(p.parent.parent))):
+                if str(p) != current:
                     self._event(f"newer policy found: {p}")
                     self.set_avoidance(self.avoidance_id)
             except FileNotFoundError:

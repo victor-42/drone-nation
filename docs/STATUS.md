@@ -85,11 +85,21 @@ Setup: `tools/setup_workstation.sh` (user space, pinned versions). Details and n
 - Next: depth noise statistics, RGB camera on the Pegasus X500 in a generated scene, dynamic actors in
   USD, local-nav throughput work.
 
+## Demo stack (branch `demo`)
+
+`tools/demo.sh` on the workstation: Isaac Sim GUI + Pegasus X500 + PX4 SITL + XRCE-DDS agent + ROS 2
+bridge/autonomy/sim-depth nodes + a web GCS (MAVLink directly to PX4). Pilot flies manually, hands over
+to the autonomy by selecting Offboard, takes back by selecting any other mode; avoidance layers
+(VFH+, straight+shield, none, trained ONNX/.pt policies from the run registry) and behaviours (hold,
+go-to, classical search) switch at runtime; scenes change from the UI. Verified end to end on the PC
+(`tools/demo_check.py`, all steps pass except PX4's own auto-disarm after landing). Details, feature
+list and known issues: [DEMO.md](DEMO.md), [ADR 0006](adr/0006-demo-stack.md).
+`dn_ros/nodes/px4_bridge_node.py` is no longer a draft: it ran against PX4 SITL via uXRCE-DDS.
+
 ## Scaffolds / not run yet
 
 - `dn_sim/isaac/local_nav_isaac.py` — Isaac Lab task (config consistency is tested; no Isaac here).
 - `docker/Dockerfile.isaac` — pinned Isaac Sim 5.1 + Isaac Lab + Pegasus + PX4 v1.14.3, not built.
-- `dn_ros/nodes/px4_bridge_node.py` — rclpy node; logic lives in the tested executive.
 - `build_usd_stage` in `dn_sim/scenes/export.py` — needs `pxr`.
 
 ## Known limitations / open items

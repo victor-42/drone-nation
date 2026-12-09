@@ -401,3 +401,24 @@ def test_choose_scene_and_progress_downsample():
     rows = [{"step": i} for i in range(1000)]
     d = downsample(rows, 100)
     assert len(d) <= 101 and d[0]["step"] == 0 and d[-1]["step"] == 999
+
+
+def test_policy_latest_follows_new_runs(tmp_path, monkeypatch):
+    import time as _time
+
+    from dn_demo.autonomy import AutonomyCore
+    first = _fake_run(tmp_path, monkeypatch, name="first")
+    core = AutonomyCore()
+    core.refresh_modules()
+    assert core.set_avoidance("policy:latest", background=False)["ok"]
+    assert core.avoidance_path.startswith(str(first))
+    _time.sleep(1.1)                                     # run ids / created stamps have 1 s resolution
+    second = _fake_run(tmp_path, monkeypatch, name="second")
+    mods = core.refresh_modules()                        # what the node does every 10 s
+    assert any(m["run"] == second.name for m in mods)
+    for _ in range(100):                                 # reload happens in a background thread
+        if core.avoidance_path and core.avoidance_path.startswith(str(second)):
+            break
+        _time.sleep(0.05)
+    assert core.avoidance_path.startswith(str(second)), core.status()["events"]
+    assert any("newer policy" in e["text"] for e in core.events)
