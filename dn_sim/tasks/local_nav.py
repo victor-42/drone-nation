@@ -92,6 +92,9 @@ class LocalNavConfig:
     body_half_height: float = 0.12
     collision_mode: str = "hard"          # hard | soft  (curriculum: soft first, then hard)
     yaw_mode_probs: tuple[float, float, float] = (0.5, 0.3, 0.2)   # face_goal, fixed, spin
+    # fraction of episodes whose yaw follows the *commanded* velocity direction (camera looks where the
+    # drone flies; goal direction below 0.3 m/s). Overrides the mode drawn from yaw_mode_probs.
+    yaw_face_velocity_prob: float = 0.0
     risk_dist: float = 1.0
     reset_noise_vel: float = 0.3
     # episode pool (vectorised resets): per scene `goals_per_scene` goals with precomputed cost-to-go
@@ -104,7 +107,7 @@ class LocalNavConfig:
 
 # Config fields that may change while the env is running (curriculum stages). Everything else is
 # baked into buffers at construction time and must not be overridden per stage.
-RUNTIME_MUTABLE = ("collision_mode", "reward", "yaw_mode_probs", "subgoal_dist", "reset_noise_vel", "episode_s",
+RUNTIME_MUTABLE = ("collision_mode", "reward", "yaw_mode_probs", "yaw_face_velocity_prob", "subgoal_dist", "reset_noise_vel", "episode_s",
                    "reach_radius", "risk_dist")
 
 
@@ -353,6 +356,8 @@ class LocalNavEnv:
         zg = c.envelope.cruise_z + rng.uniform(-0.3, 0.3, k)
         probs = np.array(c.yaw_mode_probs, dtype=float)
         mode = rng.choice(3, size=k, p=probs / probs.sum())
+        if c.yaw_face_velocity_prob > 0:      # (no extra draws otherwise: existing plans stay identical)
+            mode = np.where(rng.random(k) < c.yaw_face_velocity_prob, 3, mode)
         yaw_param = np.where(mode == 1, rng.uniform(-math.pi, math.pi, k), rng.choice([-0.6, 0.6], size=k))
         return {
             "scene": pool // K, "pool": pool,
@@ -429,7 +434,7 @@ class LocalNavEnv:
         yaw = self.vehicle.yaw
         cy, sy = torch.cos(yaw), torch.sin(yaw)
         v_w = torch.stack([cy * v_h[:, 0] - sy * v_h[:, 1], sy * v_h[:, 0] + cy * v_h[:, 1], v_h[:, 2]], 1)
-        yaw_sp, yaw_rate = self._yaw_command()
+        yaw_sp, yaw_rate = self._yaw_command(v_w)
         pos_before = self.vehicle.pos.clone()
         self.vehicle.step(v_w, yaw_sp, yaw_rate, c.control_dt)
         self.t += c.control_dt
@@ -491,10 +496,18 @@ class LocalNavEnv:
             self._sense(ids, fresh=True)
         return self._obs(), reward, done, extras
 
-    def _yaw_command(self):
+    def _yaw_command(self, v_cmd_w: torch.Tensor | None = None):
+        """Yaw setpoint / rate per yaw mode: 0 face goal, 1 fixed, 2 spin (rate), 3 face the commanded
+        velocity (goal direction below 0.3 m/s horizontal command)."""
         nan = torch.full((self.n,), float("nan"), **self.kw)
         to_goal = torch.atan2(self.goal[:, 1] - self.vehicle.pos[:, 1], self.goal[:, 0] - self.vehicle.pos[:, 0])
         yaw_sp = torch.where(self.yaw_mode == 0, to_goal, torch.where(self.yaw_mode == 1, self.yaw_param, nan))
+        if v_cmd_w is not None:
+            fast = v_cmd_w[:, :2].norm(dim=1) > 0.3
+            face_v = torch.where(fast, torch.atan2(v_cmd_w[:, 1], v_cmd_w[:, 0]), to_goal)
+            yaw_sp = torch.where(self.yaw_mode == 3, face_v, yaw_sp)
+        else:
+            yaw_sp = torch.where(self.yaw_mode == 3, to_goal, yaw_sp)
         yaw_rate = torch.where(self.yaw_mode == 2, self.yaw_param, torch.zeros_like(self.yaw_param))
         return yaw_sp, yaw_rate
 

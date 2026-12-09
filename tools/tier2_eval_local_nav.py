@@ -93,6 +93,7 @@ def main(argv=None):
     ap.add_argument("--policy", default=None, help="run id/name[:best|:latest] or .onnx path")
     ap.add_argument("--baseline", nargs="*", default=["vfh"])
     ap.add_argument("--shielded", action="store_true", help="also fly the policy behind the CBF shield")
+    ap.add_argument("--yaw", choices=["face_goal", "face_velocity"], default="face_goal")
     ap.add_argument("--split", default="test")
     ap.add_argument("--n_scenes", type=int, default=20)
     ap.add_argument("--seed_start", type=int, default=0)
@@ -132,7 +133,7 @@ def main(argv=None):
                 _kill_px4_instance(args.vehicle_id)
                 cmd = [py, "-m", "tools.tier2_local_nav_worker", "--headless", "--seed", str(seed), "--split",
                        args.split, "--policy", spec, "--legs", str(args.legs), "--vehicle_id", str(args.vehicle_id),
-                       "--out", str(out)] + (["--shield"] if name.startswith("policy+shield:") else [])
+                       "--out", str(out), "--yaw", args.yaw] + (["--shield"] if name.startswith("policy+shield:") else [])
                 t0 = time.time()
                 log = work / f"{tag}_seed{seed}.log"
                 with open(log, "w") as f:
@@ -146,7 +147,7 @@ def main(argv=None):
             if out.exists():
                 reports[name].append(json.loads(out.read_text()))
     agg = aggregate(reports, args.legs)
-    rep = {"created": stamp, "split": args.split, "seeds": seeds, "legs_per_scene": args.legs,
+    rep = {"created": stamp, "split": args.split, "seeds": seeds, "legs_per_scene": args.legs, "yaw": args.yaw,
            "controllers": controllers, "work_dir": str(work), "summary": agg,
            "wall_s": time.time() - t_start}
     path = work.parent / f"{work.name}.json"

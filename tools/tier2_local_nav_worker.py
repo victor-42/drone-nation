@@ -33,6 +33,8 @@ parser.add_argument("--split", default="test")
 parser.add_argument("--policy", default="vfh", help="vfh | straight_shield | <onnx path or run id>")
 parser.add_argument("--legs", type=int, default=3)
 parser.add_argument("--shield", action="store_true", help="policy action through the CBF shield")
+parser.add_argument("--yaw", choices=["face_goal", "face_velocity"], default="face_goal",
+                    help="yaw schedule (same rule as LocalNavEnv yaw modes 0 / 3)")
 parser.add_argument("--leg_timeout_s", type=float, default=20.0)
 parser.add_argument("--reach_radius", type=float, default=0.3)
 parser.add_argument("--vehicle_id", type=int, default=1)
@@ -189,6 +191,8 @@ def main():
                 obs = builder.build(st, goal)
                 v_cmd = builder.action_to_velocity(runtime.act(obs), st.yaw)
                 yaw_cmd = math.atan2(goal[1] - st.position[1], goal[0] - st.position[0])
+                if args.yaw == "face_velocity" and float(np.linalg.norm(v_cmd[:2])) > 0.3:
+                    yaw_cmd = math.atan2(v_cmd[1], v_cmd[0])
                 traj.append([t - t_phase, *st.position.tolist(), *st.velocity.tolist()])
                 cl = clearance(st.position)
                 leg_min_cl = min(leg_min_cl, cl)
@@ -222,7 +226,8 @@ def main():
             ob.send_velocity(t, v_cmd if phase != "prestream" else (0, 0, 0), yaw_cmd)
             last_send = t
     timeline.stop()
-    rep = {"seed": args.seed, "split": args.split, "policy": args.policy, "shield": args.shield, "vehicle": "x500",
+    rep = {"seed": args.seed, "split": args.split, "policy": args.policy, "shield": args.shield, "yaw": args.yaw,
+           "vehicle": "x500",
            "shield_intervention_rate": (runtime.interventions / max(1, runtime.steps)) if args.shield else None,
            "vehicle_id": args.vehicle_id, "legs_planned": legs, "legs": results, "abort": abort,
            "phase": phase, "wall_s": time.time() - wall0, "sim_s": step * dt, "status_text": ob.status_text[-20:]}

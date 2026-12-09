@@ -190,12 +190,15 @@ def default_conditions() -> list[EvalCondition]:
 
 
 def test_conditions() -> list[EvalCondition]:
-    """Held-out suite: static / dynamic, each with the yaw facing the sub-goal (how Tier 2 and the mission
-    executive fly) and with the training mix of yaw schedules (50% face goal, 30% fixed, 20% spinning:
-    the camera looks elsewhere, the policy must rely on its range memory)."""
+    """Held-out suite: static / dynamic, each with the yaw facing the sub-goal (tools/tier2_smoke), facing
+    the commanded velocity (camera looks where the drone flies) and with the training mix of yaw schedules
+    (50% face goal, 30% fixed, 20% spinning: the camera looks elsewhere, the policy relies on its memory)."""
     face = {"yaw_mode_probs": [1.0, 0.0, 0.0]}
+    face_v = {"yaw_mode_probs": [1.0, 0.0, 0.0], "yaw_face_velocity_prob": 1.0}
     return [EvalCondition("static_face", {"scene.num_dynamic_actors": [0, 0], **face}),
             EvalCondition("dynamic_face", {"scene.num_dynamic_actors": [1, 3], **face}),
+            EvalCondition("static_facevel", {"scene.num_dynamic_actors": [0, 0], **face_v}),
+            EvalCondition("dynamic_facevel", {"scene.num_dynamic_actors": [1, 3], **face_v}),
             EvalCondition("static_mixyaw", {"scene.num_dynamic_actors": [0, 0]}),
             EvalCondition("dynamic_mixyaw", {"scene.num_dynamic_actors": [1, 3]})]
 
