@@ -67,7 +67,9 @@ step_px4() {
   git submodule update --init --recursive --jobs 8
   # PX4's build python deps, user site (system python 3.10, not Isaac's)
   python3 -m pip install --user -q -r Tools/setup/requirements.txt
-  make px4_sitl_default none -j"$(nproc)" >/dev/null 2>&1 || make px4_sitl_default none   # rerun shows the error
+  # DONT_RUN=1: build only ("make px4_sitl_default none" would also start PX4 and wait for a simulator)
+  DONT_RUN=1 make px4_sitl_default none -j"$(nproc)" >"$DN_STACK/px4_build.log" 2>&1 \
+    || { tail -40 "$DN_STACK/px4_build.log"; exit 1; }
   test -x build/px4_sitl_default/bin/px4
   cd "$REPO_DIR"
 }
