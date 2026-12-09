@@ -89,6 +89,22 @@ def scene_usd(scene, out_dir: str | Path | None = None) -> Path:
     return path
 
 
+def takeoff_position(scene, radius: float = 0.5) -> np.ndarray:
+    """Nearest floor spot to the scene start with nothing (not even low furniture) within `radius`.
+    Scene starts are chosen for cruise height and can be above a low box; spawning a vehicle inside a
+    collider makes PhysX push it out violently and PX4's EKF rejects the IMU."""
+    from scipy.ndimage import distance_transform_edt
+    occupied = scene.height > 0.02
+    clear = distance_transform_edt(~occupied) * scene.spec.resolution
+    ok = clear >= radius
+    ij = np.argwhere(ok)
+    if len(ij) == 0:
+        raise RuntimeError("no free take-off spot in the scene")
+    xy = scene.spec.cell_to_world(ij)
+    k = int(np.argmin(np.linalg.norm(xy - scene.start_position[:2], axis=1)))
+    return xy[k]
+
+
 def make_world(scene=None, vehicle: str = "x500", *, px4_dir: str | None = None, vehicle_id: int = 0,
                start=None, start_yaw: float | None = None, px4_autolaunch: bool = True):
     """Create the Pegasus world, load `scene` (dn_sim.scenes.indoor.Scene; None = empty ground) and spawn
@@ -108,7 +124,7 @@ def make_world(scene=None, vehicle: str = "x500", *, px4_dir: str | None = None,
     UsdLux.DomeLight.Define(stage, "/World/DomeLight").CreateIntensityAttr(600.0)
     UsdLux.DistantLight.Define(stage, "/World/Sun").CreateIntensityAttr(700.0)
     if start is None:
-        start = scene.start_position[:2] if scene is not None else (0.0, 0.0)
+        start = takeoff_position(scene) if scene is not None else (0.0, 0.0)
     if start_yaw is None:
         start_yaw = float(scene.start_yaw) if scene is not None else 0.0
     px4_dir = px4_dir or os.environ.get("PX4_ROOT", pg.px4_path)
