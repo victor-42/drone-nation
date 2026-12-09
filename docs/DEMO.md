@@ -119,16 +119,18 @@ Verified on the workstation:
       (robot radius 0.38 m).
 - [x] Scene change from the UI/API (seeds 79452 val, 73693 test): Isaac + PX4 + nodes restart, GCS
       reconnects (~25 s).
-- [x] Training progress view with the live phase-3 runs (curves, eval reports); new runs appear in the
-      avoidance list without restart.
+- [x] Training progress view with the live phase-3 runs (curves, eval reports); new checkpoints appear
+      in the avoidance list without restart (observed it000200 -> it000250 of `p3_main_r2` while running);
+      `policy:latest` following a newer run is unit-tested.
+- [x] Web GCS reachable over Tailscale with `--host 0.0.0.0` (checked from another tailnet machine).
 - [x] Land + "Disarm after touchdown".
 
 Not verified / missing:
 - [ ] Gamepad (no gamepad attached to the test machine; code path = keyboard path).
 - [ ] QGroundControl instead of the web GCS (`--no-gcs`); QGC is not installed. Note: other PX4 SITL
       instances on the machine (phase-3 evaluations) also send to udp 14550 with system id 1.
-- [ ] Web GCS from the laptop over Tailscale (`--host`): only checked from the workstation itself / an
-      SSH tunnel.
+- [ ] Web GCS from Victor's laptop specifically (only another tailnet host was used). The web GCS has no
+      authentication: bind it to 127.0.0.1 (default) or a trusted network only.
 - [ ] Rendered depth / RGB camera of the drone (depth is the Tier-1 ray-cast model at the true pose); no
       object detector in the demo (bears are not "found" by the autonomy).
 - [ ] Learned search scorer (only the classical planner is wired).

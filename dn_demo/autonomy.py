@@ -56,6 +56,7 @@ class AutonomyConfig:
     leg_timeout: float = 45.0
     look_time: float = 2.0            # search: dwell at a viewpoint, facing its look direction
     wm_period: float = 0.1            # integrate depth into the world model at <= 10 Hz
+    min_map_z: float = 0.4            # m above the take-off spot
     max_state_age: float = 0.3
     yaw_slow_angle: float = 1.2       # slow down while the camera turns more than this towards travel
     task: str = "local_nav"
@@ -120,7 +121,9 @@ class AutonomyCore:
         with self.lock:
             self.memory.insert(depth)
             st = self.state
-            if st is not None and depth.stamp - self._last_wm >= self.cfg.wm_period:
+            # no mapping while (nearly) on the floor: the camera then sees the floor at grazing angles and
+            # the 2.5D map gets spurious obstacles
+            if st is not None and st.position[2] > self.cfg.min_map_z and depth.stamp - self._last_wm >= self.cfg.wm_period:
                 self._last_wm = depth.stamp
                 rot = camera_rotation(st.yaw, self.cam_cfg.mount_pitch_deg, body_rotation(st.orientation))
                 self.wm.integrate(depth, rot, [], None)
