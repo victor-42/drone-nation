@@ -26,7 +26,7 @@ parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
 parser.add_argument("--num_envs", type=int, default=1024)
 parser.add_argument("--only", choices=["all", "throughput", "hover", "steps"], default="all")
 parser.add_argument("--steps", type=int, default=300, help="env steps for the throughput run")
-parser.add_argument("--airframe", choices=["x500", "iris"], default="x500")
+parser.add_argument("--airframe", choices=["x500", "iris", "pegasus_x500"], default="x500")
 parser.add_argument("--delay", type=float, default=None,
                     help="setpoint delay [s]; default = vehicle config (0.04 s, ROS 2 path). MAVLink SITL: 0")
 parser.add_argument("--tier2", default=None, help="pegasus_sysid JSON: also compare Isaac directly with Tier 2")
@@ -39,7 +39,7 @@ import torch  # noqa: E402
 
 from dn_core.config import REPO_ROOT  # noqa: E402
 from dn_sim.isaac.quad_isaac import DNQuadEnv, DNQuadEnvCfg, hover_command  # noqa: E402
-from dn_sim.vehicle.airframe import VehicleConfig, pegasus_iris  # noqa: E402
+from dn_sim.vehicle.airframe import VehicleConfig, pegasus_iris, pegasus_x500  # noqa: E402
 from dn_sim.vehicle.px4_like import PX4LikeQuad  # noqa: E402
 from dn_sim.vehicle.sysid import compare_fits, fit_fopdt, record_step_response, step_metrics  # noqa: E402
 
@@ -105,7 +105,8 @@ def step_responses(env: DNQuadEnv) -> dict:
 
 
 def main():
-    vc = VehicleConfig(airframe=pegasus_iris()) if args.airframe == "iris" else VehicleConfig()
+    vc = VehicleConfig(airframe={"iris": pegasus_iris, "pegasus_x500": pegasus_x500}[args.airframe]()) \
+        if args.airframe != "x500" else VehicleConfig()
     vc.randomization.enabled = False
     if args.delay is not None:
         vc.command_delay_s = args.delay

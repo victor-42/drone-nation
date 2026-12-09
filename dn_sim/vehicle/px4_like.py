@@ -53,7 +53,8 @@ class PX4LikeQuad:
         # B: physics (plant). B_alloc: what PX4's control allocation assumes (CA_ROTORi_KM may differ).
         self.B = torch.stack([torch.ones(4, **kw), xy[:, 1], -xy[:, 0], -dirs * af.moment_constant])
         km_alloc = af.moment_constant if af.alloc_moment_constant is None else af.alloc_moment_constant
-        self.B_alloc = torch.stack([torch.ones(4, **kw), xy[:, 1], -xy[:, 0], -dirs * km_alloc])
+        xy_a = xy if af.alloc_rotor_xy is None else torch.tensor(af.alloc_rotor_xy, **kw)
+        self.B_alloc = torch.stack([torch.ones(4, **kw), xy_a[:, 1], -xy_a[:, 0], -dirs * km_alloc])
         self.B_inv = torch.linalg.inv(self.B_alloc)
         self.f_max = af.max_motor_thrust
         # torque produced by a normalised torque command of 1, following PX4's

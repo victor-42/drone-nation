@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from dn_sim.vehicle.airframe import VehicleConfig, pegasus_iris
+from dn_sim.vehicle.airframe import VehicleConfig, pegasus_iris, pegasus_x500
 from dn_sim.vehicle.px4_like import PX4LikeQuad
 from dn_sim.vehicle.sysid import compare_fits, fit_fopdt, record_step_response, step_metrics
 
@@ -53,7 +53,8 @@ def main(argv=None):
     seg = tier2_segments(report)
     dt = float(report["physics_dt"])
 
-    vc = VehicleConfig(airframe=pegasus_iris())
+    af = pegasus_x500() if report.get("vehicle") == "x500" else pegasus_iris()
+    vc = VehicleConfig(airframe=af)
     vc.command_delay_s = args.delay
     vc.randomization.enabled = False
     quad = PX4LikeQuad(vc, 1)

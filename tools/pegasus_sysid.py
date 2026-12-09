@@ -24,6 +24,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser()
 parser.add_argument("--headless", action="store_true")
 parser.add_argument("--max_wall_s", type=float, default=900.0)
+parser.add_argument("--vehicle", choices=["iris", "x500"], default="iris")
 args = parser.parse_args()
 
 from isaacsim import SimulationApp  # noqa: E402
@@ -38,7 +39,9 @@ from pegasus.simulator.logic.backends.px4_mavlink_backend import (  # noqa: E402
     PX4MavlinkBackend,
     PX4MavlinkBackendConfig,
 )
+from pegasus.simulator.logic.dynamics import LinearDrag  # noqa: E402
 from pegasus.simulator.logic.interface.pegasus_interface import PegasusInterface  # noqa: E402
+from pegasus.simulator.logic.thrusters import QuadraticThrustCurve  # noqa: E402
 from pegasus.simulator.logic.vehicles.multirotor import Multirotor, MultirotorConfig  # noqa: E402
 from pegasus.simulator.params import ROBOTS, SIMULATION_ENVIRONMENTS  # noqa: E402
 from pymavlink import mavutil  # noqa: E402
@@ -102,6 +105,56 @@ class Offboard:
         self.command(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 1)
 
 
+# X500 = PX4 Gazebo x500 model.sdf (see dn_sim.vehicle.airframe.pegasus_x500); FLU rotor positions in the
+# PX4 motor order, ESC map omega = 150 + 850 u like SIM_GZ_EC_MIN/MAX of airframe 4001_gz_x500.
+X500 = {"mass": 2.0, "inertia": (0.02167, 0.02167, 0.04), "k": 8.54858e-6, "km": 0.016, "omega_max": 1000.0,
+        "rotor_xy": ((0.174, -0.174), (-0.174, 0.174), (0.174, 0.174), (-0.174, -0.174)),
+        "esc_scale": 850.0, "esc_offset": 150.0}
+
+
+class X500Multirotor(Multirotor):
+    """Pegasus' Iris articulation re-parameterised as an X500: body mass/inertia overwritten, rotor thrusts
+    applied on the body at the X500 rotor positions (the Iris rotor links only stay as visuals, their
+    5 g each are subtracted from the body mass)."""
+
+    def update(self, dt: float):
+        articulation = self.get_dc_interface().get_articulation(self._stage_prefix)
+        if len(self._backends) != 0:
+            ref = self._backends[0].input_reference()
+        else:
+            ref = [0.0] * 4
+        self._thrusters.set_input_reference(ref)
+        forces_z, _, rolling_moment = self._thrusters.update(self._state, dt)
+        rb = self.get_dc_interface().get_rigid_body(self._stage_prefix + "/body")
+        import carb
+        for i in range(4):
+            x, y = X500["rotor_xy"][i]
+            self.get_dc_interface().apply_body_force(rb, carb._carb.Float3([0.0, 0.0, float(forces_z[i])]),
+                                                     carb._carb.Float3([x, y, 0.0]), False)
+            self.handle_propeller_visual(i, forces_z[i], articulation)
+        self.apply_torque([0.0, 0.0, rolling_moment], "/body")
+        self.apply_force(self._drag.update(self._state, dt), body_part="/body")
+        for backend in self._backends:
+            backend.update(dt)
+
+
+def make_x500_mass(vehicle: Multirotor):
+    from pxr import Gf, Usd, UsdPhysics
+    stage = omni.usd.get_context().get_stage()
+    rotor_mass = 0.0
+    body = None
+    for prim in Usd.PrimRange(stage.GetPrimAtPath(vehicle._stage_prefix)):
+        if prim.HasAPI(UsdPhysics.MassAPI):
+            if str(prim.GetPath()).endswith("/body"):
+                body = prim
+            else:
+                rotor_mass += UsdPhysics.MassAPI(prim).GetMassAttr().Get() or 0.0
+    api = UsdPhysics.MassAPI(body)
+    api.GetMassAttr().Set(X500["mass"] - rotor_mass)
+    api.GetDiagonalInertiaAttr().Set(Gf.Vec3f(*X500["inertia"]))
+    return rotor_mass
+
+
 def iris_parameters(vehicle: Multirotor) -> dict:
     """Mass/inertia of all rigid bodies of the spawned Iris + Pegasus thrust/drag parameters."""
     from pxr import Usd, UsdPhysics
@@ -127,10 +180,21 @@ def main():
     pg.load_environment(SIMULATION_ENVIRONMENTS["Default Environment"])
     px4_dir = os.environ.get("PX4_ROOT", pg.px4_path)
     cfg = MultirotorConfig()
-    cfg.backends = [PX4MavlinkBackend(PX4MavlinkBackendConfig({
-        "vehicle_id": 0, "px4_autolaunch": True, "px4_dir": px4_dir, "px4_vehicle_model": "gazebo-classic_iris"}))]
-    vehicle = Multirotor("/World/quadrotor", ROBOTS["Iris"], 0, [0.0, 0.0, 0.07],
-                         Rotation.from_euler("XYZ", [0.0, 0.0, 0.0]).as_quat(), config=cfg)
+    backend = {"vehicle_id": 0, "px4_autolaunch": True, "px4_dir": px4_dir, "px4_vehicle_model": "gazebo-classic_iris"}
+    cls = Multirotor
+    if args.vehicle == "x500":
+        backend.update({"px4_vehicle_model": "dn_x500", "input_scaling": [X500["esc_scale"]] * 4,
+                        "zero_position_armed": [X500["esc_offset"]] * 4})
+        cfg.thrust_curve = QuadraticThrustCurve({
+            "rotor_constant": [X500["k"]] * 4, "rolling_moment_coefficient": [X500["k"] * X500["km"]] * 4,
+            "rot_dir": [-1, -1, 1, 1], "max_rotor_velocity": [X500["omega_max"]] * 4})
+        cfg.drag = LinearDrag([0.0, 0.0, 0.0])
+        cls = X500Multirotor
+    cfg.backends = [PX4MavlinkBackend(PX4MavlinkBackendConfig(backend))]
+    vehicle = cls("/World/quadrotor", ROBOTS["Iris"], 0, [0.0, 0.0, 0.07],
+                  Rotation.from_euler("XYZ", [0.0, 0.0, 0.0]).as_quat(), config=cfg)
+    if args.vehicle == "x500":
+        make_x500_mass(vehicle)
     world.reset()
     physics_dt = world.get_physics_dt()
     params = iris_parameters(vehicle)
@@ -187,7 +251,7 @@ def main():
                   flush=True)
 
     timeline.stop()
-    report = {"physics_dt": physics_dt, "iris": params, "phase_reached": phase, "sim_t": sim_t,
+    report = {"physics_dt": physics_dt, "vehicle": args.vehicle, "iris": params, "phase_reached": phase, "sim_t": sim_t,
               "wall_s": time.time() - wall0, "status_text": ob.status_text[-30:],
               "schedule": SCHEDULE, "segment_s": SEG,
               "log": {"t": [r[0] for r in log], "phase": [r[1] for r in log], "vx": [r[2] for r in log],
@@ -195,7 +259,7 @@ def main():
                       "yaw": [r[6] for r in log]}}
     out_dir = Path(os.environ.get("DN_RUNS_DIR", REPO_ROOT / "runs")) / "sysid"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"pegasus_sysid_{time.strftime('%Y%m%d-%H%M%S')}.json"
+    out = out_dir / f"pegasus_sysid_{args.vehicle}_{time.strftime('%Y%m%d-%H%M%S')}.json"
     out.write_text(json.dumps(report, default=str))
     print(f"[pegasus_sysid] phase={phase} sim_t={sim_t:.1f} samples={len(log)} report={out}", flush=True)
 

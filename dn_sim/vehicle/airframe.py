@@ -36,6 +36,8 @@ class AirframeParams:
     esc_omega_offset: float = 0.0
     # yaw-moment coefficient PX4's control allocation assumes (CA_ROTORi_KM); None = the physical one
     alloc_moment_constant: float | None = None
+    # rotor positions PX4's control allocation assumes (CA_ROTORi_PX/PY, FLU); None = the physical ones
+    alloc_rotor_xy: tuple[tuple[float, float], ...] | None = None
 
     @property
     def max_motor_thrust(self) -> float:
@@ -78,6 +80,23 @@ def pegasus_iris() -> AirframeParams:
         max_rot_velocity=1100.0, motor_tau_up=1e-3, motor_tau_down=1e-3,
         drag_linear=(0.5, 0.3, 0.0), drag_quadratic=(0.0, 0.0, 0.0), angular_drag=(0.0, 0.0, 0.0),
         radius=0.35, esc_omega_scale=1000.0, esc_omega_offset=100.0, alloc_moment_constant=0.05)
+
+
+def pegasus_x500() -> AirframeParams:
+    """Holybro X500 as simulated by our Pegasus setup (tools/pegasus_sysid --vehicle x500), mirroring PX4's
+    Gazebo x500 model.sdf: 2.0 kg, I = (0.02167, 0.02167, 0.04), rotors at (+-0.174, +-0.174),
+    k = 8.54858e-6, moment constant 0.016, 1000 rad/s, ESC map omega = 150 + 850 u (SIM_GZ_EC_MIN/MAX).
+    PX4 side: airframe 22001_dn_x500 = 4001_gz_x500 parameters (its CA rotor positions 0.13/0.22 differ
+    from the physical ones - kept, that is what PX4 really flies with). Pegasus has no motor lag and no
+    rotor drag; the Gazebo model has both (tau 12.5/25 ms), so this is the Pegasus vehicle, not Gazebo's."""
+    return AirframeParams(
+        name="pegasus_x500", mass=2.0, inertia=(0.02167, 0.02167, 0.04),
+        rotor_xy=((0.174, -0.174), (-0.174, 0.174), (0.174, 0.174), (-0.174, -0.174)),
+        rotor_dir=(1.0, 1.0, -1.0, -1.0), motor_constant=8.54858e-06, moment_constant=0.016,
+        max_rot_velocity=1000.0, motor_tau_up=1e-3, motor_tau_down=1e-3,
+        drag_linear=(0.0, 0.0, 0.0), drag_quadratic=(0.0, 0.0, 0.0), angular_drag=(0.0, 0.0, 0.0),
+        radius=0.38, esc_omega_scale=850.0, esc_omega_offset=150.0, alloc_moment_constant=0.05,
+        alloc_rotor_xy=((0.13, -0.22), (-0.13, 0.20), (0.13, 0.22), (-0.13, -0.20)))
 
 
 @dataclass
