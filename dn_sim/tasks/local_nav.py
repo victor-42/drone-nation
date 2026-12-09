@@ -662,19 +662,22 @@ class LocalNavEnv:
 
     def _see_through(self, P, pos, quat, dist, valid_ray, tol: float):
         Rb = quat_to_rotmat(quat)                                                           # body -> world
-        rel = P - pos[:, None, :]
+        rx, ry, rz = (P[..., i] - pos[:, None, i] for i in range(3))
+        ray_d = torch.where(valid_ray, dist, torch.full_like(dist, -1.0))
         see = torch.zeros(P.shape[:2], dtype=torch.bool, device=P.device)
         for k, s in enumerate(self.sensors):
-            Rk = Rb @ self.sensor_rot[k]                                                    # sensor -> world
-            org = (Rb @ self.sensor_offset[k])                                              # (B,3) world offset
-            cs = torch.bmm(rel - org[:, None, :], Rk)                                       # sensor frame
-            x, y, z = cs[..., 0], cs[..., 1], cs[..., 2]
+            Rk = Rb @ self.sensor_rot[k]                                                    # sensor -> world (B,3,3)
+            org = Rb @ self.sensor_offset[k]                                                # (B,3) world offset
+            ox, oy, oz = (rx - org[:, None, 0]), (ry - org[:, None, 1]), (rz - org[:, None, 2])
+            # sensor frame = Rk^T (p - origin), written out so the compiled kernel stays elementwise
+            x = ox * Rk[:, None, 0, 0] + oy * Rk[:, None, 1, 0] + oz * Rk[:, None, 2, 0]
+            y = ox * Rk[:, None, 0, 1] + oy * Rk[:, None, 1, 1] + oz * Rk[:, None, 2, 1]
+            z = ox * Rk[:, None, 0, 2] + oy * Rk[:, None, 1, 2] + oz * Rk[:, None, 2, 2]
             ha, hv = math.radians(s.hfov_deg) / 2, math.radians(s.vfov_deg) / 2
             fa = torch.floor((ha - torch.atan2(y, x)) * (s.n_az / (2 * ha)))
             fe = torch.floor((hv - torch.atan2(z, torch.sqrt(x * x + y * y))) * (s.n_el / (2 * hv)))
             inside = (x > 0) & (fa >= 0) & (fa < s.n_az) & (fe >= 0) & (fe < s.n_el)
             ray = (self.sensor_start[k] + fe.clamp(0, s.n_el - 1) * s.n_az + fa.clamp(0, s.n_az - 1)).long()
-            ray_d = torch.where(valid_ray, dist, torch.full_like(dist, -1.0))
             see = see | (inside & (torch.gather(ray_d, 1, ray) > torch.sqrt(x * x + y * y + z * z) + tol))
         return see
 
