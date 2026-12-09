@@ -27,6 +27,9 @@ parser.add_argument("--num_envs", type=int, default=1024)
 parser.add_argument("--only", choices=["all", "throughput", "hover", "steps"], default="all")
 parser.add_argument("--steps", type=int, default=300, help="env steps for the throughput run")
 parser.add_argument("--airframe", choices=["x500", "iris"], default="x500")
+parser.add_argument("--delay", type=float, default=None,
+                    help="setpoint delay [s]; default = vehicle config (0.04 s, ROS 2 path). MAVLink SITL: 0")
+parser.add_argument("--tier2", default=None, help="pegasus_sysid JSON: also compare Isaac directly with Tier 2")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 app = AppLauncher(args).app
@@ -104,6 +107,8 @@ def step_responses(env: DNQuadEnv) -> dict:
 def main():
     vc = VehicleConfig(airframe=pegasus_iris()) if args.airframe == "iris" else VehicleConfig()
     vc.randomization.enabled = False
+    if args.delay is not None:
+        vc.command_delay_s = args.delay
     cfg = DNQuadEnvCfg()
     cfg.scene.num_envs = args.num_envs
     cfg.sim.device = args.device if getattr(args, "device", None) else "cuda:0"
@@ -117,6 +122,18 @@ def main():
         print("hover", json.dumps(report["hover"]), flush=True)
     if args.only in ("all", "steps"):
         report["steps"] = step_responses(env)
+        if args.tier2:
+            from tools.sysid_compare import tier2_segments
+            seg = tier2_segments(json.loads(Path(args.tier2).read_text()))
+            fits_i, fits_2 = {}, {}
+            for axis, (t2, y2, amp) in seg.items():
+                tr = report["steps"]["traces"][axis]
+                fits_i[axis] = fit_fopdt(np.array(tr["t"]), np.array(tr["isaac"]), amp)
+                fits_2[axis] = fit_fopdt(t2, y2, amp)
+            report["compare_isaac_vs_tier2"] = compare_fits(fits_i, fits_2)
+            for axis, r in report["compare_isaac_vs_tier2"].items():
+                print(f"TIER2 {axis:4s} tau isaac {r['tier1']['tau']:.3f} px4 {r['tier2']['tau']:.3f} "
+                      f"delay isaac {r['tier1']['delay']:.3f} px4 {r['tier2']['delay']:.3f} ok={r['ok']}", flush=True)
         for axis, r in report["steps"]["compare_isaac_vs_cpu"].items():
             print(f"{axis:4s} tau isaac {r['tier1']['tau']:.3f} cpu {r['tier2']['tau']:.3f} "
                   f"delay isaac {r['tier1']['delay']:.3f} cpu {r['tier2']['delay']:.3f} ok={r['ok']}", flush=True)
