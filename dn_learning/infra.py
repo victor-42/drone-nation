@@ -40,8 +40,10 @@ class RunLogger:
         meta = {"task": task, "name": name, "created": stamp, "config_hash": config_hash(cfg),
                 "git": git_state(), "host": platform.node(), "torch": torch.__version__}
         (self.dir / "meta.json").write_text(json.dumps(meta, indent=1))
+        (self.dir / "exports").mkdir()
         with open(root / "index.jsonl", "a") as f:
-            f.write(json.dumps({**meta, "dir": str(self.dir)}) + "\n")
+            f.write(json.dumps({**meta, "dir": str(self.dir.relative_to(root))}) + "\n")
+        self.set_status("running")
         self._f = open(self.dir / "metrics.jsonl", "a")
         self.tb = None
         if tensorboard:
@@ -50,6 +52,18 @@ class RunLogger:
                 self.tb = SummaryWriter(str(self.dir / "tb"))
             except Exception:
                 self.tb = None
+
+    def set_status(self, state: str, **fields):
+        """status.json: state in {running, finished, failed, stopped} plus free fields (iteration, stage,
+        best={"checkpoint", "metric", "value"}, ...). Read by dn_learning.registry (demo, eval tools)."""
+        path = self.dir / "status.json"
+        cur = json.loads(path.read_text()) if path.exists() else {}
+        cur.update(fields)
+        cur["state"] = state
+        cur["updated"] = _dt.datetime.now().isoformat(timespec="seconds")
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cur, indent=1, default=float))
+        tmp.replace(path)
 
     def log(self, metrics: dict, step: int):
         row = {"step": step, **{k: v for k, v in metrics.items()}}

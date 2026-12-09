@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import time
 from pathlib import Path
@@ -44,10 +43,11 @@ from pegasus.simulator.logic.interface.pegasus_interface import PegasusInterface
 from pegasus.simulator.logic.thrusters import QuadraticThrustCurve  # noqa: E402
 from pegasus.simulator.logic.vehicles.multirotor import Multirotor, MultirotorConfig  # noqa: E402
 from pegasus.simulator.params import ROBOTS, SIMULATION_ENVIRONMENTS  # noqa: E402
-from pymavlink import mavutil  # noqa: E402
 from scipy.spatial.transform import Rotation  # noqa: E402
 
 from dn_core.config import REPO_ROOT  # noqa: E402
+from dn_sim.tier2.mavlink_offboard import Offboard  # noqa: E402
+from dn_sim.tier2.pegasus_world import X500, X500Multirotor, make_x500_mass  # noqa: E402
 
 HOVER_Z = 1.5
 SEG = 4.0                    # s per step segment
@@ -55,104 +55,6 @@ SEG = 4.0                    # s per step segment
 SCHEDULE = [("settle", 0, 0, 0, 0.0), ("vx", 1.0, 0, 0, 0.0), ("back_x", 0, 0, 0, 0.0),
             ("vy", 0, 1.0, 0, 0.0), ("back_y", 0, 0, 0, 0.0), ("vz", 0, 0, 0.5, 0.0), ("back_z", 0, 0, 0, 0.0),
             ("yaw", 0, 0, 0, 1.0), ("end", 0, 0, 0, 1.0)]
-
-
-class Offboard:
-    """Minimal MAVLink offboard client (PX4 SITL instance 0 sends to udp 14540)."""
-
-    TYPE_MASK_VEL_YAW = 0b0000_1001_1100_0111   # use vx vy vz + yaw (ignore pos, acc, yaw_rate)
-
-    def __init__(self):
-        self.m = mavutil.mavlink_connection("udpin:0.0.0.0:14540", source_system=255)
-        self.heartbeat = False
-        self.armed = False
-        self.offboard = False
-        self.last_ack = None
-        self.status_text: list[str] = []
-
-    def poll(self):
-        while True:
-            msg = self.m.recv_match(blocking=False)
-            if msg is None:
-                return
-            t = msg.get_type()
-            if t == "HEARTBEAT" and msg.get_srcSystem() == 1 and msg.get_srcComponent() == 1:
-                if not self.heartbeat:
-                    self.m.target_system, self.m.target_component = 1, 1
-                self.heartbeat = True
-                self.armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
-                self.offboard = ((msg.custom_mode >> 16) & 0xFF) == 6       # PX4 main mode OFFBOARD
-            elif t == "COMMAND_ACK":
-                self.last_ack = (msg.command, msg.result)
-            elif t == "STATUSTEXT":
-                self.status_text.append(msg.text)
-
-    def send_velocity(self, sim_t: float, v_enu, yaw_enu: float):
-        vn, ve, vd = v_enu[1], v_enu[0], -v_enu[2]                  # ENU -> NED
-        yaw_ned = math.atan2(math.sin(math.pi / 2 - yaw_enu), math.cos(math.pi / 2 - yaw_enu))
-        self.m.mav.set_position_target_local_ned_send(
-            int(sim_t * 1000) & 0xFFFFFFFF, 1, 1, mavutil.mavlink.MAV_FRAME_LOCAL_NED, self.TYPE_MASK_VEL_YAW,
-            0, 0, 0, vn, ve, vd, 0, 0, 0, yaw_ned, 0)
-
-    def command(self, cmd, *params):
-        p = list(params) + [0] * (7 - len(params))
-        self.m.mav.command_long_send(1, 1, cmd, 0, *p)
-
-    def set_offboard(self):
-        self.command(mavutil.mavlink.MAV_CMD_DO_SET_MODE, mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 6)
-
-    def arm(self):
-        self.command(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 1)
-
-
-# X500 = PX4 Gazebo x500 model.sdf (see dn_sim.vehicle.airframe.pegasus_x500); FLU rotor positions in the
-# PX4 motor order, ESC map omega = 150 + 850 u like SIM_GZ_EC_MIN/MAX of airframe 4001_gz_x500.
-X500 = {"mass": 2.0, "inertia": (0.02167, 0.02167, 0.04), "k": 8.54858e-6, "km": 0.016, "omega_max": 1000.0,
-        "rotor_xy": ((0.174, -0.174), (-0.174, 0.174), (0.174, 0.174), (-0.174, -0.174)),
-        "esc_scale": 850.0, "esc_offset": 150.0}
-
-
-class X500Multirotor(Multirotor):
-    """Pegasus' Iris articulation re-parameterised as an X500: body mass/inertia overwritten, rotor thrusts
-    applied on the body at the X500 rotor positions (the Iris rotor links only stay as visuals, their
-    5 g each are subtracted from the body mass)."""
-
-    def update(self, dt: float):
-        articulation = self.get_dc_interface().get_articulation(self._stage_prefix)
-        if len(self._backends) != 0:
-            ref = self._backends[0].input_reference()
-        else:
-            ref = [0.0] * 4
-        self._thrusters.set_input_reference(ref)
-        forces_z, _, rolling_moment = self._thrusters.update(self._state, dt)
-        rb = self.get_dc_interface().get_rigid_body(self._stage_prefix + "/body")
-        import carb
-        for i in range(4):
-            x, y = X500["rotor_xy"][i]
-            self.get_dc_interface().apply_body_force(rb, carb._carb.Float3([0.0, 0.0, float(forces_z[i])]),
-                                                     carb._carb.Float3([x, y, 0.0]), False)
-            self.handle_propeller_visual(i, forces_z[i], articulation)
-        self.apply_torque([0.0, 0.0, rolling_moment], "/body")
-        self.apply_force(self._drag.update(self._state, dt), body_part="/body")
-        for backend in self._backends:
-            backend.update(dt)
-
-
-def make_x500_mass(vehicle: Multirotor):
-    from pxr import Gf, Usd, UsdPhysics
-    stage = omni.usd.get_context().get_stage()
-    rotor_mass = 0.0
-    body = None
-    for prim in Usd.PrimRange(stage.GetPrimAtPath(vehicle._stage_prefix)):
-        if prim.HasAPI(UsdPhysics.MassAPI):
-            if str(prim.GetPath()).endswith("/body"):
-                body = prim
-            else:
-                rotor_mass += UsdPhysics.MassAPI(prim).GetMassAttr().Get() or 0.0
-    api = UsdPhysics.MassAPI(body)
-    api.GetMassAttr().Set(X500["mass"] - rotor_mass)
-    api.GetDiagonalInertiaAttr().Set(Gf.Vec3f(*X500["inertia"]))
-    return rotor_mass
 
 
 def iris_parameters(vehicle: Multirotor) -> dict:
