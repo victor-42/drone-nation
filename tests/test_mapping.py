@@ -117,3 +117,24 @@ def test_depth_points_type():
     d = DepthPoints(stamp=0.0, origin=np.zeros(3), points=np.zeros((0, 3)), hit=np.zeros(0, dtype=bool))
     assert not d.is_stale(0.05, 0.1)
     assert FlightEnvelope().inflation_radius > FlightEnvelope().robot_radius
+
+
+def test_occupancy_keeps_mid_height_furniture(envelope):
+    """A 1.25 m cabinet is below the camera but above obstacle_z: rays passing over it must not erase it."""
+    from dn_sim.scenes.indoor import Scene
+    spec = GridSpec.from_bounds(0, 0, 6, 6, 0.05)
+    h = np.zeros(spec.shape, dtype=np.float32)
+    h[:2, :] = h[-2:, :] = h[:, :2] = h[:, -2:] = 2.8
+    h[56:64, 56:64] = 1.25                                   # cabinet around (3, 3)
+    sc = Scene(0, "train", spec, h, 2.8, np.zeros(spec.shape, np.int16), [], [], [], [],
+               np.array([1.0, 1.0, 1.3]), 0.0)
+    occ = SlabOccupancyMap(GridSpec.from_bounds(0, 0, 6, 6, 0.1), envelope)
+    cam = DepthCamera(DepthCameraConfig(n_az=48, n_el=18, noise=False))
+    for ang in np.linspace(0, 2 * math.pi, 16, endpoint=False):     # circle around the cabinet
+        pos = np.array([3 + 1.8 * math.cos(ang), 3 + 1.8 * math.sin(ang), 1.3])
+        occ.update(cam.capture(sc, pos, ang + math.pi))
+    edge = occ.spec.world_to_cell(np.array([[2.85, 3.0], [3.15, 3.0], [3.0, 2.85], [3.0, 3.15]]))
+    assert occ.occupied_mask()[edge[:, 0], edge[:, 1]].all()          # its sides are seen and kept
+    inside = occ.spec.world_to_cell(np.array([[2.9, 2.9], [3.0, 3.0], [3.1, 3.1]]))
+    assert not occ.known_free_mask()[inside[:, 0], inside[:, 1]].any()  # never cleared by rays above it
+    assert not occ.traversable()[inside[:, 0], inside[:, 1]].any()

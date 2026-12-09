@@ -60,6 +60,8 @@ class ClassicalConfig:
     use_tsp: bool = True
     tsp_top_k: int = 6
     detour_factor: float = 1.3       # Euclid -> path cost guess between candidates for TSP
+    tsp_min_rel_utility: float = 0.5 # only candidates with utility >= this fraction of the best enter the tour
+    verify_first_confidence: float = 0.5
 
 
 class ClassicalPlanner(Planner):
@@ -83,12 +85,18 @@ class ClassicalPlanner(Planner):
 
     def select(self, ctx: PlannerContext) -> int:
         u = self.utilities(ctx)
-        verify = [i for i, cd in enumerate(ctx.candidates) if cd.kind == "verify"]
-        if verify:                                  # resolve detections first (cheap, high value)
+        verify = [i for i, cd in enumerate(ctx.candidates)
+                  if cd.kind == "verify" and cd.confidence >= self.cfg.verify_first_confidence]
+        if verify:                                  # resolve likely detections first (cheap, high value)
             return max(verify, key=lambda i: u[i])
         if not self.cfg.use_tsp or len(ctx.candidates) <= 2:
             return int(np.argmax(u))
-        top = list(np.argsort(-u)[:self.cfg.tsp_top_k])
+        # TSP over the candidates whose utility is close to the best one only (otherwise the tour's
+        # first stop is just "the nearest of the top k", regardless of value)
+        good = [i for i in np.argsort(-u) if u[i] >= self.cfg.tsp_min_rel_utility * u.max()]
+        top = good[:self.cfg.tsp_top_k]
+        if len(top) <= 1:
+            return int(np.argmax(u))
         pts = np.array([ctx.position[:2]] + [ctx.candidates[i].position[:2] for i in top])
         cost = np.linalg.norm(pts[:, None] - pts[None], axis=-1) * self.cfg.detour_factor
         for k, i in enumerate(top):                 # exact path cost from the drone

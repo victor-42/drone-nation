@@ -66,6 +66,7 @@ class SearchEnvConfig:
     found_match_radius: float = 0.7
     oracle_view_distance: tuple[float, float] = (0.8, 2.2)
     dwell_time: float = 0.5                # s hovering at the goal (look) before the next decision
+    dwell_time_verify: float = 1.25        # longer look when verifying a detection
     require_solvable: bool = True
     exhausted_after: int = 6               # consecutive decisions without new information -> done
 
@@ -83,6 +84,7 @@ class AbstractSearchEnv:
     # ------------------------------------------------------------------ API
     def reset(self, seed: int, scene: Scene | None = None) -> dict:
         c = self.cfg
+        self.episode_seed = seed
         self.rng = np.random.default_rng(seed + 7919)
         if scene is not None:
             self.scene = scene
@@ -106,6 +108,7 @@ class AbstractSearchEnv:
         self.path_travelled = 0.0
         self.found: dict[int, float] = {}
         self.false_confirms = 0
+        self.duplicate_confirms = 0
         self.no_info_streak = 0
         self._det_queue: list[tuple] = []   # (deliver_time, cam_pos, cam_rot, detections, depth)
         self.trajectory = [self.position.copy()]
@@ -159,7 +162,8 @@ class AbstractSearchEnv:
         n = len(self.scene.objects)
         times = sorted(self.found.values())
         return {
-            "seed": self.scene.seed, "split": self.scene.split,
+            "seed": self.episode_seed, "scene_seed": self.scene.seed, "split": self.scene.split,
+            "duplicate_confirms": self.duplicate_confirms,
             "n_objects": n, "n_found": len(self.found), "found_fraction": len(self.found) / max(1, n),
             "time_to_first": times[0] if times else None,
             "time_to_all": times[-1] if len(times) == n and n else None,
@@ -227,10 +231,12 @@ class AbstractSearchEnv:
         start = nearest_free_cell(free, spec.world_to_cell(self.position[:2]), 10)
         target = nearest_free_cell(free, spec.world_to_cell(goal.position[:2]), 15)
         if start is None or target is None:
+            self._tick()                  # replanning is not free
             return "unreachable"
         field_ = DistanceField(free, spec, start)
         cells = field_.path_to(target)
         if cells is None:
+            self._tick()
             return "unreachable"
         pts = spec.cell_to_world(cells)
         pts[0] = self.position[:2]
@@ -263,7 +269,10 @@ class AbstractSearchEnv:
                 return "leg_timeout"
         final_yaw = self._desired_yaw(goal, self.position[:2], self.yaw, 0.0)
         self._rotate_to(final_yaw)
-        for _ in range(max(1, int(round(c.dwell_time / c.sense_dt)))):
+        dwell = c.dwell_time_verify if goal.kind in ("verify", "oracle") else c.dwell_time
+        for _ in range(max(1, int(round(dwell / c.sense_dt)))):
+            if self.time >= c.time_budget or len(self.found) == len(self.scene.objects):
+                break
             self._tick()
         return "arrived"
 
@@ -315,13 +324,13 @@ class AbstractSearchEnv:
         h = self.wm.belief.hypotheses[hid]
         best, best_d = None, self.cfg.found_match_radius
         for o in self.scene.objects:
-            if o.id in self.found:
-                continue
             d = float(np.linalg.norm(o.position - h.position))
             if d < best_d:
                 best, best_d = o.id, d
         if best is None:
             self.false_confirms += 1
+        elif best in self.found:
+            self.duplicate_confirms += 1      # second hypothesis of an already found object: neutral
         else:
             self.found[best] = self.time
 

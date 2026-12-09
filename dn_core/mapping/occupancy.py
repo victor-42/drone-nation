@@ -61,10 +61,19 @@ class SlabOccupancyMap:
         ts = np.arange(0.0, float(length.max()) + 1e-9, step)
         samples = o[None, None, :] + dirs[:, None, :] * ts[None, :, None]          # (R,S,3)
         before_end = ts[None, :] < (length[:, None] - self.spec.resolution)
-        in_slab = (samples[..., 2] >= self.z_lo) & (samples[..., 2] <= self.z_hi)
-        free_ij = self.spec.world_to_cell(samples[before_end & in_slab][:, :2])
+        # 2.5D free-space evidence: a ray sample at height z proves the cell's top is below z. Only
+        # samples at or below obstacle_z (= z_lo) prove the cell is free for the drone; samples higher up
+        # say nothing about furniture between z_lo and the ray (reviewer finding: rays passing over a
+        # 1.25 m cabinet used to erase it).
+        low_enough = (samples[..., 2] <= self.z_lo) & (samples[..., 2] >= 0.02)
+        free_ij = self.spec.world_to_cell(samples[before_end & low_enough][:, :2])
         occ_sel = hit & (pts[:, 2] >= self.z_lo) & (pts[:, 2] <= self.z_hi)
         occ_ij = self.spec.world_to_cell(pts[occ_sel][:, :2])
+        # occupied evidence wins over free evidence for the same cell in the same frame
+        if len(occ_ij) and len(free_ij):
+            occ_lin = set((occ_ij[:, 0] * self.spec.shape[1] + occ_ij[:, 1]).tolist())
+            lin = free_ij[:, 0] * self.spec.shape[1] + free_ij[:, 1]
+            free_ij = free_ij[~np.isin(lin, list(occ_lin))]
         self._apply(free_ij, self.cfg.l_free)
         self._apply(occ_ij, self.cfg.l_occ)
         self._free_cache = None

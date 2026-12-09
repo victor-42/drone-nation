@@ -26,7 +26,7 @@ def _logit(p: float) -> float:
 class BeliefConfig:
     target_classes: tuple[str, ...] = ("teddy_bear",)
     association_radius: float = 0.8
-    prior: float = 0.3
+    prior: float = 0.25
     det_gain: float = 1.0           # log-odds per detection, scaled by (0.5 + 0.5 * confidence)
     miss_gain: float = -0.25        # log-odds per observable miss (small: partial occlusion is common)
     confirm_confidence: float = 0.9
@@ -60,7 +60,7 @@ class ObjectBeliefMap:
             hid = self._associate(det.class_name, det.position)
             dist = float(np.linalg.norm(det.position - cam_pos))
             if hid is None:
-                hid = self._spawn(det.class_name, det.position)
+                hid = self._spawn(det.class_name, det.position, protect=touched)
             h = self.hypotheses[hid]
             n = h.n_detections
             # range-weighted running mean: close views count more
@@ -124,9 +124,10 @@ class ObjectBeliefMap:
                 best, best_d = hid, d
         return best
 
-    def _spawn(self, cls: str, pos) -> int:
+    def _spawn(self, cls: str, pos, protect: set[int] | None = None) -> int:
         if len(self.hypotheses) >= self.cfg.max_hypotheses:
-            weakest = min((h for h in self.hypotheses.values() if not h.confirmed),
+            protect = protect or set()
+            weakest = min((h for h in self.hypotheses.values() if not h.confirmed and h.id not in protect),
                           key=lambda h: h.log_odds, default=None)
             if weakest is not None:
                 del self.hypotheses[weakest.id]

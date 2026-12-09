@@ -26,6 +26,7 @@ class AirframeParams:
     thrust_model_factor: float = 0.0                      # PX4 THR_MDL_FAC: 0 = thrust linear in command
     drag_linear: tuple[float, float, float] = (0.10, 0.10, 0.15)     # N / (m/s), placeholder
     drag_quadratic: tuple[float, float, float] = (0.05, 0.05, 0.08)  # N / (m/s)^2, placeholder
+    angular_drag: tuple[float, float, float] = (0.002, 0.002, 0.005)  # N m / (rad/s), rotor drag; placeholder
     radius: float = 0.38                                  # horizontal footprint incl. props (m)
 
     @property

@@ -60,8 +60,10 @@ class CandidateConfig:
     n_nbv_keep: int = 8
     nbv_max_path: float = 15.0
     n_yaws: int = 8
-    verify_distance: tuple[float, float] = (1.0, 2.0)
-    verify_min_confidence: float = 0.2
+    verify_distance: tuple[float, float] = (1.0, 2.0)   # horizontal; also bounded by confirm_range in 3D
+    verify_min_confidence: float = 0.35
+    verify_min_detections: int = 2     # single (often false-positive) detections are not worth a detour
+    confirm_range: float = 2.3         # must stay below BeliefConfig.confirm_range (2.5) with a margin
     dedupe_radius: float = 0.6
     min_hop: float = 0.4               # candidates closer than this to the drone are useless
     max_verify_attempts: int = 3       # give up on a hypothesis after this many verify visits
@@ -86,6 +88,17 @@ class CandidateGenerator:
 
     def feedback(self, cand: Candidate, wm: WorldModel, event: str):
         """Call after the local layer executed `cand` (event as returned by the executor)."""
+        if event == "unreachable":
+            # the believed map disagrees with reality: do not offer this place again
+            self.used_views.append(cand.position[:2].copy())
+            if cand.kind == "verify":
+                self.verify_attempts[cand.hypothesis_id] = self.verify_attempts.get(cand.hypothesis_id, 0) + 1
+            if cand.kind == "frontier" and "cells" in cand.extra:
+                if self.dead_frontier is None or self.dead_frontier.shape != wm.occ.spec.shape:
+                    self.dead_frontier = np.zeros(wm.occ.spec.shape, dtype=bool)
+                cells = cand.extra["cells"]
+                self.dead_frontier[cells[:, 0], cells[:, 1]] = True
+            return
         if event != "arrived":
             return
         if cand.kind == "frontier" and "cells" in cand.extra:
@@ -118,17 +131,24 @@ class CandidateGenerator:
         # --- verify views for unresolved hypotheses ----------------------------------
         xx, yy = spec.cell_centers()
         for h in wm.belief.unresolved(c.verify_min_confidence):
-            if self.verify_attempts.get(h.id, 0) >= c.max_verify_attempts:
+            if self.verify_attempts.get(h.id, 0) >= c.max_verify_attempts or h.n_detections < c.verify_min_detections:
                 continue
             d = np.hypot(xx - h.position[0], yy - h.position[1])
-            lo = max(c.verify_distance[0], min_view_distance(z - h.position[2], c.camera_pitch_deg, c.camera_vfov_deg))
-            ring = reach & (d >= lo) & (d <= max(c.verify_distance[1], lo + 0.6))
-            if not ring.any():
-                ring = reach & (d <= c.verify_distance[1] + 1.0)
+            dz = z - h.position[2]
+            # horizontal distance band: inside the vertical FOV (lo) and within confirm range in 3D (hi)
+            lo = max(c.verify_distance[0], min_view_distance(dz, c.camera_pitch_deg, c.camera_vfov_deg))
+            hi3 = c.confirm_range ** 2 - dz ** 2
+            hi = min(c.verify_distance[1], math.sqrt(hi3)) if hi3 > 0 else -1.0
+            if hi < lo:
+                continue                      # cannot be confirmed from cruise height
+            ring = reach & (d >= lo) & (d <= hi)
             if not ring.any():
                 continue
             cells = np.argwhere(ring)
-            order = np.argsort(dist[ring])[:30]
+            # prefer the middle of the band (well inside FOV and confirm range), then short paths
+            target = 0.5 * (lo + hi)
+            score = dist[ring] + 2.0 * np.abs(d[ring] - target)
+            order = np.argsort(score)[:30]
             chosen = None
             for k in order:
                 p = spec.cell_to_world(cells[k])
@@ -138,9 +158,7 @@ class CandidateGenerator:
                     chosen = (cells[k], p, ang)
                     break
             if chosen is None:
-                k = order[0]
-                p = spec.cell_to_world(cells[k])
-                chosen = (cells[k], p, math.atan2(h.position[1] - p[1], h.position[0] - p[0]))
+                continue                      # no line of sight from any ring cell right now
             cell, p, ang = chosen
             out.append(Candidate(-1, "verify", np.array([p[0], p[1], z]), ang, float(dist[tuple(cell)]), 0.0,
                                  look_at=h.position.copy(), hypothesis_id=h.id, confidence=h.confidence,
@@ -150,6 +168,7 @@ class CandidateGenerator:
         yaws = np.linspace(-math.pi, math.pi, c.n_yaws, endpoint=False)
         exclude = self.dead_frontier if (self.dead_frontier is not None
                                          and self.dead_frontier.shape == spec.shape) else None
+        views = []
         for cluster in occ.frontier_clusters(c.min_frontier_cluster, c.frontier_chunk, exclude):
             centroid = spec.cell_to_world(cluster.mean(axis=0))
             d = np.hypot(xx - centroid[0], yy - centroid[1])
@@ -158,15 +177,16 @@ class CandidateGenerator:
                 continue
             cells = np.argwhere(near)
             k = int(np.argmin(dist[near] + 0.5 * d[near]))
-            cell = cells[k]
-            p = spec.cell_to_world(cell)
-            gains = wm.coverage.view_gain(blocked2d, spec, p, yaws)
-            j = int(np.argmax(gains))
-            if gains[j] <= 0:
-                j = int(np.argmin(np.abs(angle_diff(yaws, math.atan2(centroid[1] - p[1], centroid[0] - p[0])))))
-            out.append(Candidate(-1, "frontier", np.array([p[0], p[1], z]), float(yaws[j]),
-                                 float(dist[tuple(cell)]), float(gains[j]), cell=(int(cell[0]), int(cell[1])),
-                                 extra={"cluster_size": len(cluster), "cells": cluster}))
+            views.append((cells[k], spec.cell_to_world(cells[k]), centroid, cluster))
+        if views:
+            gains_all = wm.coverage.view_gain_batch(blocked2d, spec, np.array([v[1] for v in views]), yaws)
+            for (cell, p, centroid, cluster), gains in zip(views, gains_all):
+                j = int(np.argmax(gains))
+                if gains[j] <= 0:
+                    j = int(np.argmin(np.abs(angle_diff(yaws, math.atan2(centroid[1] - p[1], centroid[0] - p[0])))))
+                out.append(Candidate(-1, "frontier", np.array([p[0], p[1], z]), float(yaws[j]),
+                                     float(dist[tuple(cell)]), float(gains[j]), cell=(int(cell[0]), int(cell[1])),
+                                     extra={"cluster_size": len(cluster), "cells": cluster}))
 
         # --- next-best-view samples ---------------------------------------------------
         pool_mask = reach & (dist <= c.nbv_max_path)
@@ -175,18 +195,17 @@ class CandidateGenerator:
         pool = np.argwhere(pool_mask)
         if len(pool):
             pick = pool[rng.choice(len(pool), size=min(c.n_nbv_samples, len(pool)), replace=False)]
-            scored = []
-            for cell in pick:
-                p = spec.cell_to_world(cell)
-                gains = wm.coverage.view_gain(blocked2d, spec, p, yaws)
-                j = int(np.argmax(gains))
-                scored.append((gains[j] / (1.0 + dist[tuple(cell)]), cell, p, yaws[j], gains[j]))
-            scored.sort(key=lambda t: -t[0])
-            for _, cell, p, yw, g in scored[:c.n_nbv_keep]:
-                if g <= 0:
+            pts = spec.cell_to_world(pick)
+            gains = wm.coverage.view_gain_batch(blocked2d, spec, pts, yaws)          # (P, Y)
+            best_j = np.argmax(gains, axis=1)
+            best_g = gains[np.arange(len(pick)), best_j]
+            util = best_g / (1.0 + dist[pick[:, 0], pick[:, 1]])
+            for k in np.argsort(-util)[:c.n_nbv_keep]:
+                if best_g[k] <= 0:
                     continue
-                out.append(Candidate(-1, "nbv", np.array([p[0], p[1], z]), float(yw), float(dist[tuple(cell)]),
-                                     float(g), cell=(int(cell[0]), int(cell[1]))))
+                cell = pick[k]
+                out.append(Candidate(-1, "nbv", np.array([pts[k][0], pts[k][1], z]), float(yaws[best_j[k]]),
+                                     float(dist[tuple(cell)]), float(best_g[k]), cell=(int(cell[0]), int(cell[1]))))
 
         out = [cd for cd in out if cd.kind == "verify" or
                np.linalg.norm(cd.position[:2] - position[:2]) >= c.min_hop or cd.gain > 0]

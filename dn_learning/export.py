@@ -52,10 +52,12 @@ def main(argv=None):
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
-    from dn_core.schemas import LocalNavSchema
+    from dn_core.schemas import local_nav_schema_from_dict
     from dn_sim.tasks.local_nav import PRIVILEGED_DIM
-    schema = LocalNavSchema()
-    policy = LocalNavActorCritic(schema, schema.obs_dim + PRIVILEGED_DIM)
+    blob = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    schema = local_nav_schema_from_dict(blob["schema"])
+    hidden = (blob.get("config") or {}).get("hidden", 128)
+    policy = LocalNavActorCritic(schema, schema.obs_dim + PRIVILEGED_DIM, hidden=hidden)
     load_checkpoint(args.checkpoint, policy, schema)
     print(export_onnx(policy, args.out))
 

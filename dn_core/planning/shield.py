@@ -26,11 +26,13 @@ class ShieldConfig:
     d_safe: float = 0.6          # m between drone centre and obstacle surface (radius + margin)
     gamma: float = 1.5           # 1/s barrier rate
     max_constraints: int = 24    # closest bins only
-    iters: int = 60
+    max_abs_elevation_deg: float = 16.0   # only near-horizontal bins constrain horizontal motion
+    iters: int = 80
     tol: float = 1e-4
     v_max_xy: float = 2.0
     v_max_z: float = 0.8
     intervention_eps: float = 0.05
+    infeasible_tol: float = 0.05  # residual violation (m/s) above which the QP counts as infeasible
 
 
 @dataclass
@@ -39,6 +41,7 @@ class ShieldResult:
     intervened: bool
     n_active: int
     min_range: float
+    feasible: bool = True
 
 
 def hildreth_qp(v_des: np.ndarray, A: np.ndarray, b: np.ndarray, iters: int = 60, tol: float = 1e-4) -> np.ndarray:
@@ -64,17 +67,32 @@ def hildreth_qp(v_des: np.ndarray, A: np.ndarray, b: np.ndarray, iters: int = 60
     return v
 
 
+def _box_constraints(cfg: ShieldConfig) -> tuple[np.ndarray, np.ndarray]:
+    """Speed limits as half-spaces (octagon in xy, interval in z), so clipping never undoes the QP."""
+    ang = np.arange(8) * np.pi / 4
+    A = np.stack([np.cos(ang), np.sin(ang), np.zeros(8)], axis=1)
+    b = np.full(8, cfg.v_max_xy)
+    A = np.vstack([A, [[0, 0, 1.0], [0, 0, -1.0]]])
+    b = np.concatenate([b, [cfg.v_max_z, cfg.v_max_z]])
+    return A, b
+
+
 def constraints_from_range_map(rm: RangeMap, cfg: ShieldConfig) -> tuple[np.ndarray, np.ndarray, float]:
-    """Half-spaces in the heading frame from the occupied bins of a range map."""
+    """Horizontal half-spaces (heading frame) from near-horizontal occupied bins.
+
+    Floor / ceiling returns in the outer elevation bins are ignored: for them the range along the ray
+    is not the distance that matters, and treating them as walls throttles forward flight near the
+    floor. Vertical safety comes from the altitude limits of the executive / geofence.
+    """
     az_c = 0.5 * (rm.az_edges[:-1] + rm.az_edges[1:])
     el_c = 0.5 * (rm.el_edges[:-1] + rm.el_edges[1:])
     ee, aa = np.meshgrid(el_c, az_c, indexing="ij")
-    occupied = rm.valid & (rm.ranges < rm.max_range - 1e-6)
+    horizontal = np.abs(ee) <= math.radians(cfg.max_abs_elevation_deg)
+    occupied = rm.valid & (rm.ranges < rm.max_range - 1e-6) & horizontal
     if not occupied.any():
         return np.zeros((0, 3)), np.zeros(0), float(rm.max_range)
-    r = rm.ranges[occupied]
-    u = np.stack([np.cos(ee[occupied]) * np.cos(aa[occupied]), np.cos(ee[occupied]) * np.sin(aa[occupied]),
-                  np.sin(ee[occupied])], axis=1)
+    r = rm.ranges[occupied] * np.cos(ee[occupied])          # horizontal distance to the return
+    u = np.stack([np.cos(aa[occupied]), np.sin(aa[occupied]), np.zeros(occupied.sum())], axis=1)
     order = np.argsort(r)[:cfg.max_constraints]
     r, u = r[order], u[order]
     b = cfg.gamma * (r - cfg.d_safe)
@@ -89,11 +107,16 @@ def shield_velocity(v_des_heading: np.ndarray, rm: RangeMap, cfg: ShieldConfig |
         v_des[:2] *= cfg.v_max_xy / sp
     v_des[2] = float(np.clip(v_des[2], -cfg.v_max_z, cfg.v_max_z))
     v_ref = v_des.copy()            # speed limiting alone does not count as an intervention
-    A, b, rmin = constraints_from_range_map(rm, cfg)
+    A_obs, b_obs, rmin = constraints_from_range_map(rm, cfg)
+    A_box, b_box = _box_constraints(cfg)
+    A = np.vstack([A_obs, A_box])
+    b = np.concatenate([b_obs, b_box])
     v = hildreth_qp(v_des, A, b, cfg.iters, cfg.tol)
-    sp = math.hypot(v[0], v[1])
-    if sp > cfg.v_max_xy:
-        v[:2] *= cfg.v_max_xy / sp
-    v[2] = float(np.clip(v[2], -cfg.v_max_z, cfg.v_max_z))
-    n_active = int((A @ v >= b - 1e-3).sum()) if len(A) else 0
-    return ShieldResult(v, bool(np.linalg.norm(v - v_ref) > cfg.intervention_eps), n_active, rmin)
+    violation = float(np.max(A @ v - b)) if len(A) else 0.0
+    feasible = violation <= cfg.infeasible_tol
+    if not feasible:
+        # e.g. a gap narrower than 2*d_safe: no velocity satisfies all barriers -> brake, never fail open.
+        # Allow only motion that increases every violated distance (here: none) -> stop.
+        v = np.zeros(3)
+    n_active = int((A_obs @ v >= b_obs - 1e-3).sum()) if len(A_obs) else 0
+    return ShieldResult(v, bool(np.linalg.norm(v - v_ref) > cfg.intervention_eps), n_active, rmin, feasible)

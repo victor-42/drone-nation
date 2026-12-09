@@ -77,3 +77,16 @@ def test_bootstrap():
     assert bootstrap_ci([None, float("nan")]) == (None, None, None)
     d, lo, hi = paired_difference_ci([2, 3, 4], [1, 2, 3])
     assert d == 1 and lo == hi == 1
+
+
+def test_config_coercion_edge_cases():
+    from dn_core.config import ConfigTypeError
+    from dn_learning.train_local_nav import TrainLocalNavConfig
+    cfg = load_config(TrainLocalNavConfig, None, ["ppo.lr=1e-3", "env.num_envs=8.0", "stages.0.iterations=3"])
+    assert cfg.ppo.lr == 1e-3 and isinstance(cfg.ppo.lr, float)
+    assert cfg.env.num_envs == 8 and isinstance(cfg.env.num_envs, int)
+    assert cfg.stages[0].iterations == 3
+    with pytest.raises(ConfigTypeError):
+        load_config(TrainLocalNavConfig, None, ["env.num_envs=3.5"])
+    with pytest.raises(ConfigTypeError):
+        load_config(TrainLocalNavConfig, None, ["env.subgoal_dist=[1.0]"])

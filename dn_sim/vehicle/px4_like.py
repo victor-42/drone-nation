@@ -19,6 +19,7 @@ import torch
 
 from dn_sim.vehicle.airframe import VehicleConfig
 from dn_sim.vehicle.torch_math import (
+    bodyz_yaw_to_quat,
     quat_conj,
     quat_from_axis_angle,
     quat_from_yaw,
@@ -26,7 +27,6 @@ from dn_sim.vehicle.torch_math import (
     quat_normalize,
     quat_rotate,
     quat_rotate_inv,
-    quat_shortest_arc,
     wrap_to_pi,
     yaw_of,
 )
@@ -52,7 +52,9 @@ class PX4LikeQuad:
         self.B = torch.stack([torch.ones(4, **kw), xy[:, 1], -xy[:, 0], -dirs * af.moment_constant])
         self.B_inv = torch.linalg.inv(self.B)
         self.f_max = af.max_motor_thrust
-        self.tau_max = 0.5 * self.f_max * self.B[1:].abs().sum(dim=1)   # torque for normalised command 1
+        # torque for a normalised command of 1: PX4's control allocator normalises each torque column of the
+        # mixer so that a unit command drives the most-affected motor through its full range
+        self.tau_max = self.f_max * self.B[1:].abs().sum(dim=1)
 
         self.kp_vel = torch.tensor([g.vel_xy_p, g.vel_xy_p, g.vel_z_p], **kw)
         self.ki_vel = torch.tensor([g.vel_xy_i, g.vel_xy_i, g.vel_z_i], **kw)
@@ -98,6 +100,7 @@ class PX4LikeQuad:
         self.hover_thrust_est = torch.zeros(n, **kw)
         self.drag_lin = torch.zeros(n, 3, **kw)
         self.drag_quad = torch.zeros(n, 3, **kw)
+        self.ang_drag = torch.zeros(n, 3, **kw)
         self.delay_steps = torch.zeros(n, dtype=torch.long, device=self.device)
 
     def _u(self, k, lo, hi):
@@ -122,6 +125,7 @@ class PX4LikeQuad:
         self.tau_down[ids] = af.motor_tau_down * ts
         self.drag_lin[ids] = torch.tensor(af.drag_linear, **self._kw) * ds[:, None]
         self.drag_quad[ids] = torch.tensor(af.drag_quadratic, **self._kw) * ds[:, None]
+        self.ang_drag[ids] = torch.tensor(af.angular_drag, **self._kw) * ds[:, None]
         true_hover = self.mass[ids] * G / (4 * self.f_max)
         self.hover_thrust_est[ids] = (true_hover + he).clamp(0.1, 0.9)
         self.delay_steps[ids] = (delay / self.dt).round().long().clamp(0, self.max_delay_steps - 1)
@@ -149,6 +153,7 @@ class PX4LikeQuad:
         self.q_sp[ids] = self.quat[ids]
         self.thrust_n_sp[ids] = self.hover_thrust_est[ids]
         self.rate_sp[ids] = 0
+        self.yaw_rate_ff[ids] = 0
         hold = torch.zeros(k, 6, **self._kw)
         hold[:, 3] = yaw
         hold[:, 5] = 1.0
@@ -197,6 +202,7 @@ class PX4LikeQuad:
         fxy = f[:, :2].norm(dim=1)
         max_xy = f[:, 2] * math.tan(self.tilt_max)
         scale = torch.clamp(max_xy / fxy.clamp_min(1e-6), max=1.0)
+        tilt_limited = scale < 1.0
         f[:, :2] = f[:, :2] * scale[:, None]
         body_z = f / f.norm(dim=1, keepdim=True)
         # collective thrust (PX4: vertical thrust = (az + g) * hover / g, projected on body z)
@@ -204,16 +210,17 @@ class PX4LikeQuad:
         thr = thr_z / body_z[:, 2].clamp_min(0.1)
         sat = (thr > g.thr_max) | (thr < g.thr_min)
         self.thrust_n_sp = thr.clamp(g.thr_min, g.thr_max)
-        # integrator with simple anti-windup: freeze when thrust saturates
-        self.vel_int = self.vel_int + torch.where(sat[:, None], torch.zeros_like(err), err) * dt
+        # per-axis anti-windup (PX4-like): vertical integrator frozen on thrust saturation,
+        # horizontal integrator frozen while the tilt limit is active
+        freeze = torch.stack([tilt_limited, tilt_limited, sat], dim=1)
+        self.vel_int = self.vel_int + torch.where(freeze, torch.zeros_like(err), err) * dt
         self.vel_int = self.vel_int.clamp(-5.0, 5.0)
         # yaw target
         use_yaw = cmd[:, 5] > 0.5
         cur_yaw = yaw_of(self.quat)
         yaw_target = torch.where(use_yaw, cmd[:, 3], cur_yaw)
         self.yaw_rate_ff = torch.where(use_yaw, torch.zeros_like(cmd[:, 4]), cmd[:, 4])
-        q_tilt = quat_shortest_arc(torch.tensor([0.0, 0.0, 1.0], **self._kw).expand_as(body_z), body_z)
-        self.q_sp = quat_mul(q_tilt, quat_from_yaw(yaw_target))
+        self.q_sp = bodyz_yaw_to_quat(body_z, yaw_target)
 
     def _attitude_loop(self):
         q_err = quat_mul(quat_conj(self.quat), self.q_sp)
@@ -273,7 +280,7 @@ class PX4LikeQuad:
             self.pos[:, 2] = self.pos[:, 2].clamp_min(0.0)
             self.vel[:, 2] = torch.where(ground, self.vel[:, 2].clamp_min(0.0), self.vel[:, 2])
         inertia = self.inertia
-        torque = wrench[:, 1:]
+        torque = wrench[:, 1:] - self.ang_drag * self.omega
         omega_dot = (torque - torch.cross(self.omega, inertia * self.omega, dim=-1)) / inertia
         self.omega = self.omega + omega_dot * dt
         dq = quat_from_axis_angle(self.omega * dt)

@@ -45,6 +45,8 @@ class RolloutBuffer:
         self.obs = torch.zeros(T, N, obs_dim, **kw)
         self.critic = torch.zeros(T, N, critic_dim, **kw)
         self.raw_actions = torch.zeros(T, N, act_dim, **kw)
+        self.old_mean = torch.zeros(T, N, act_dim, **kw)
+        self.old_log_std = torch.zeros(T, N, act_dim, **kw)
         self.logp = torch.zeros(T, N, **kw)
         self.values = torch.zeros(T, N, **kw)
         self.rewards = torch.zeros(T, N, **kw)
@@ -76,6 +78,7 @@ class Collector:
         self.h = h2 * (1.0 - done.float())[None, :, None]
         if "episode" in extras:
             self.episodes.append({k: v.cpu() for k, v in extras["episode"].items()})
+        extras["dist_mean"], extras["dist_log_std"] = dist.mean, dist.log_std
         return prev_obs, raw, logp, reward, done, extras
 
     def pop_episode_stats(self) -> dict:
@@ -107,12 +110,16 @@ class PPO:
             prev_obs, raw, logp, reward, done, extras = collector.step()
             with torch.no_grad():
                 value = self.policy.value(prev_obs["critic"])
-                # bootstrap timeouts with the value of the (reset) next state, RSL-RL approximation
+                # time-outs are truncations, not terminals: bootstrap from the value of the *terminal*
+                # observation the env returned before its auto-reset
                 if extras["time_outs"].any():
-                    reward = reward + c.gamma * self.policy.value(collector.obs["critic"]) * extras["time_outs"].float()
+                    v_term = self.policy.value(extras["terminal_critic_obs"])
+                    reward = reward + c.gamma * v_term * extras["time_outs"].float()
             buf.obs[t] = prev_obs["policy"]
             buf.critic[t] = prev_obs["critic"]
             buf.raw_actions[t] = raw
+            buf.old_mean[t] = extras["dist_mean"]
+            buf.old_log_std[t] = extras["dist_log_std"]
             buf.logp[t] = logp
             buf.values[t] = value
             buf.rewards[t] = reward
@@ -140,15 +147,15 @@ class PPO:
         c = self.cfg
         N = buf.N
         adv = (buf.advantages - buf.advantages.mean()) / (buf.advantages.std() + 1e-8)
-        mb_size = max(1, N // c.minibatches)
         stats = {"loss/policy": 0.0, "loss/value": 0.0, "loss/risk": 0.0, "entropy": 0.0, "kl": 0.0,
                  "clip_frac": 0.0}
         n_upd = 0
         for _ in range(c.epochs):
             perm = torch.randperm(N, device=buf.obs.device)
-            for k in range(0, N, mb_size):
-                idx = perm[k:k + mb_size]
-                # dones shifted: hidden reset happens after step t when done[t]
+            epoch_kl = []
+            for idx in torch.chunk(perm, min(c.minibatches, N)):
+                # whole sequences per env: the hidden state starts from the rollout's h0 and is reset
+                # after every done exactly like during collection
                 dist, risk_logits = self.policy.act_sequence(buf.obs[:, idx], buf.h0[:, idx], buf.dones[:, idx])
                 logp = dist.log_prob_raw(buf.raw_actions[:, idx])
                 ratio = torch.exp(logp - buf.logp[:, idx])
@@ -167,15 +174,13 @@ class PPO:
                 torch.nn.utils.clip_grad_norm_(self.policy.parameters(), c.max_grad_norm)
                 self.opt.step()
                 with torch.no_grad():
-                    kl = (buf.logp[:, idx] - logp).mean().item()
+                    # analytic KL(old || new) between the pre-tanh Gaussians (tanh is a bijection)
+                    om, ols = buf.old_mean[:, idx], buf.old_log_std[:, idx]
+                    nm, nls = dist.mean, dist.log_std
+                    kl = (nls - ols + (torch.exp(2 * ols) + (om - nm) ** 2) / (2 * torch.exp(2 * nls)) - 0.5)
+                    kl = kl.sum(-1).mean().item()
                     clip_frac = ((ratio - 1).abs() > c.clip).float().mean().item()
-                if c.desired_kl > 0:
-                    if kl > 2 * c.desired_kl:
-                        self.lr = max(c.lr_min, self.lr / 1.5)
-                    elif 0 <= kl < c.desired_kl / 2:
-                        self.lr = min(c.lr_max, self.lr * 1.5)
-                    for g in self.opt.param_groups:
-                        g["lr"] = self.lr
+                epoch_kl.append(kl)
                 stats["loss/policy"] += pg.item()
                 stats["loss/value"] += v_loss.item()
                 stats["loss/risk"] += risk_loss.item()
@@ -183,14 +188,31 @@ class PPO:
                 stats["kl"] += kl
                 stats["clip_frac"] += clip_frac
                 n_upd += 1
+            if c.desired_kl > 0:      # adapt once per epoch on the mean KL (not per minibatch)
+                kl_epoch = sum(epoch_kl) / max(1, len(epoch_kl))
+                if kl_epoch > 2 * c.desired_kl:
+                    self.lr = max(c.lr_min, self.lr / 1.5)
+                elif kl_epoch < c.desired_kl / 2:
+                    self.lr = min(c.lr_max, self.lr * 1.5)
+                for g in self.opt.param_groups:
+                    g["lr"] = self.lr
         stats = {k: v / max(1, n_upd) for k, v in stats.items()}
         with torch.no_grad():
             var_ret = buf.returns.var()
             stats["explained_variance"] = float(1 - (buf.returns - buf.values).var() / (var_ret + 1e-8))
-            stats["log_std_mean"] = float(self.policy.log_std.mean())
+            stats["log_std_mean"] = float(self.policy.current_log_std().mean())
             stats["lr"] = self.lr
             stats["reward_mean"] = float(buf.rewards.mean())
         return stats
+
+    def state_dict(self) -> dict:
+        return {"lr": self.lr, "opt": self.opt.state_dict()}
+
+    def load_state_dict(self, d: dict):
+        self.lr = d["lr"]
+        self.opt.load_state_dict(d["opt"])
+        for g in self.opt.param_groups:
+            g["lr"] = self.lr
 
 
 def train_loop(env, policy, ppo: PPO, iterations: int, logger=None, guard=None, log_every: int = 1,

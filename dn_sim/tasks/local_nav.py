@@ -18,11 +18,13 @@ Auxiliary risk targets: per-sector "obstacle within risk_dist" (HUST-style).
 """
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import dataclass, field
 
 import numpy as np
 import torch
+from scipy import ndimage
 
 from dn_core.grid import GridSpec, max_pool
 from dn_core.planning.distance import DistanceField, clearance_map
@@ -31,6 +33,7 @@ from dn_core.schemas import LocalNavSchema
 from dn_sim.scenes.indoor import IndoorSceneGenerator, SceneConfig, seeds_for_split
 from dn_sim.vehicle.airframe import VehicleConfig
 from dn_sim.vehicle.px4_like import PX4LikeQuad, ReducedVelocityModel
+from dn_sim.vehicle.torch_math import quat_rotate, quat_rotate_inv
 
 N_PRIV_RAYS = 16
 PRIVILEGED_DIM = N_PRIV_RAYS + 1 + 5 + 1   # ranges, cost-to-go, nearest actor (rel pos, vel, dist), clearance
@@ -92,16 +95,23 @@ class LocalNavConfig:
     reset_noise_vel: float = 0.3
 
 
+# Config fields that may change while the env is running (curriculum stages). Everything else is
+# baked into buffers at construction time and must not be overridden per stage.
+RUNTIME_MUTABLE = ("collision_mode", "reward", "yaw_mode_probs", "subgoal_dist", "reset_noise_vel", "episode_s",
+                   "reach_radius", "risk_dist")
+
+
 class LocalNavEnv:
     def __init__(self, cfg: LocalNavConfig | None = None):
-        self.cfg = cfg or LocalNavConfig()
+        # private copy: curriculum stages mutate env.cfg, never the run config that gets saved
+        self.cfg = copy.deepcopy(cfg or LocalNavConfig())
         c = self.cfg
         self.n = c.num_envs
         self.device = torch.device(c.device)
         self.kw = {"device": self.device, "dtype": torch.float32}
         self.schema = c.schema
         self.rng = np.random.default_rng(c.seed)
-        self.tgen = torch.Generator(device="cpu").manual_seed(c.seed)
+        self.tgen = torch.Generator(device=self.device).manual_seed(c.seed)
         self._build_scenes()
         self._build_camera()
         if c.vehicle_model == "px4_like":
@@ -111,7 +121,8 @@ class LocalNavEnv:
         else:
             raise ValueError(c.vehicle_model)
         rm = self.schema.range_map
-        self.mem_frames = max(1, int(round(rm.memory_s / c.control_dt)))
+        # same window as LocalObstacleMemory: every frame with stamp >= now - memory_s
+        self.mem_frames = int(math.floor(rm.memory_s / c.control_dt + 1e-9)) + 1
         R = self.cam_dirs.shape[0]
         self.mem_pts = torch.zeros(self.n, self.mem_frames, R, 3, **self.kw)
         self.mem_valid = torch.zeros(self.n, self.mem_frames, R, dtype=torch.bool, device=self.device)
@@ -126,8 +137,11 @@ class LocalNavEnv:
         self.yaw_mode = torch.zeros(self.n, dtype=torch.long, device=self.device)
         self.yaw_param = torch.zeros(self.n, **self.kw)
         self.ep_stats = {k: torch.zeros(self.n, **self.kw) for k in ("return", "length", "min_clear")}
-        self.max_steps = int(round(c.episode_s / c.control_dt))
         self.reset_all()
+
+    @property
+    def max_steps(self) -> int:
+        return int(round(self.cfg.episode_s / self.cfg.control_dt))
 
     # ------------------------------------------------------------------ scenes
     def _build_scenes(self):
@@ -144,7 +158,8 @@ class LocalNavEnv:
         S = len(self.scenes)
         height = np.zeros((S, nx, ny), dtype=np.float32)
         clear = np.zeros((S, nx, ny), dtype=np.float32)
-        self.free_np = []
+        self.free_np = []      # inflated (radius + margin): where starts and goals are sampled
+        self.nav_np = []       # collision-free (radius only): where cost-to-go is defined
         for k, sc in enumerate(self.scenes):
             h = max_pool(sc.height, f, fill=sc.ceiling)
             hp = np.full((nx, ny), sc.ceiling, dtype=np.float32)
@@ -152,6 +167,7 @@ class LocalNavEnv:
             height[k] = hp
             clear[k] = clearance_map(c.envelope.blocking(hp), self.res)
             self.free_np.append(clear[k] >= c.envelope.inflation_radius)
+            self.nav_np.append(clear[k] >= c.envelope.robot_radius)
         self.height = torch.tensor(height, **self.kw)
         self.clear2d = torch.tensor(clear, **self.kw)
         self.ceiling = torch.tensor([sc.ceiling for sc in self.scenes], **self.kw)
@@ -186,7 +202,9 @@ class LocalNavEnv:
         d = torch.stack([torch.cos(ee) * torch.cos(aa), torch.cos(ee) * torch.sin(aa), torch.sin(ee)], -1).reshape(-1, 3)
         p = math.radians(-c.mount_pitch_deg)
         rp = torch.tensor([[math.cos(p), 0, math.sin(p)], [0, 1, 0], [-math.sin(p), 0, math.cos(p)]])
-        self.cam_dirs = (d @ rp.T).to(**self.kw)          # in the heading frame
+        self.cam_dirs = (d @ rp.T).to(**self.kw)          # in the body frame (FLU), mount pitch applied
+        self.cam_az = aa.reshape(-1).to(**self.kw)         # ray angles in the camera frame
+        self.cam_el = ee.reshape(-1).to(**self.kw)
         self.cam_ts = torch.arange(c.ray_step, c.max_range + 1e-6, c.ray_step, **self.kw)
 
     # ------------------------------------------------------------------ geometry lookups
@@ -202,9 +220,10 @@ class LocalNavEnv:
         val = grid[scene, ix, iy]
         return torch.where(inb, val, torch.full_like(val, oob_value))
 
-    def actor_state(self, t: torch.Tensor):
-        """Positions (N,A,2), velocities (N,A,2), radius, height, active mask of dynamic actors."""
-        s = self.scene_idx
+    def actor_state(self, t: torch.Tensor, ids: torch.Tensor | None = None):
+        """Positions (B,A,2), velocities (B,A,2), radius, height, active mask of dynamic actors.
+        `t` must already be the time of the envs in `ids` (all envs if None)."""
+        s = self.scene_idx if ids is None else self.scene_idx[ids]
         a, b = self.act_a[s], self.act_b[s]
         length = (b - a).norm(dim=-1).clamp_min(1e-6)
         dist = (self.act_phase[s] + self.act_speed[s] * t[:, None]) % (2 * length)
@@ -216,14 +235,16 @@ class LocalNavEnv:
         return pos, vel, self.act_radius[s], self.act_height[s], self.act_on[s]
 
     def _raycast(self, origin: torch.Tensor, dirs: torch.Tensor, ts: torch.Tensor, t: torch.Tensor,
-                 z_fixed: bool = False) -> torch.Tensor:
-        """origin (N,3), dirs (N,R,3) world, ts (S,). Returns hit distance (N,R) (max range if none)."""
-        pts = origin[:, None, None, :] + dirs[:, :, None, :] * ts[None, None, :, None]    # (N,R,S,3)
-        s = self.scene_idx[:, None, None]
-        h = self._lookup(self.height, s, pts[..., :2], 1e3)
+                 ids: torch.Tensor | None = None) -> torch.Tensor:
+        """origin (B,3), dirs (B,R,3) world, ts (S,) for the envs `ids` (all if None).
+        Returns hit distance (B,R) (ts[-1] if nothing was hit)."""
+        ids = torch.arange(self.n, device=self.device) if ids is None else ids
+        pts = origin[:, None, None, :] + dirs[:, :, None, :] * ts[None, None, :, None]    # (B,R,S,3)
+        sc = self.scene_idx[ids]
+        h = self._lookup(self.height, sc[:, None, None], pts[..., :2], 1e3)
         z = pts[..., 2]
-        solid = (z < h) | (z <= 0.0) | (z >= self.ceiling[self.scene_idx][:, None, None])
-        apos, _, arad, aheight, aon = self.actor_state(t)
+        solid = (z < h) | (z <= 0.0) | (z >= self.ceiling[sc][:, None, None])
+        apos, _, arad, aheight, aon = self.actor_state(t, ids)
         for j in range(apos.shape[1]):
             d2 = ((pts[..., :2] - apos[:, None, None, j]) ** 2).sum(-1)
             solid |= (d2 < arad[:, j, None, None] ** 2) & (z < aheight[:, j, None, None]) & aon[:, j, None, None]
@@ -233,7 +254,9 @@ class LocalNavEnv:
 
     # ------------------------------------------------------------------ reset
     def reset_all(self):
-        self._reset(torch.arange(self.n, device=self.device))
+        ids = torch.arange(self.n, device=self.device)
+        self._reset(ids)
+        self._sense(ids, fresh=True)
         return self._obs()
 
     def _reset(self, ids: torch.Tensor):
@@ -255,11 +278,7 @@ class LocalNavEnv:
                     break
             else:
                 raise RuntimeError("could not sample a start/goal pair")
-            gfield = DistanceField(free, self._spec_of(s), gl, graph=field_.graph)
-            ctg = np.where(np.isfinite(gfield.dist), gfield.dist, 50.0).astype(np.float32)
-            self.ctg[k] = torch.tensor(np.pad(ctg, ((0, self.grid_shape[0] - ctg.shape[0]),
-                                                    (0, self.grid_shape[1] - ctg.shape[1])),
-                                              constant_values=50.0), **self.kw)
+            self.ctg[k] = torch.tensor(self._cost_to_go(s, gl), **self.kw)
             z0 = c.envelope.cruise_z + float(self.rng.uniform(-0.2, 0.2))
             zg = c.envelope.cruise_z + float(self.rng.uniform(-0.3, 0.3))
             starts.append([(st[0] + 0.5) * self.res, (st[1] + 0.5) * self.res, z0])
@@ -271,7 +290,7 @@ class LocalNavEnv:
                 float(self.rng.choice([-0.6, 0.6]))
         starts_t = torch.tensor(starts, **self.kw)
         vel0 = torch.zeros(len(ids), 3, **self.kw)
-        vel0[:, :2] = (torch.rand(len(ids), 2, generator=self.tgen) * 2 - 1).to(**self.kw) * c.reset_noise_vel
+        vel0[:, :2] = (torch.rand(len(ids), 2, generator=self.tgen, **self.kw) * 2 - 1) * c.reset_noise_vel
         self.vehicle.reset(ids, pos=starts_t, yaw=torch.tensor(yaws, **self.kw), vel=vel0)
         self.goal[ids] = torch.tensor(goals, **self.kw)
         self.t[ids] = 0
@@ -283,6 +302,19 @@ class LocalNavEnv:
         self.ep_stats["min_clear"][ids] = 10.0
         self.prev_ctg[ids] = self._ctg_now()[ids]
 
+    def _cost_to_go(self, s: int, goal_ij) -> np.ndarray:
+        """Dijkstra cost-to-go over the *collision-free* mask (not the inflated one), so there is no
+        reward cliff in the band between planning margin and real collision. Cells outside the mask
+        get the value of their nearest reachable cell plus the distance to it (smooth, finite)."""
+        nav = self.nav_np[s]
+        field_ = DistanceField(nav, self._spec_of(s), goal_ij)
+        d = field_.dist
+        ok = np.isfinite(d)
+        if not ok.all():
+            dist, (ii, jj) = ndimage.distance_transform_edt(~ok, return_indices=True)
+            d = np.where(ok, d, d[ii, jj] + dist * self.res)
+        return d.astype(np.float32)
+
     def _spec_of(self, s: int) -> GridSpec:
         return GridSpec((0.0, 0.0), self.res, self.free_np[s].shape)
 
@@ -290,6 +322,8 @@ class LocalNavEnv:
     def step(self, action: torch.Tensor):
         c = self.cfg
         sch = self.schema
+        # auxiliary risk labels belong to the observation the action is taken from (pre-step state)
+        risk = (self._privileged_ranges() < c.risk_dist).float()
         action = action.to(**self.kw).clamp(-1, 1)
         v_h = action * torch.tensor([sch.v_max_xy, sch.v_max_xy, sch.v_max_z], **self.kw)
         sp = v_h[:, :2].norm(dim=1, keepdim=True)
@@ -302,31 +336,30 @@ class LocalNavEnv:
         self.t += c.control_dt
 
         pos = self.vehicle.pos
-        coll, penetration = self._collision(pos)
+        coll, penetration, out_of_bounds = self._collision(pos)
         clear = self._lookup(self.clear2d, self.scene_idx, pos[:, :2], 0.0) - c.envelope.robot_radius
         apos, _, arad, _, aon = self.actor_state(self.t)
-        actor_d = torch.where(aon, (apos - pos[:, None, :2]).norm(dim=-1) - arad, torch.full_like(arad, 99.0)).min(1).values
+        actor_d = torch.where(aon, (apos - pos[:, None, :2]).norm(dim=-1) - arad,
+                              torch.full_like(arad, 99.0)).min(1).values
         ctg = self._ctg_now()
         dist_goal = (self.goal - pos).norm(dim=1)
         reached = dist_goal < c.reach_radius
         r = c.reward
         reward = r.progress * (self.prev_ctg - ctg).clamp(-1.0, 1.0)
         reward = reward + r.reach * reached.float()
-        reward = reward + r.clearance * (r.clearance_target - clear).clamp(min=0.0)
-        reward = reward + r.actor_clearance * (r.actor_clearance_target - actor_d).clamp(min=0.0)
+        reward = reward + r.clearance * (r.clearance_target - clear).clamp(min=0.0, max=1.0)
+        reward = reward + r.actor_clearance * (r.actor_clearance_target - actor_d).clamp(min=0.0, max=1.0)
         reward = reward + r.smooth * ((action - self.prev_action) ** 2).sum(1)
         reward = reward + r.time
         if c.collision_mode == "hard":
             reward = reward + r.collision * coll.float()
             terminated = coll | reached
         else:
-            reward = reward + r.soft_penetration * penetration
-            terminated = reached
+            # soft stage: obstacles are penetrable, but leaving the volume (floor/ceiling/map) still ends it
+            reward = reward + r.soft_penetration * penetration + r.collision * out_of_bounds.float()
+            terminated = reached | out_of_bounds
         self.prev_ctg = ctg
         self.prev_action = action.clone()
-        oob = (pos[:, :2] < 0).any(1) | (pos[:, 0] >= self.grid_shape[0] * self.res) | \
-            (pos[:, 1] >= self.grid_shape[1] * self.res)
-        terminated = terminated | oob
         self.ep_stats["return"] += reward
         self.ep_stats["length"] += 1
         self.ep_stats["min_clear"] = torch.minimum(self.ep_stats["min_clear"], torch.minimum(clear, actor_d))
@@ -334,18 +367,21 @@ class LocalNavEnv:
         done = terminated | time_out
 
         self._sense()
-        risk = self._privileged_ranges() < c.risk_dist
-        extras = {"time_outs": time_out, "risk_labels": risk.float()}
+        extras = {"time_outs": time_out, "risk_labels": risk}
         if done.any():
             ids = torch.nonzero(done).squeeze(1)
+            # terminal observation for value bootstrapping of time-outs (before the auto-reset)
+            extras["terminal_critic_obs"] = self._obs()["critic"]
             extras["episode"] = {
-                "success": reached[ids].float(), "collision": (coll | oob)[ids].float(),
+                "success": reached[ids].float(),
+                "collision": (coll | out_of_bounds)[ids].float() if c.collision_mode == "hard"
+                else out_of_bounds[ids].float(),
                 "timeout": time_out[ids].float(), "return": self.ep_stats["return"][ids].clone(),
                 "length_s": self.ep_stats["length"][ids] * c.control_dt,
                 "min_clearance": self.ep_stats["min_clear"][ids].clone(),
             }
             self._reset(ids)
-            self._sense(ids_only=ids)
+            self._sense(ids, fresh=True)
         return self._obs(), reward, done, extras
 
     def _yaw_command(self):
@@ -365,12 +401,15 @@ class LocalNavEnv:
         pen_static = (h - z_bottom).clamp(min=0.0)
         hit_static = h > z_bottom
         ceil = self.ceiling[self.scene_idx]
-        hit_bounds = (pos[:, 2] < c.z_limits[0] - 0.3) | (pos[:, 2] + c.body_half_height >= ceil) | ~inb
+        out_x = (pos[:, :2] < 0).any(1) | (pos[:, 0] >= self.grid_shape[0] * self.res) | \
+            (pos[:, 1] >= self.grid_shape[1] * self.res)
+        hit_bounds = (pos[:, 2] < c.z_limits[0] - 0.3) | (pos[:, 2] > c.z_limits[1] + 0.3) | \
+            (pos[:, 2] + c.body_half_height >= ceil) | ~inb | out_x
         apos, _, arad, aheight, aon = self.actor_state(self.t)
         d = (apos - pos[:, None, :2]).norm(dim=-1)
         pen_actor = ((arad + c.envelope.robot_radius - d).clamp(min=0.0) * aon * (z_bottom[:, None] < aheight)).max(1).values
         coll = hit_static | hit_bounds | (pen_actor > 0)
-        return coll, pen_static.clamp(max=1.0) + pen_actor
+        return coll, pen_static.clamp(max=1.0) + pen_actor, hit_bounds
 
     def _ctg_now(self) -> torch.Tensor:
         pos = self.vehicle.pos
@@ -379,65 +418,74 @@ class LocalNavEnv:
         return horiz + (self.goal[:, 2] - pos[:, 2]).abs()
 
     # ------------------------------------------------------------------ sensing
-    def _sense(self, ids_only: torch.Tensor | None = None):
+    def _sense(self, ids: torch.Tensor | None = None, fresh: bool = False):
+        """Ray-cast the depth camera for envs `ids` (all if None), update their point memory and range
+        history. `fresh=True` (after a reset): overwrite the current frame slot and fill the whole
+        history with the new range map instead of pushing it."""
         c = self.cfg.camera
-        pos = self.vehicle.pos
-        yaw = self.vehicle.yaw
-        cy, sy = torch.cos(yaw), torch.sin(yaw)
-        d = self.cam_dirs
-        dirs = torch.stack([cy[:, None] * d[None, :, 0] - sy[:, None] * d[None, :, 1],
-                            sy[:, None] * d[None, :, 0] + cy[:, None] * d[None, :, 1],
-                            d[None, :, 2].expand(self.n, -1)], -1)
-        dist = self._raycast(pos, dirs, self.cam_ts, self.t)
+        all_ids = torch.arange(self.n, device=self.device)
+        ids = all_ids if ids is None else ids
+        if len(ids) == 0:
+            return
+        pos = self.vehicle.pos[ids]
+        quat = self.vehicle.quat[ids]
+        dirs = quat_rotate(quat[:, None, :].expand(-1, self.cam_dirs.shape[0], -1),
+                           self.cam_dirs[None].expand(len(ids), -1, -1))          # full attitude
+        dist = self._raycast(pos, dirs, self.cam_ts, self.t[ids], ids)
         hit = dist < self.cam_ts[-1] - 1e-6
-        noise = torch.randn(dist.shape, generator=self.tgen).to(**self.kw) * (c.sigma_base + c.sigma_z2 * dist ** 2)
+        noise = torch.randn(dist.shape, generator=self.tgen, **self.kw) * (c.sigma_base + c.sigma_z2 * dist ** 2)
         dist = torch.where(hit, dist + noise, dist)
-        valid = hit & (dist >= c.min_range) & (torch.rand(dist.shape, generator=self.tgen).to(**self.kw) >= c.hole_prob)
+        valid_ray = torch.rand(dist.shape, generator=self.tgen, **self.kw) >= c.hole_prob
+        valid = hit & (dist >= c.min_range) & valid_ray
         pts = pos[:, None, :] + dirs * dist[..., None]
-        # see-through clearing of memory points inside the current frustum
-        self._clear_memory(pos, yaw, dist, hit)
-        if ids_only is None:
-            self.mem_pts[:, self.mem_idx] = pts
-            self.mem_valid[:, self.mem_idx] = valid
+        if not fresh:
+            self._clear_memory(ids, pos, quat, dist, valid_ray)
+            slot = self.mem_idx
+        else:
+            slot = (self.mem_idx - 1) % self.mem_frames
+        self.mem_pts[ids, slot] = pts
+        self.mem_valid[ids, slot] = valid
+        if not fresh and len(ids) == self.n:
             self.mem_idx = (self.mem_idx + 1) % self.mem_frames
+        rm = self._bin_memory(ids, pos, self.vehicle.yaw[ids])
+        if fresh:
+            self.range_hist[ids] = rm[:, None].expand(-1, self.schema.history, -1, -1)
         else:
-            prev = (self.mem_idx - 1) % self.mem_frames
-            self.mem_pts[ids_only, prev] = pts[ids_only]
-            self.mem_valid[ids_only, prev] = valid[ids_only]
-        rm = self._bin_memory(pos, yaw)
-        if ids_only is None:
-            self.range_hist = torch.roll(self.range_hist, 1, dims=1)
-            self.range_hist[:, 0] = rm
-        else:
-            self.range_hist[ids_only] = rm[ids_only, None].expand(-1, self.schema.history, -1, -1)
+            hist = self.range_hist[ids]
+            self.range_hist[ids] = torch.cat([rm[:, None], hist[:, :-1]], dim=1)
 
-    def _clear_memory(self, pos, yaw, dist, hit, tol: float = 0.2):
+    def _clear_memory(self, ids, pos, quat, dist, valid_ray, tol: float = 0.2, cone_deg: float = 2.5):
+        """Drop memory points that the new frame sees through (same rule as LocalObstacleMemory._clear:
+        a valid ray within `cone_deg` of the point's bearing measured clearly beyond it)."""
         c = self.cfg.camera
-        P = self.mem_pts.reshape(self.n, -1, 3)
+        P = self.mem_pts[ids].reshape(len(ids), -1, 3)
         rel = P - pos[:, None, :]
-        cy, sy = torch.cos(yaw)[:, None], torch.sin(yaw)[:, None]
-        hx = cy * rel[..., 0] + sy * rel[..., 1]
-        hy = -sy * rel[..., 0] + cy * rel[..., 1]
+        # world -> body -> camera (undo the mount pitch)
+        b = quat_rotate_inv(quat[:, None, :].expand(-1, rel.shape[1], -1), rel)
         p = math.radians(-c.mount_pitch_deg)
-        # heading frame -> camera frame (undo the mount pitch)
-        cx = math.cos(p) * hx - math.sin(p) * rel[..., 2]
-        cz = math.sin(p) * hx + math.cos(p) * rel[..., 2]
+        cx = math.cos(p) * b[..., 0] - math.sin(p) * b[..., 2]
+        cz = math.sin(p) * b[..., 0] + math.cos(p) * b[..., 2]
+        cy = b[..., 1]
         r = rel.norm(dim=-1)
-        az = torch.atan2(hy, cx)
-        el = torch.atan2(cz, torch.sqrt(cx ** 2 + hy ** 2))
+        az = torch.atan2(cy, cx)
+        el = torch.atan2(cz, torch.sqrt(cx ** 2 + cy ** 2))
         ha, hv = math.radians(c.hfov_deg) / 2, math.radians(c.vfov_deg) / 2
         ia = torch.round((ha - az) / (2 * ha) * (c.n_az - 1)).long()
         ie = torch.round((hv - el) / (2 * hv) * (c.n_el - 1)).long()
         inside = (cx > 0) & (ia >= 0) & (ia < c.n_az) & (ie >= 0) & (ie < c.n_el)
-        ray = (ie.clamp(0, c.n_el - 1) * c.n_az + ia.clamp(0, c.n_az - 1))
+        ray = ie.clamp(0, c.n_el - 1) * c.n_az + ia.clamp(0, c.n_az - 1)
+        cone = math.radians(cone_deg)
+        close = ((az - self.cam_az[ray]).abs() <= cone) & ((el - self.cam_el[ray]).abs() <= cone)
         ray_d = torch.gather(dist, 1, ray)
-        see_through = inside & (ray_d > r + tol)
-        self.mem_valid &= ~see_through.reshape(self.mem_valid.shape)
+        ray_ok = torch.gather(valid_ray, 1, ray)
+        see_through = inside & close & ray_ok & (ray_d > r + tol)
+        self.mem_valid[ids] &= ~see_through.reshape(len(ids), self.mem_frames, -1)
 
-    def _bin_memory(self, pos, yaw) -> torch.Tensor:
+    def _bin_memory(self, ids, pos, yaw) -> torch.Tensor:
         rm = self.schema.range_map
-        P = self.mem_pts.reshape(self.n, -1, 3)
-        V = self.mem_valid.reshape(self.n, -1)
+        B = len(ids)
+        P = self.mem_pts[ids].reshape(B, -1, 3)
+        V = self.mem_valid[ids].reshape(B, -1)
         rel = P - pos[:, None, :]
         cy, sy = torch.cos(yaw)[:, None], torch.sin(yaw)[:, None]
         hx = cy * rel[..., 0] + sy * rel[..., 1]
@@ -451,14 +499,15 @@ class LocalNavEnv:
         ok = V & (ie >= 0) & (ie < rm.n_el) & (r < rm.max_range)
         idx = torch.where(ok, ie.clamp(0, rm.n_el - 1) * rm.n_az + ia, torch.zeros_like(ia))
         src = torch.where(ok, r, torch.full_like(r, rm.max_range))
-        out = torch.full((self.n, rm.n_el * rm.n_az), rm.max_range, **self.kw)
+        out = torch.full((B, rm.n_el * rm.n_az), rm.max_range, **self.kw)
         out = out.scatter_reduce(1, idx, src, reduce="amin", include_self=True)
-        return (out / rm.max_range).reshape(self.n, rm.n_el, rm.n_az)
+        return (out / rm.max_range).reshape(B, rm.n_el, rm.n_az)
 
     def _privileged_ranges(self) -> torch.Tensor:
-        """True horizontal ranges (incl. actors) in N_PRIV_RAYS heading-frame directions at drone height."""
+        """True horizontal ranges (incl. actors) at drone height, N_PRIV_RAYS sector centres, heading frame."""
         yaw = self.vehicle.yaw
-        ang = yaw[:, None] + torch.arange(N_PRIV_RAYS, **self.kw)[None] * (2 * math.pi / N_PRIV_RAYS) - math.pi
+        k = torch.arange(N_PRIV_RAYS, **self.kw)[None]
+        ang = yaw[:, None] - math.pi + (k + 0.5) * (2 * math.pi / N_PRIV_RAYS)
         dirs = torch.stack([torch.cos(ang), torch.sin(ang), torch.zeros_like(ang)], -1)
         ts = torch.arange(0.1, self.schema.range_map.max_range + 1e-6, 0.1, **self.kw)
         return self._raycast(self.vehicle.pos, dirs, ts, self.t)
@@ -487,8 +536,9 @@ class LocalNavEnv:
         apos, avel, arad, _, aon = self.actor_state(self.t)
         d = torch.where(aon, (apos - pos[:, None, :2]).norm(dim=-1), torch.full_like(arad, 99.0))
         j = d.argmin(1)
-        ar = apos[torch.arange(self.n), j] - pos[:, :2]
-        av = avel[torch.arange(self.n), j]
+        rows = torch.arange(self.n, device=self.device)
+        ar = apos[rows, j] - pos[:, :2]
+        av = avel[rows, j]
         has = aon.any(1).float()[:, None]
         actor_feat = torch.cat([
             torch.stack([cy * ar[:, 0] + sy * ar[:, 1], -sy * ar[:, 0] + cy * ar[:, 1]], 1) / 5.0,

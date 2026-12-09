@@ -125,3 +125,31 @@ def test_bin_points_and_memory_ego_motion():
 def test_heading_frame():
     rel = to_heading_frame(np.array([[0.0, 1.0, 0.0]]), np.zeros(3), math.pi / 2)
     assert np.allclose(rel, [[1.0, 0.0, 0.0]], atol=1e-12)
+
+
+def _rm_two_walls(left, right, spec=None):
+    spec = spec or RangeMapSpec()
+    ranges = np.full((spec.n_el, spec.n_az), spec.max_range, dtype=np.float32)
+    valid = np.zeros_like(ranges, dtype=bool)
+    az_c = 0.5 * (np.array(spec.az_edges()[:-1]) + np.array(spec.az_edges()[1:]))
+    for target, dist in ((math.pi / 2, left), (-math.pi / 2, right)):
+        k = int(np.argmin(np.abs(az_c - target)))
+        ranges[:, k] = dist
+        valid[:, k] = True
+    return RangeMap(0.0, ranges, valid, np.array(spec.az_edges()), np.array(spec.el_edges()), spec.max_range)
+
+
+def test_shield_fails_closed_in_too_narrow_gap():
+    r = shield_velocity(np.array([1.5, 0.0, 0.0]), _rm_two_walls(0.45, 0.45), ShieldConfig(d_safe=0.6))
+    assert not r.feasible and np.allclose(r.velocity, 0)
+
+
+def test_shield_ignores_floor_returns():
+    spec = RangeMapSpec()
+    ranges = np.full((spec.n_el, spec.n_az), spec.max_range, dtype=np.float32)
+    valid = np.zeros_like(ranges, dtype=bool)
+    ranges[0, :] = 1.0          # lowest elevation bin sees the floor all around
+    valid[0, :] = True
+    rm = RangeMap(0.0, ranges, valid, np.array(spec.az_edges()), np.array(spec.el_edges()), spec.max_range)
+    r = shield_velocity(np.array([1.5, 0.0, 0.0]), rm)
+    assert not r.intervened and r.velocity[0] == pytest.approx(1.5)

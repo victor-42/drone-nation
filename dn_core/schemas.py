@@ -85,3 +85,12 @@ class SearchScorerSchema:
 
     def fingerprint(self) -> str:
         return hashlib.sha1(json.dumps(self.as_dict(), sort_keys=True).encode()).hexdigest()[:12]
+
+
+def local_nav_schema_from_dict(d: dict) -> LocalNavSchema:
+    """Rebuild a LocalNavSchema stored in a checkpoint (tuples come back as lists from torch.save/yaml)."""
+    d = dict(d)
+    rm = RangeMapSpec(**d.pop("range_map"))
+    for k in ("proprio_fields", "action_fields"):
+        d[k] = tuple(d[k])
+    return LocalNavSchema(range_map=rm, **d)

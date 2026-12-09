@@ -44,6 +44,8 @@ class ExecConfig:
     geofence_margin: float = 0.5
     land_speed: float = 0.4
     request_period: float = 0.5       # re-send mode/arm/land requests at most this often
+    request_timeout: float = 5.0      # give up if offboard / arming is not granted within this time
+    takeoff_timeout: float = 15.0
 
 
 @dataclass
@@ -59,6 +61,12 @@ class Command:
 
 
 class MissionExecutive:
+    """Call `start(now)` only on an explicit operator command; `tick` at >= 20 Hz.
+
+    nav_state: "offboard" (PX4 in offboard), "auto_land" (PX4 landing on our request) or "other"
+    (anything else, e.g. the pilot switched to position/manual mode = hand-over).
+    """
+
     def __init__(self, cfg: ExecConfig | None = None):
         self.cfg = cfg or ExecConfig()
         self.mode = Mode.IDLE
@@ -87,32 +95,63 @@ class MissionExecutive:
         v = np.where((p >= hi) & (v > 0), 0.0, v)
         return v
 
+    @staticmethod
+    def _to_world(sp, yaw: float | None) -> np.ndarray:
+        from dn_core.interfaces import Frame
+        v = np.asarray(sp.velocity, dtype=float)
+        if sp.frame == Frame.HEADING:
+            if yaw is None:
+                return np.zeros(3)
+            c, s = np.cos(yaw), np.sin(yaw)
+            return np.array([c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]])
+        return v
+
     def tick(self, now: float, *, est_stamp: float | None, position: np.ndarray | None, yaw: float | None,
-             armed: bool, offboard: bool, rc_override: bool, autonomy_sp=None, mission_complete: bool = False
-             ) -> Command:
-        """autonomy_sp: dn_core.interfaces.VelocitySetpoint (world frame) or None."""
+             armed: bool, nav_state: str, autonomy_sp=None, mission_complete: bool = False) -> Command:
+        """autonomy_sp: dn_core.interfaces.VelocitySetpoint (WORLD or HEADING frame) or None."""
         c = self.cfg
         cmd = Command()
-        if rc_override and self.mode not in (Mode.IDLE, Mode.DONE):
-            self._set(Mode.MANUAL, now, "RC override")
+        offboard = nav_state == "offboard"
+        # hand-over: once we fly under offboard control, any other nav state except our own landing
+        # request means the pilot (or PX4 failsafe) took over -> stop commanding immediately
+        if self.mode in (Mode.TAKEOFF, Mode.MISSION, Mode.HOVER_FAILSAFE) and not offboard:
+            self._set(Mode.MANUAL, now, f"nav state {nav_state}: hand-over")
+        elif self.mode == Mode.LANDING and nav_state == "other":
+            self._set(Mode.MANUAL, now, "pilot took over during landing")
         if self.mode in (Mode.MANUAL, Mode.IDLE, Mode.DONE):
             cmd.stream = False          # not commanding PX4 in these modes
             return cmd
-        est_ok = est_stamp is not None and (now - est_stamp) <= c.max_estimate_age and position is not None
+        est_ok = (est_stamp is not None and 0.0 <= now - est_stamp <= c.max_estimate_age and position is not None
+                  and bool(np.all(np.isfinite(position))) and yaw is not None and np.isfinite(yaw))
         if not est_ok and self.mode in (Mode.TAKEOFF, Mode.MISSION, Mode.HOVER_FAILSAFE):
-            self._set(Mode.LANDING, now, "state estimate stale")
-        if self._hold_yaw is None and yaw is not None:
+            self._set(Mode.LANDING, now, "state estimate stale or invalid")
+        if self._hold_yaw is None and est_ok:
             self._hold_yaw = yaw
 
         if self.mode == Mode.PRESTREAM:
-            if now - self.mode_since >= c.prestream_s:
+            if not est_ok:
+                self.mode_since = now               # keep streaming, but never request offboard blind
+            elif now - self.mode_since >= c.prestream_s:
                 cmd.request_offboard = True
                 if offboard:
                     self._set(Mode.ARMING, now, "offboard active")
+            if now - self.mode_since > c.request_timeout and self.mode == Mode.PRESTREAM and est_ok:
+                self._set(Mode.IDLE, now, "offboard not granted (timeout)")
+                cmd.stream = False
+                return cmd
         elif self.mode == Mode.ARMING:
+            if not est_ok:
+                self._set(Mode.IDLE, now, "estimate lost before arming")
+                cmd.stream = False
+                return cmd
             cmd.request_arm = True
+            cmd.yaw = self._hold_yaw
             if armed:
                 self._set(Mode.TAKEOFF, now, "armed")
+            elif now - self.mode_since > c.request_timeout:
+                self._set(Mode.IDLE, now, "arming refused (timeout)")
+                cmd.stream = False
+                return cmd
         elif self.mode == Mode.TAKEOFF:
             assert position is not None
             err = c.takeoff_z - float(position[2])
@@ -120,6 +159,8 @@ class MissionExecutive:
             cmd.yaw = self._hold_yaw
             if abs(err) < 0.1:
                 self._set(Mode.MISSION, now, "takeoff altitude reached")
+            elif now - self.mode_since > c.takeoff_timeout:
+                self._set(Mode.LANDING, now, "takeoff timeout")
         elif self.mode == Mode.MISSION:
             if mission_complete:
                 self._set(Mode.LANDING, now, "mission complete")
@@ -127,7 +168,7 @@ class MissionExecutive:
                 self._set(Mode.HOVER_FAILSAFE, now, "autonomy setpoint stale")
             else:
                 assert position is not None
-                cmd.velocity = self.geofence(position, autonomy_sp.velocity)
+                cmd.velocity = self.geofence(position, self._to_world(autonomy_sp, yaw))
                 cmd.yaw = autonomy_sp.yaw
                 cmd.yaw_rate = autonomy_sp.yaw_rate
                 if yaw is not None:

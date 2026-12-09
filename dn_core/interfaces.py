@@ -29,8 +29,10 @@ class Stamped:
     def age(self, now: float) -> float:
         return now - self.stamp
 
-    def is_stale(self, now: float, max_age: float) -> bool:
-        return self.age(now) > max_age
+    def is_stale(self, now: float, max_age: float, max_future: float = 0.05) -> bool:
+        """Too old, or stamped in the future (clock skew / wrong clock): both are unusable."""
+        age = self.age(now)
+        return age > max_age or age < -max_future
 
 
 @dataclass

@@ -48,7 +48,8 @@ def summarize(rows: list[dict], time_budget: float) -> dict:
             "found_fraction": bootstrap_ci([r["found_fraction"] for r in rs]),
             "all_found_rate": bootstrap_ci([1.0 if r["time_to_all"] is not None else 0.0 for r in rs]),
             "time_to_all_censored": bootstrap_ci(tta),
-            "time_to_first": bootstrap_ci([r["time_to_first"] for r in rs]),
+            "time_to_first_censored": bootstrap_ci([r["time_to_first"] if r["time_to_first"] is not None
+                                                    else time_budget for r in rs]),
             "false_confirms": bootstrap_ci([r["false_confirms"] for r in rs]),
             "path_length": bootstrap_ci([r["path_length"] for r in rs]),
             "done_reasons": {k: sum(1 for r in rs if r["done_reason"] == k) for k in {r["done_reason"] for r in rs}},

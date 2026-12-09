@@ -44,8 +44,13 @@ def _is_dataclass_type(tp) -> bool:
     return isinstance(tp, type) and dataclasses.is_dataclass(tp)
 
 
+class ConfigTypeError(TypeError):
+    pass
+
+
 def _coerce(tp, value):
-    """Convert a YAML value to the annotated field type (handles nested dataclasses, tuples, Optional)."""
+    """Convert a YAML value to the annotated field type (nested dataclasses, tuples, Optional) and
+    validate scalars. YAML 1.1 parses '1e-3' as a string, so numeric strings are converted."""
     if value is None:
         return None
     origin = typing.get_origin(tp)
@@ -62,15 +67,37 @@ def _coerce(tp, value):
     if origin is tuple:
         if len(args) == 2 and args[1] is Ellipsis:
             return tuple(_coerce(args[0], v) for v in value)
+        if len(value) != len(args):
+            raise ConfigTypeError(f"expected {len(args)} values for {tp}, got {value!r}")
         return tuple(_coerce(a, v) for a, v in zip(args, value))
     if origin is list:
         return [_coerce(args[0], v) for v in value] if args else list(value)
     if origin is dict:
         return dict(value)
-    if tp is float and isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
-    if tp is int and isinstance(value, float) and value.is_integer():
-        return int(value)
+    if tp is float:
+        if isinstance(value, bool):
+            raise ConfigTypeError(f"expected float, got bool {value!r}")
+        try:
+            return float(value)
+        except (TypeError, ValueError) as err:
+            raise ConfigTypeError(f"expected float, got {value!r}") from err
+    if tp is int:
+        if isinstance(value, bool):
+            raise ConfigTypeError(f"expected int, got bool {value!r}")
+        if isinstance(value, str):
+            try:
+                value = float(value)
+            except ValueError as err:
+                raise ConfigTypeError(f"expected int, got {value!r}") from err
+        if isinstance(value, float):
+            if not value.is_integer():
+                raise ConfigTypeError(f"expected int, got non-integer {value!r}")
+            return int(value)
+        return value
+    if tp is bool and not isinstance(value, bool):
+        raise ConfigTypeError(f"expected bool, got {value!r}")
+    if tp is str and not isinstance(value, str):
+        return str(value)
     return value
 
 
@@ -99,11 +126,19 @@ def to_dict(cfg) -> dict[str, Any]:
 
 
 def _set_dotted(d: dict, dotted: str, value):
+    """a.b.c=value; integer segments index into lists (stages.0.iterations=3)."""
     keys = dotted.split(".")
     cur = d
     for k in keys[:-1]:
-        cur = cur.setdefault(k, {})
-    cur[keys[-1]] = value
+        if isinstance(cur, list):
+            cur = cur[int(k)]
+        else:
+            cur = cur.setdefault(k, {})
+    last = keys[-1]
+    if isinstance(cur, list):
+        cur[int(last)] = value
+    else:
+        cur[last] = value
 
 
 def apply_overrides(data: dict, overrides: list[str] | None) -> dict:

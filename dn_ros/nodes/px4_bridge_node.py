@@ -1,6 +1,7 @@
 """ROS 2 <-> PX4 bridge node (Tier 2/3). DRAFT: not yet run against PX4 SITL.
 
 Subscribes  /fmu/out/vehicle_odometry, /fmu/out/vehicle_status   (px4_msgs, via XRCE-DDS)
+            /dn/start                                              (std_msgs/Bool: explicit operator start)
             /dn/velocity_setpoint                                  (geometry_msgs/TwistStamped, world ENU;
                                                                     angular.z = yaw rate, NaN yaw convention below)
             /dn/yaw_setpoint                                       (std_msgs/Float64, ENU yaw; optional)
@@ -27,7 +28,7 @@ try:  # ROS is optional for everything except this file
     )
     from rclpy.node import Node
     from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
-    from std_msgs.msg import Float64
+    from std_msgs.msg import Bool, Float64
 except ImportError as err:  # pragma: no cover - exercised only on ROS machines
     raise ImportError("dn_ros.nodes.px4_bridge_node needs rclpy and px4_msgs (see docs/SETUP.md)") from err
 
@@ -46,24 +47,30 @@ class PX4BridgeNode(Node):
         self.yaw = None
         self.est_stamp = None
         self.armed = False
-        self.offboard = False
-        self.rc_override = False
+        self.nav_state = "other"
         self.sp: VelocitySetpoint | None = None
         self.yaw_sp: float | None = None
         self.create_subscription(VehicleOdometry, "/fmu/out/vehicle_odometry", self._on_odom, PX4_QOS)
         self.create_subscription(VehicleStatus, "/fmu/out/vehicle_status", self._on_status, PX4_QOS)
         self.create_subscription(TwistStamped, "/dn/velocity_setpoint", self._on_sp, 10)
         self.create_subscription(Float64, "/dn/yaw_setpoint", self._on_yaw_sp, 10)
+        self.create_subscription(Bool, "/dn/start", self._on_start, 10)
         self.pub_mode = self.create_publisher(OffboardControlMode, "/fmu/in/offboard_control_mode", PX4_QOS)
         self.pub_traj = self.create_publisher(TrajectorySetpoint, "/fmu/in/trajectory_setpoint", PX4_QOS)
         self.pub_cmd = self.create_publisher(VehicleCommand, "/fmu/in/vehicle_command", PX4_QOS)
         self.create_timer(0.02, self._tick)
-        self.exec.start(self._now())
+        # no automatic start: arming requires an explicit operator command on /dn/start
 
     def _now(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
 
+    def _on_start(self, msg):
+        if msg.data:
+            self.exec.start(self._now())
+
     def _on_odom(self, msg):
+        if msg.pose_frame != VehicleOdometry.POSE_FRAME_NED:
+            return                      # only local NED poses are supported
         self.position = ned_to_enu(np.array(msg.position, dtype=float))
         q = quat_ned_frd_to_enu_flu(np.array(msg.q, dtype=float))
         w, x, y, z = q
@@ -72,13 +79,17 @@ class PX4BridgeNode(Node):
 
     def _on_status(self, msg):
         self.armed = msg.arming_state == VehicleStatus.ARMING_STATE_ARMED
-        self.offboard = msg.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD
-        # PX4 >= 1.14 reports RC override via rc_signal_lost / manual mode switches; treat any non-offboard
-        # nav state after we were in mission as an override.
-        self.rc_override = self.exec.mode.value == "mission" and not self.offboard
+        if msg.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD:
+            self.nav_state = "offboard"
+        elif msg.nav_state == VehicleStatus.NAVIGATION_STATE_AUTO_LAND:
+            self.nav_state = "auto_land"
+        else:
+            self.nav_state = "other"        # pilot / failsafe mode: the executive hands over
 
     def _on_sp(self, msg):
-        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        # stamp on receipt with our own clock: a publisher with a skewed clock must not be able to
+        # produce setpoints that never go stale
+        t = self._now()
         v = np.array([msg.twist.linear.x, msg.twist.linear.y, msg.twist.linear.z])
         self.sp = VelocitySetpoint(stamp=t, velocity=v, frame=Frame.WORLD, yaw=self.yaw_sp,
                                    yaw_rate=float(msg.twist.angular.z))
@@ -89,8 +100,7 @@ class PX4BridgeNode(Node):
     def _tick(self):
         now = self._now()
         cmd = self.exec.tick(now, est_stamp=self.est_stamp, position=self.position, yaw=self.yaw,
-                             armed=self.armed, offboard=self.offboard, rc_override=self.rc_override,
-                             autonomy_sp=self.sp)
+                             armed=self.armed, nav_state=self.nav_state, autonomy_sp=self.sp)
         ts_us = int(now * 1e6)
         if cmd.stream:
             mode = OffboardControlMode()

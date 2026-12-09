@@ -14,7 +14,6 @@ import numpy as np
 
 from dn_core.grid import GridSpec
 from dn_core.interfaces import DepthPoints
-from dn_core.raycast import cells_along_rays_2d, raycast_2d
 
 
 @dataclass
@@ -60,20 +59,43 @@ class CoverageMap:
 
     def view_gain(self, occ_blocked: np.ndarray, occ_spec: GridSpec, xy, yaws: np.ndarray,
                   *, n_rays: int = 15, unseen_weight: np.ndarray | None = None) -> np.ndarray:
-        """Estimated number of not-yet-seen coverage cells visible from xy for each yaw in `yaws`.
+        """Estimated number of not-yet-seen coverage cells visible from xy for each yaw in `yaws`."""
+        return self.view_gain_batch(occ_blocked, occ_spec, np.asarray(xy, dtype=float)[None, :2], yaws,
+                                    n_rays=n_rays, unseen_weight=unseen_weight)[0]
 
-        2D approximation: rays fan over the RGB hfov and stop at occupied cells of the
-        occupancy map (unknown counts as transparent = optimistic, standard for NBV).
+    def view_gain_batch(self, occ_blocked: np.ndarray, occ_spec: GridSpec, xys: np.ndarray, yaws: np.ndarray,
+                        *, n_rays: int = 15, unseen_weight: np.ndarray | None = None) -> np.ndarray:
+        """(P, Y) gains for P positions x Y yaws in one vectorised pass.
+
+        2D approximation: rays fan over the RGB hfov and stop at occupied cells of the occupancy map
+        (unknown counts as transparent = optimistic, standard for NBV). Each coverage cell is counted
+        once per (position, yaw) even if several rays cross it.
         """
+        xys = np.atleast_2d(np.asarray(xys, dtype=float))[:, :2]
         yaws = np.atleast_1d(np.asarray(yaws, dtype=float))
+        P, Y = len(xys), len(yaws)
         half = math.radians(self.cfg.hfov_deg) / 2
         rel = np.linspace(-half, half, n_rays)
-        angles = (yaws[:, None] + rel[None, :]).reshape(-1)
-        lengths, _ = raycast_2d(occ_blocked, occ_spec, xy, angles, self.cfg.seen_range)
+        ang = (yaws[:, None] + rel[None, :]).reshape(-1)                     # (Y*R,)
+        dirs = np.stack([np.cos(ang), np.sin(ang)], -1)
+        step = 0.5 * min(occ_spec.resolution, self.spec.resolution)
+        ts = np.arange(step, self.cfg.seen_range + 1e-9, step)                 # (S,)
+        pts = xys[:, None, None, :] + dirs[None, :, None, :] * ts[None, None, :, None]   # (P, YR, S, 2)
+        # stop each ray at the first occupied cell of the occupancy map
+        oij = occ_spec.world_to_cell(pts)
+        oin = occ_spec.in_bounds(oij)
+        oc = occ_spec.clip(oij)
+        solid = occ_blocked[oc[..., 0], oc[..., 1]] | ~oin
+        blocked_before = np.cumsum(solid, axis=-1) > 0
+        visible = ~blocked_before
+        cij = self.spec.world_to_cell(pts)
+        cin = self.spec.in_bounds(cij) & visible
         weight = (~self.seen).astype(float) if unseen_weight is None else unseen_weight
-        gains = np.zeros(len(yaws))
-        for k in range(len(yaws)):
-            sl = slice(k * n_rays, (k + 1) * n_rays)
-            ij, _ = cells_along_rays_2d(self.spec, xy, angles[sl], lengths[sl] + self.spec.resolution)
-            gains[k] = float(weight[ij[:, 0], ij[:, 1]].sum()) if len(ij) else 0.0
-        return gains
+        ncell = self.spec.shape[0] * self.spec.shape[1]
+        lin = cij[..., 0] * self.spec.shape[1] + cij[..., 1]
+        group = (np.arange(P)[:, None, None] * Y + (np.arange(Y * n_rays) // n_rays)[None, :, None])
+        key = np.broadcast_to(group, lin.shape)[cin].astype(np.int64) * ncell + lin[cin]
+        uniq = np.unique(key)
+        w = weight.reshape(-1)[uniq % ncell]
+        gains = np.bincount(uniq // ncell, weights=w, minlength=P * Y)
+        return gains.reshape(P, Y)

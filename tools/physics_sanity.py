@@ -115,6 +115,18 @@ def run_checks(cfg: VehicleConfig, n: int = 4, seed: int = 0) -> list[Check]:
     moved = float(model.vel[:, 0].abs().max())
     checks.append(Check("command_delay_respected", moved < 1e-3 or int(model.delay_steps.min()) <= 1,
                         round(moved, 6), "no response before the configured delay"))
+    # ... and a response right after it (the delay must not swallow the command)
+    extra = int(model.delay_steps.max()) - int(model.delay_steps.min()) + cfg.velocity_loop_decimation + 2
+    model.step(cmd, nan, torch.zeros(n), model.dt * extra)
+    tilt_after = float(tilt_of(model.q_sp).min())
+    checks.append(Check("command_after_delay", tilt_after > 1e-3, round(tilt_after, 5),
+                        "attitude setpoint reacts right after the delay"))
+    # 8) yaw-rate tracking (PX4 TrajectorySetpoint yawspeed)
+    model.reset(ids, pos=torch.tensor([[0.0, 0.0, 1.5]] * n), resample=False)
+    for _ in range(100):
+        model.step(zero, nan, torch.full((n,), 0.6), 0.02)
+    wz = float(model.omega[:, 2].min())
+    checks.append(Check("yaw_rate_tracking_2s", abs(wz - 0.6) < 0.1, round(wz, 3), "0.6 +- 0.1 rad/s after 2 s"))
     return checks
 
 

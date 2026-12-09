@@ -87,3 +87,37 @@ def quat_shortest_arc(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     fallback[..., 1] = 1.0
     q = torch.where(anti, fallback, q)
     return quat_normalize(q)
+
+
+def rotmat_to_quat(R: torch.Tensor) -> torch.Tensor:
+    """Batched rotation matrix -> quaternion (wxyz, w >= 0), branch-selected for numerical robustness."""
+    m00, m01, m02 = R[..., 0, 0], R[..., 0, 1], R[..., 0, 2]
+    m10, m11, m12 = R[..., 1, 0], R[..., 1, 1], R[..., 1, 2]
+    m20, m21, m22 = R[..., 2, 0], R[..., 2, 1], R[..., 2, 2]
+    tr = m00 + m11 + m22
+    s0 = torch.sqrt(torch.clamp(tr + 1.0, min=1e-12)) * 2
+    q0 = torch.stack([0.25 * s0, (m21 - m12) / s0, (m02 - m20) / s0, (m10 - m01) / s0], -1)
+    s1 = torch.sqrt(torch.clamp(1.0 + m00 - m11 - m22, min=1e-12)) * 2
+    q1 = torch.stack([(m21 - m12) / s1, 0.25 * s1, (m01 + m10) / s1, (m02 + m20) / s1], -1)
+    s2 = torch.sqrt(torch.clamp(1.0 + m11 - m00 - m22, min=1e-12)) * 2
+    q2 = torch.stack([(m02 - m20) / s2, (m01 + m10) / s2, 0.25 * s2, (m12 + m21) / s2], -1)
+    s3 = torch.sqrt(torch.clamp(1.0 + m22 - m00 - m11, min=1e-12)) * 2
+    q3 = torch.stack([(m10 - m01) / s3, (m02 + m20) / s3, (m12 + m21) / s3, 0.25 * s3], -1)
+    c0 = (tr > 0)[..., None]
+    c1 = ((m00 >= m11) & (m00 >= m22))[..., None]
+    c2 = (m11 >= m22)[..., None]
+    q = torch.where(c0, q0, torch.where(c1, q1, torch.where(c2, q2, q3)))
+    q = quat_normalize(q)
+    return torch.where(q[..., :1] < 0, -q, q)
+
+
+def bodyz_yaw_to_quat(body_z: torch.Tensor, yaw: torch.Tensor) -> torch.Tensor:
+    """PX4 bodyzToAttitude (ENU/FLU version): attitude whose body z is `body_z` and whose heading
+    (projection of body x on the horizontal plane) equals `yaw`."""
+    y_c = torch.stack([-torch.sin(yaw), torch.cos(yaw), torch.zeros_like(yaw)], -1)
+    body_x = torch.cross(y_c, body_z, dim=-1)
+    # body_z vertical-ish always in flight; guard the degenerate case anyway
+    body_x = body_x / body_x.norm(dim=-1, keepdim=True).clamp_min(1e-9)
+    body_y = torch.cross(body_z, body_x, dim=-1)
+    R = torch.stack([body_x, body_y, body_z], dim=-1)      # columns
+    return rotmat_to_quat(R)

@@ -85,7 +85,10 @@ class LocalNavActorCritic(nn.Module):
         self.pro = mlp([schema.proprio_dim, 64, 64], out_act=nn.ELU)
         self.gru = nn.GRU(128 + 64, hidden, batch_first=False)
         self.mu = mlp([hidden, 128, schema.action_dim])
-        self.log_std = nn.Parameter(torch.full((schema.action_dim,), init_log_std))
+        # soft-bounded log std: LOG_STD_MIN + (MAX - MIN) * sigmoid(p). A hard clamp in forward would
+        # leave the parameter stuck outside the range with zero gradient (and mislead the collapse guard).
+        frac = (init_log_std - LOG_STD_MIN) / (LOG_STD_MAX - LOG_STD_MIN)
+        self.log_std_param = nn.Parameter(torch.full((schema.action_dim,), math.log(frac / (1 - frac))))
         self.risk = mlp([hidden, 64, n_risk])
         self.critic = mlp([critic_obs_dim, 256, 256, 128, 1])
         self.hidden = hidden
@@ -94,6 +97,9 @@ class LocalNavActorCritic(nn.Module):
         assert isinstance(last, nn.Linear)
         nn.init.zeros_(last.bias)
         last.weight.data.mul_(0.01)
+
+    def current_log_std(self) -> torch.Tensor:
+        return LOG_STD_MIN + (LOG_STD_MAX - LOG_STD_MIN) * torch.sigmoid(self.log_std_param)
 
     def initial_state(self, n: int, device=None) -> torch.Tensor:
         return torch.zeros(1, n, self.hidden, device=device)
@@ -111,7 +117,7 @@ class LocalNavActorCritic(nn.Module):
         out, h2 = self.gru(f, h)
         z = out[0]
         mean = self.mu(z)
-        log_std = self.log_std.clamp(LOG_STD_MIN, LOG_STD_MAX).expand_as(mean)
+        log_std = self.current_log_std().expand_as(mean)
         return TanhGaussian(mean, log_std), h2, self.risk(z)
 
     def act_sequence(self, obs: torch.Tensor, h0: torch.Tensor, dones: torch.Tensor):
@@ -126,7 +132,7 @@ class LocalNavActorCritic(nn.Module):
             h = h * (1.0 - dones[t].float())[None, :, None]
         z = torch.stack(outs)
         mean = self.mu(z)
-        log_std = self.log_std.clamp(LOG_STD_MIN, LOG_STD_MAX).expand_as(mean)
+        log_std = self.current_log_std().expand_as(mean)
         return TanhGaussian(mean, log_std), self.risk(z)
 
     def value(self, critic_obs: torch.Tensor) -> torch.Tensor:

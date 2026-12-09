@@ -59,7 +59,7 @@ def test_torch_binning_matches_numpy(env):
     env.mem_valid.zero_()
     env.mem_pts[:, 0, :3] = pts + pos[:, None, :] - torch.tensor([0.0, 0.0, 0.0])
     env.mem_valid[:, 0, :3] = True
-    rm_t = env._bin_memory(pos, yaw)[0].numpy() * env.schema.range_map.max_range
+    rm_t = env._bin_memory(torch.arange(env.n), pos, yaw)[0].numpy() * env.schema.range_map.max_range
     rel = (pts[0] + pos[0] - pos[0]).numpy()
     c, s = math.cos(float(yaw[0])), math.sin(float(yaw[0]))
     rel_h = np.stack([c * rel[:, 0] + s * rel[:, 1], -s * rel[:, 0] + c * rel[:, 1], rel[:, 2]], 1)
@@ -167,3 +167,36 @@ def test_onnx_export_matches_torch(tmp_path):
     a, _ = sess.run(None, {"obs": obs, "h": h})
     at, _ = p.act_deterministic(torch.tensor(obs), torch.tensor(h))
     assert np.abs(a - at.numpy()).max() < 1e-5
+
+
+def test_terminal_obs_and_stage_override_rules(env):
+    from dn_learning.train_local_nav import _apply
+    env.reset_all()
+    saw_terminal = False
+    for _ in range(200):
+        a = torch.zeros(env.n, 3)
+        a[:, 0] = 1.0
+        _, _, d, ex = env.step(a)
+        if d.any():
+            assert ex["terminal_critic_obs"].shape == (env.n, env.schema.obs_dim + PRIVILEGED_DIM)
+            saw_terminal = True
+            break
+    assert saw_terminal
+    _apply(env.cfg, {"collision_mode": "soft", "reward.collision": "-5"})
+    assert env.cfg.collision_mode == "soft" and env.cfg.reward.collision == -5.0
+    with pytest.raises(KeyError):
+        _apply(env.cfg, {"num_envs": 3})
+    env.cfg.collision_mode = "hard"
+
+
+def test_env_cfg_is_private_copy():
+    cfg = LocalNavConfig(num_envs=2, n_scenes=1, scene=small_scene_config())
+    e = LocalNavEnv(cfg)
+    e.cfg.collision_mode = "soft"
+    assert cfg.collision_mode == "hard"
+
+
+def test_reset_all_observation_is_not_blind(env):
+    obs = env.reset_all()
+    rng = obs["policy"][:, :env.schema.range_dim]
+    assert (rng < 0.999).any(), "first observation after reset_all must contain depth returns"
