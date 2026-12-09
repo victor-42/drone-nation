@@ -32,6 +32,10 @@ class BeliefConfig:
     confirm_confidence: float = 0.9
     confirm_range: float = 2.5
     confirm_min_detections: int = 3
+    # alternative confirmation for partially occluded objects (misses are expected there): many
+    # consistent close-range detections at the same place. Random false positives never accumulate this.
+    confirm_close_detections: int = 5
+    confirm_close_min_confidence: float = 0.6
     prune_log_odds: float = -2.5
     max_hypotheses: int = 64
     hfov_deg: float = 69.0
@@ -71,6 +75,8 @@ class ObjectBeliefMap:
             h.n_detections = n + 1
             self.n_fused += 1
             h.closest_view = min(h.closest_view, dist)
+            if dist <= c.confirm_range:
+                h.n_close += 1
             touched.add(hid)
 
         for hid, h in list(self.hypotheses.items()):
@@ -86,8 +92,9 @@ class ObjectBeliefMap:
             h = self.hypotheses.get(hid)
             if h is None or h.confirmed:
                 continue
-            if (h.confidence >= c.confirm_confidence and h.closest_view <= c.confirm_range
-                    and h.n_detections >= c.confirm_min_detections):
+            strong = h.confidence >= c.confirm_confidence and h.n_detections >= c.confirm_min_detections
+            repeated = h.n_close >= c.confirm_close_detections and h.confidence >= c.confirm_close_min_confidence
+            if h.closest_view <= c.confirm_range and (strong or repeated):
                 h.confirmed = True
                 newly.append(hid)
         return newly

@@ -76,17 +76,17 @@ def main(argv=None):
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
         rows = list(ex.map(_worker, jobs))
     summary = summarize(rows, cfg.time_budget)
-    for planner, s in summary.items():
-        def fmt(ci):
-            return "n/a" if ci[0] is None else f"{ci[0]:.3f} [{ci[1]:.3f}, {ci[2]:.3f}]"
-        print(f"{planner:10s} n={s['episodes']:3d}  found={fmt(s['found_fraction'])}  all={fmt(s['all_found_rate'])}  "
-              f"T_all={fmt(s['time_to_all_censored'])}  T_first={fmt(s['time_to_first'])}  "
-              f"false={fmt(s['false_confirms'])}  reasons={s['done_reasons']}")
-    print(f"total wall time {time.time() - t0:.0f}s")
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps({"config": to_dict(cfg), "split": args.split, "seeds": seeds,
                                               "rows": rows, "summary": summary}, indent=1, default=str))
+    for planner, s in summary.items():
+        def fmt(ci):
+            return "n/a" if ci[0] is None else f"{ci[0]:.3f} [{ci[1]:.3f}, {ci[2]:.3f}]"
+        print(f"{planner:10s} n={s['episodes']:3d}  found={fmt(s['found_fraction'])}  all={fmt(s['all_found_rate'])}  "
+              f"T_all={fmt(s['time_to_all_censored'])}  T_first={fmt(s['time_to_first_censored'])}  "
+              f"false={fmt(s['false_confirms'])}  reasons={s['done_reasons']}")
+    print(f"total wall time {time.time() - t0:.0f}s")
     return summary
 
 

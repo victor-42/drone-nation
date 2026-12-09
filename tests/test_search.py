@@ -97,3 +97,12 @@ def test_oracle_goal_with_look_at():
     ctx = PlannerContext(env.time, env.position, env.yaw, env.candidates, env.wm, env.privileged())
     g = OraclePlanner().goal(ctx)
     assert g is None or (isinstance(g, Goal) and g.look_at is not None)
+
+
+def test_run_baselines_cli_smoke(tmp_path, capsys):
+    from tools.run_baselines import main
+    out = tmp_path / "b.json"
+    summary = main(["--planners", "oracle", "--episodes", "1", "--workers", "1", "--out", str(out),
+                    "time_budget=40", "scene.size_x=[8, 9]", "scene.size_y=[7, 8]", "scene.max_rooms=2"])
+    assert "oracle" in summary and out.exists()
+    assert "T_first" in capsys.readouterr().out

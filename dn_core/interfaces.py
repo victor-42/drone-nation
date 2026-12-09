@@ -148,6 +148,7 @@ class ObjectHypothesis:
     closest_view: float = float("inf")       # closest distance it was detected from
     confirmed: bool = False
     weight: float = 0.0                      # accumulated fusion weight of the position estimate
+    n_close: int = 0                         # detections from within the confirmation range
 
     @property
     def confidence(self) -> float:

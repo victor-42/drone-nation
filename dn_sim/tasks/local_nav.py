@@ -117,7 +117,8 @@ class LocalNavEnv:
         if c.vehicle_model == "px4_like":
             self.vehicle = PX4LikeQuad(c.vehicle, self.n, device=self.device, seed=c.seed)
         elif c.vehicle_model == "reduced":
-            self.vehicle = ReducedVelocityModel(self.n, device=self.device)
+            self.vehicle = ReducedVelocityModel(self.n, device=self.device, seed=c.seed,
+                                                tau_scale=0.3 if c.vehicle.randomization.enabled else 0.0)
         else:
             raise ValueError(c.vehicle_model)
         rm = self.schema.range_map

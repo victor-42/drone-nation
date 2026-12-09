@@ -190,11 +190,16 @@ class AbstractSearchEnv:
                 lo, hi = c.oracle_view_distance
                 dz = c.envelope.cruise_z - obj.position[2]
                 lo = max(lo, min_view_distance(dz, c.detector.mount_pitch_deg, c.detector.vfov_deg))
-                ring = np.isfinite(field_.dist) & (d >= lo) & (d <= max(hi, lo + 0.6))
+                # stay inside the belief's 3D confirmation range (same geometry rule as verify views)
+                h3 = c.candidates.confirm_range ** 2 - dz ** 2
+                hi = min(hi, math.sqrt(h3)) if h3 > 0 else lo
+                ring = np.isfinite(field_.dist) & (d >= lo) & (d <= max(hi, lo + 0.2))
                 if not ring.any():
                     continue
                 cells = np.argwhere(ring)
-                order = np.argsort(field_.dist[ring])[:60]
+                order = np.argsort(field_.dist[ring])
+                if len(order) > 200:          # cheapest first, but spread over the whole ring
+                    order = np.concatenate([order[:100], order[100::max(1, (len(order) - 100) // 100)]])
                 cams = np.concatenate([self.flight_spec.cell_to_world(cells[order]),
                                        np.full((len(order), 1), c.envelope.cruise_z)], axis=1)
                 los = line_of_sight(self.scene.height, self.scene.spec, cams, obj.position,

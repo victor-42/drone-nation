@@ -62,7 +62,8 @@ class CandidateConfig:
     n_yaws: int = 8
     verify_distance: tuple[float, float] = (1.0, 2.0)   # horizontal; also bounded by confirm_range in 3D
     verify_min_confidence: float = 0.35
-    verify_min_detections: int = 2     # single (often false-positive) detections are not worth a detour
+    verify_min_detections: int = 2     # single (often false-positive) detections are only verified ...
+    cheap_verify_path: float = 4.0     # ... when the verify view is at most this far along the path
     confirm_range: float = 2.3         # must stay below BeliefConfig.confirm_range (2.5) with a margin
     dedupe_radius: float = 0.6
     min_hop: float = 0.4               # candidates closer than this to the drone are useless
@@ -131,8 +132,9 @@ class CandidateGenerator:
         # --- verify views for unresolved hypotheses ----------------------------------
         xx, yy = spec.cell_centers()
         for h in wm.belief.unresolved(c.verify_min_confidence):
-            if self.verify_attempts.get(h.id, 0) >= c.max_verify_attempts or h.n_detections < c.verify_min_detections:
+            if self.verify_attempts.get(h.id, 0) >= c.max_verify_attempts:
                 continue
+            weak = h.n_detections < c.verify_min_detections   # single sightings: only verify if it is cheap
             d = np.hypot(xx - h.position[0], yy - h.position[1])
             dz = z - h.position[2]
             # horizontal distance band: inside the vertical FOV (lo) and within confirm range in 3D (hi)
@@ -160,6 +162,8 @@ class CandidateGenerator:
             if chosen is None:
                 continue                      # no line of sight from any ring cell right now
             cell, p, ang = chosen
+            if weak and dist[tuple(cell)] > c.cheap_verify_path:
+                continue
             out.append(Candidate(-1, "verify", np.array([p[0], p[1], z]), ang, float(dist[tuple(cell)]), 0.0,
                                  look_at=h.position.copy(), hypothesis_id=h.id, confidence=h.confidence,
                                  cell=(int(cell[0]), int(cell[1]))))

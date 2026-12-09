@@ -302,15 +302,19 @@ class PX4LikeQuad:
 
 class ReducedVelocityModel:
     """First-order + delay + accel-limit velocity response; fast stand-in fitted to the full model or
-    to PX4 SITL logs (dn_sim.vehicle.sysid). Same step() signature as PX4LikeQuad (yaw handled kinematically)."""
+    to PX4 SITL logs (dn_sim.vehicle.sysid). Same step() signature as PX4LikeQuad (yaw handled kinematically).
+    `tau_scale` > 0 randomises the time constants per env on every reset (+- tau_scale, relative)."""
 
     def __init__(self, num_envs: int, tau_xy: float = 0.35, tau_z: float = 0.25, tau_yaw: float = 0.15,
                  acc_max: float = 6.0, yaw_rate_max: float = 3.5, delay: float = 0.04, dt: float = 0.01,
-                 device="cpu", dtype=torch.float32):
+                 tau_scale: float = 0.0, device="cpu", dtype=torch.float32, seed: int = 0):
         kw = {"device": torch.device(device), "dtype": dtype}
         self._kw = kw
         self.n = num_envs
-        self.tau = torch.tensor([tau_xy, tau_xy, tau_z], **kw)
+        self.tau_nominal = torch.tensor([tau_xy, tau_xy, tau_z], **kw)
+        self.tau = self.tau_nominal.expand(num_envs, 3).clone()
+        self.tau_scale = tau_scale
+        self.gen = torch.Generator(device=kw["device"]).manual_seed(seed)
         self.tau_yaw, self.acc_max, self.yaw_rate_max, self.dt = tau_yaw, acc_max, yaw_rate_max, dt
         self.delay_steps = int(round(delay / dt))
         self.pos = torch.zeros(num_envs, 3, **kw)
@@ -328,6 +332,9 @@ class ReducedVelocityModel:
         self.yaw_rate[ids] = 0
         self.buf[:, ids] = 0
         self.buf[:, ids, 3] = self.yaw_[ids]
+        if resample and self.tau_scale > 0:
+            u = torch.rand(k, 1, generator=self.gen, **self._kw) * 2 - 1
+            self.tau[ids] = self.tau_nominal * (1 + self.tau_scale * u)
 
     def step(self, vel_sp, yaw_sp=None, yaw_rate_sp=None, duration: float = 0.02):
         n_sub = max(1, int(round(duration / self.dt)))
