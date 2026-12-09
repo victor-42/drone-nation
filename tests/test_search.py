@@ -70,7 +70,8 @@ def test_classical_prefers_verification():
     from dn_core.interfaces import Detection
     from dn_sim.sensors.depth import camera_rotation
     p = env.position + np.array([1.5, 0.0, -1.0])
-    env.wm.belief.update([Detection(0.0, "teddy_bear", 0.9, position=p)], env.position, camera_rotation(0, -15))
+    for k in range(3):    # a repeatedly seen, confident hypothesis (single sightings are verified only if cheap)
+        env.wm.belief.update([Detection(0.1 * k, "teddy_bear", 0.9, position=p)], env.position, camera_rotation(0, -15))
     cands, _ = gen.generate(env.wm, env.position, env.yaw, np.random.default_rng(0))
     kinds = [c.kind for c in cands]
     if "verify" in kinds:

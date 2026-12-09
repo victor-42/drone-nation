@@ -23,7 +23,7 @@ from dn_core.interfaces import RangeMap
 
 @dataclass
 class ShieldConfig:
-    d_safe: float = 0.45         # m between drone centre and obstacle surface (X500 radius 0.38 + margin);
+    d_safe: float = 0.32         # m between drone centre and obstacle surface (AOS 7 EVO radius 0.24 + margin);
                                  # must stay <= the planner inflation radius, or planned corridors are infeasible
     gamma: float = 1.5           # 1/s barrier rate
     max_constraints: int = 24    # closest bins only

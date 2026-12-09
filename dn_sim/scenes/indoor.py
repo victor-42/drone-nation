@@ -83,7 +83,7 @@ class SceneConfig:
     wall_thickness: float = 0.10
     min_room_size: float = 3.0
     max_rooms: int = 6
-    door_width: tuple[float, float] = (1.3, 1.7)   # X500 needs >= 2*(0.38+0.1); see PLAN §8 decision 1
+    door_width: tuple[float, float] = (0.80, 1.00)  # real interior doors; AOS 7 EVO needs >= 2*(0.24+0.10)
     extra_door_prob: float = 0.3
     door_keepout: float = 1.0
     furniture_per_room: tuple[int, int] = (2, 5)

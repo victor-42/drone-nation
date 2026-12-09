@@ -99,6 +99,26 @@ def pegasus_x500() -> AirframeParams:
         alloc_rotor_xy=((0.13, -0.22), (-0.13, 0.20), (0.13, 0.22), (-0.13, -0.20)))
 
 
+def aos7_evo() -> AirframeParams:
+    """iFlight AOS 7 EVO V1.2 (293 mm wheelbase, 7040 props, XING 2806.5 1300KV, 6S) as the DroneNation
+    indoor build (ADR 0008): + Pixhawk 6C Mini, Raspberry Pi 5, Arducam ToF, 3x VL53L5CX, TF-Luna, MTF-01.
+
+    ESTIMATES until the build is measured (ADR 0008 'measure'): take-off mass 1.0 kg (FPV BNF 652 g
+    - FPV FC/VTX + our electronics); inertia from a point-mass model (4 x 55 g motors+props at the motor
+    positions + 0.78 kg central body/battery); max static thrust ~15 N per motor for 2806.5 1300KV + 7040
+    on 6S (typical thrust-stand values 1.4-1.7 kgf) -> T/W ~6; rotor speed at full throttle ~2600 rad/s
+    (1300 KV x 22.2 V under load); yaw moment coefficient 0.012 m (7" two-blade props). Rotor positions:
+    true X with a 293 mm motor-to-motor diagonal. Footprint radius = 146.5 mm + 3.5" prop radius = 0.24 m."""
+    a = 0.293 / 2 / 2 ** 0.5                      # 0.1036 m
+    return AirframeParams(
+        name="aos7_evo", mass=1.0, inertia=(0.0030, 0.0034, 0.0058),
+        rotor_xy=((a, -a), (-a, a), (a, a), (-a, -a)), rotor_dir=(1.0, 1.0, -1.0, -1.0),
+        motor_constant=15.0 / 2600.0 ** 2, moment_constant=0.012, max_rot_velocity=2600.0,
+        motor_tau_up=0.020, motor_tau_down=0.035,
+        drag_linear=(0.05, 0.05, 0.08), drag_quadratic=(0.03, 0.03, 0.05), angular_drag=(0.0006, 0.0006, 0.0012),
+        radius=0.24)
+
+
 @dataclass
 class PX4Gains:
     """PX4 v1.14 multicopter defaults (parameter names in comments)."""
