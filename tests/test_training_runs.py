@@ -106,3 +106,14 @@ def test_train_writes_registry_layout_and_resumes(tmp_path, monkeypatch):
     blob = torch.load(logger.dir / "ckpt" / "it000004.pt", weights_only=False)
     assert blob["extra"]["stage"] == "hard_furniture" and blob["extra"]["env_rng"] is not None
     assert any(r.get("event") == "resume" for r in run.metrics())
+
+
+def test_init_from_checkpoint(tmp_path):
+    cfg = _tiny_cfg()
+    cfg.validation.every = 0
+    cfg.stages = [Stage("a", 1, {"collision_mode": "hard"})]
+    lg, _ = train(cfg, "parent", runs_root=tmp_path, log=lambda m: None)
+    cfg.init_from = str(lg.dir / "ckpt" / "final.pt")
+    lg2, _ = train(cfg, "child", runs_root=tmp_path, log=lambda m: None)
+    st = load_run(lg2.dir).status
+    assert st["state"] == "finished" and st["init_from"].endswith("final.pt")

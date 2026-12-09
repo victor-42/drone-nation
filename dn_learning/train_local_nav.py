@@ -76,6 +76,7 @@ class TrainLocalNavConfig:
     seed: int = 0
     validation: ValidationConfig = field(default_factory=ValidationConfig)
     export_onnx: bool = True
+    init_from: str = ""               # fine-tuning: policy weights from a checkpoint path or run id[:best|:latest]
 
 
 # ----------------------------------------------------------------------------- curriculum helpers
@@ -238,6 +239,14 @@ def train(cfg: TrainLocalNavConfig | None = None, name: str = "local_nav", runs_
         guard.bad = blob["extra"].get("guard_bad", 0)
         best = blob["extra"].get("best") or best
         logger.log({"event": "resume", "from_iteration": start_it}, step=start_it)
+    if blob is None and cfg.init_from:
+        from dn_learning.eval_local_nav import resolve_checkpoint
+        from dn_learning.infra import load_checkpoint
+        ck, _ = resolve_checkpoint(cfg.init_from)
+        load_checkpoint(ck, policy, schema, map_location=dev)
+        logger.log({"event": "init_from", "checkpoint": str(ck)}, step=0)
+        logger.set_status("running", init_from=str(ck))
+        log(f"[train] initialised policy from {ck}")
     validator = Validator(cfg, plan[-1]["env_cfg"]) if cfg.validation.every > 0 else None
 
     history: list[dict] = []
