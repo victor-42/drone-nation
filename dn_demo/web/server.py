@@ -144,6 +144,9 @@ def create_app(ctx: DemoContext) -> FastAPI:
             threading.Timer(0.7, g.takeoff, args=(body.get("alt"),)).start()
         elif action == "land":
             g.land()
+        elif action == "touchdown_disarm":
+            if not g.touchdown_disarm():
+                raise HTTPException(409, "not resting on the ground (z > 0.15 m or moving)")
         elif action == "rtl":
             g.rtl()
         elif action == "hold":

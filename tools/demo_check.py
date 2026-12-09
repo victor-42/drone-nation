@@ -120,6 +120,48 @@ def pick_goal(s):
     return [float(xy[0] - o[0]), float(xy[1] - o[1])]
 
 
+def free_heading(s) -> float:
+    """ENU yaw of the most open straight line from the drone (scene ground truth; the pilot can see it)."""
+    from dn_sim.scenes.indoor import IndoorSceneGenerator
+    sess = s["session"]
+    sc = IndoorSceneGenerator().generate(int(sess["seed"]), sess["split"])
+    p = np.asarray(s["gt"]["p"])
+    best, best_d = 0.0, -1.0
+    for yaw in np.linspace(-math.pi, math.pi, 72, endpoint=False):
+        d = 0.0
+        while d < 4.0:
+            q = p[:2] + (d + 0.05) * np.array([math.cos(yaw), math.sin(yaw)])
+            ij = sc.spec.world_to_cell(q[None])[0]
+            if not sc.spec.in_bounds(ij):
+                break
+            near = sc.height[max(0, ij[0] - 10):ij[0] + 11, max(0, ij[1] - 10):ij[1] + 11]   # 0.5 m margin
+            if (near > p[2] - 0.4).any():
+                break
+            d += 0.05
+        if d > best_d:
+            best, best_d = float(yaw), d
+    return best
+
+
+def clearance_by_mode(session) -> dict:
+    """Ground-truth horizontal clearance of the drone centre to anything reaching up to its altitude
+    (minus 0.15 m), per flight mode / autonomy layer. Evaluation only (uses the scene)."""
+    from scipy.ndimage import distance_transform_edt
+
+    from dn_sim.scenes.indoor import IndoorSceneGenerator
+    sc = IndoorSceneGenerator().generate(int(session["seed"]), session["split"])
+    out: dict[str, list[float]] = {}
+    for r in timeline:
+        if not r["gt"] or r["gt"][2] < 0.3:
+            continue
+        p = np.asarray(r["gt"])
+        edt = distance_transform_edt(~(sc.height > p[2] - 0.15)) * sc.spec.resolution
+        ij = sc.spec.clip(sc.spec.world_to_cell(p[None, :2]))[0]
+        key = r["mode"] if r["mode"] != "Offboard" else f"Offboard/{r['avoid']}/{r['beh']}"
+        out.setdefault(key, []).append(float(edt[ij[0], ij[1]]))
+    return {k: {"min": min(v), "n": len(v)} for k, v in out.items()}
+
+
 def main():
     steps = args.steps.split(",")
     sticks = Sticks()
@@ -136,15 +178,22 @@ def main():
         post("/api/gcs/mode", {"mode": "Position"})
         wait_for(lambda s, r: r["mode"] == "Position", 10)
         s, r0 = state()
+        target = free_heading(s)                     # like a pilot: turn towards open space, then fly
+        t_end = time.time() + 20
+        while time.time() < t_end:
+            s, r = state()
+            err = math.atan2(math.sin(target - r["yaw"]), math.cos(target - r["yaw"]))
+            if abs(err) < 0.08:
+                break
+            sticks.value = {"x": 0.0, "y": 0.0, "z": 0.5, "r": float(np.clip(-1.2 * err, -0.6, 0.6))}
+            time.sleep(0.1)
         sticks.value = {"x": 1.0, "y": 0.0, "z": 0.5, "r": 0.0}
-        time.sleep(3.5)
-        sticks.value = {"x": 0.0, "y": 0.0, "z": 0.5, "r": 1.0}
-        time.sleep(4.0)
+        time.sleep(3.0)
         sticks.value = {"x": 0.0, "y": 0.0, "z": 0.5, "r": 0.0}
         ok, r1 = wait_for(lambda s, r: r["vel"] and math.hypot(*r["vel"][:2]) < 0.15, 20)
         moved = dist(r0["pos"], r1["pos"])
         turned = abs(math.atan2(math.sin(r1["yaw"] - r0["yaw"]), math.cos(r1["yaw"] - r0["yaw"])))
-        record("manual", moved > 0.5 and turned > 0.3, moved_m=round(moved, 2), turned_rad=round(turned, 2),
+        record("manual", moved > 0.8, moved_m=round(moved, 2), turned_rad=round(turned, 2),
                z=r1["pos"][2], mode=r1["mode"])
     if "offboard" in steps:
         post("/api/autonomy", {"op": "engage"})
@@ -198,7 +247,7 @@ def main():
         wait_for(lambda s, r: r["exec"] == "mission", 15)
         s, r0 = state()
         a0 = r0["known"] or 0
-        time.sleep(60)
+        wait_for(lambda s, r: False, 75, period=0.5)          # sample the timeline while searching
         s, r1 = state()
         ev = [e["text"] for e in (s["autonomy"]["autonomy"] or {}).get("events", [])]
         record("search", (r1["known"] or 0) > a0 + 5, known_before=a0, known_after=r1["known"],
@@ -206,11 +255,18 @@ def main():
         post("/api/autonomy", {"op": "set_behaviour", "name": "hold"})
     if "land" in steps:
         post("/api/gcs/land")
-        ok, row = wait_for(lambda s, r: not r["armed"], 90)
-        record("land", ok, landed=row["landed"], z=row["pos"] and row["pos"][2])
+        ok, row = wait_for(lambda s, r: not r["armed"], 45)
+        record("land_px4_autodisarm", ok, landed=row["landed"], z=row["pos"] and row["pos"][2])
+        if not ok:              # known sim issue: PX4's land detector stays in LANDING (docs/DEMO.md)
+            ok, row = wait_for(lambda s, r: r["pos"] and r["pos"][2] < 0.15 and math.hypot(*r["vel"]) < 0.15, 30)
+            post("/api/gcs/touchdown_disarm")
+            ok, row = wait_for(lambda s, r: not r["armed"], 15)
+            record("land_touchdown_disarm", ok, landed=row["landed"], z=row["pos"] and row["pos"][2])
     sticks.stop.set()
-    gts = [r["gt"] for r in timeline if r["gt"]]
-    rep = {"results": results, "timeline": timeline, "url": URL, "n_gt": len(gts)}
+    clearance = clearance_by_mode(get("/api/state")["session"])
+    for k, v in clearance.items():
+        print(f"[demo_check] clearance {k}: min {v['min']:.2f} m over {v['n']} samples", flush=True)
+    rep = {"results": results, "timeline": timeline, "url": URL, "clearance": clearance}
     out = Path(os.environ.get("DN_RUNS_DIR", "runs")) / "demo" / "checks"
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"check_{time.strftime('%Y%m%d-%H%M%S')}.json"

@@ -236,6 +236,17 @@ class GcsLink:
         self.command(mavlink.MAV_CMD_NAV_TAKEOFF, -1, 0, 0, nan, nan, nan, alt,
                      note=f"takeoff to {alt_rel if alt_rel is not None else 'MIS_TAKEOFF_ALT'} m")
 
+    def touchdown_disarm(self, max_z: float = 0.15, max_speed: float = 0.15) -> bool:
+        """Force-disarm, but only when the telemetry shows the vehicle resting on the ground. Workaround for
+        the Pegasus X500 in SITL: contact jitter keeps PX4's land detector in LANDING, so PX4 never
+        auto-disarms after a landing (docs/DEMO.md, known issues)."""
+        p, v = self.tel.position_enu, self.tel.velocity_enu
+        if p is None or v is None or p[2] > max_z or math.hypot(*v) > max_speed:
+            self._event("touchdown disarm refused: not resting on the ground")
+            return False
+        self.disarm(force=True)
+        return True
+
     def land(self):
         self.set_mode("Land")
 
