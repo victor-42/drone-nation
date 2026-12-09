@@ -55,12 +55,13 @@ def main():
     sx, sy = scene.start_position[:2]
     yaw = float(scene.start_yaw) if hasattr(scene, "start_yaw") else 0.0
     # aim the drone view at the scene centre so the image shows the room
-    cx, cy = scene.spec.extent[0] / 2, scene.spec.extent[1] / 2
+    cx = max(b["x1"] for b in d["walls"]) / 2
+    cy = max(b["y1"] for b in d["walls"]) / 2
     yaw = math.atan2(cy - sy, cx - sx)
     cams = {
         "drone": Camera("/World/cam_drone", position=np.array([sx, sy, 1.3]), resolution=(848, 480),
                         orientation=euler_angles_to_quat(np.array([0.0, 15.0, math.degrees(yaw)]), degrees=True)),
-        "overview": Camera("/World/cam_top", position=np.array([cx, cy - 0.01, 3.0 + 1.1 * max(cx, cy)]),
+        "overview": Camera("/World/cam_top", position=np.array([cx, cy, 3.0 + 1.6 * max(cx, cy)]),
                            resolution=(1024, 1024),
                            orientation=euler_angles_to_quat(np.array([0.0, 90.0, 0.0]), degrees=True)),
     }
