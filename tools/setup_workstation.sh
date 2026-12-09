@@ -116,6 +116,7 @@ export ISAACSIM_PATH="$ISAACSIM_PATH"
 export ISAACSIM_PYTHON="$ISAACSIM_PYTHON"
 export ISAACLAB_PATH="$DN_STACK/IsaacLab"
 export PX4_ROOT="$DN_STACK/PX4-Autopilot"
+export DN_RUNS_DIR="\${DN_RUNS_DIR:-$HOME/dn_runs}"   # shared by all clones/branches (training + demo)
 EOF
   log "OK - wrote $DN_STACK/env.sh"
 }
