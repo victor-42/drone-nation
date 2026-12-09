@@ -81,7 +81,10 @@ class GcsLink:
     LINK_TIMEOUT = 3.0
 
     def __init__(self, url: str = "udpin:0.0.0.0:14550", *, conn=None, clock=time.monotonic,
-                 source_system: int = 255, source_component: int = 190):
+                 source_system: int = 255, source_component: int = 190, auto_profile: dict | None = None):
+        """auto_profile: parameters written on every (re)connect. PX4 SITL under Pegasus starts from a
+        fresh temp dir each time (no saved parameters), so this emulates parameters stored on a real
+        vehicle; every write is logged in the events."""
         self.conn = conn if conn is not None else mavutil.mavlink_connection(
             url, source_system=source_system, source_component=source_component)
         self.clock = clock
@@ -96,6 +99,7 @@ class GcsLink:
         self._last_manual = -1e9
         self._lock = threading.RLock()
         self.target_system, self.target_component = 1, 1
+        self.auto_profile = auto_profile
 
     # ------------------------------------------------------------------ receive
     def poll(self, max_msgs: int = 500):
@@ -117,11 +121,14 @@ class GcsLink:
         if t == "HEARTBEAT":
             if msg.type == mavlink.MAV_TYPE_GCS or msg.autopilot != mavlink.MAV_AUTOPILOT_PX4:
                 return
-            if not tel.connected:
-                self._event(f"connected to PX4 (system {msg.get_srcSystem()})")
+            just_connected = not tel.connected
             self.target_system = msg.get_srcSystem()
             self.target_component = msg.get_srcComponent()
             tel.connected = True
+            if just_connected:
+                self._event(f"connected to PX4 (system {msg.get_srcSystem()})")
+                if self.auto_profile:
+                    self.apply_profile(self.auto_profile)
             tel.last_heartbeat = self.clock()
             tel.armed = bool(msg.base_mode & px4_modes.MAV_MODE_FLAG_SAFETY_ARMED)
             tel.custom_mode = int(msg.custom_mode)

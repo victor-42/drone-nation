@@ -152,6 +152,7 @@ def main(argv=None):
     ap.add_argument("--camera", choices=["follow", "top", "free"], default="follow")
     ap.add_argument("--headless", action="store_true", help="no Isaac GUI (web UI only)")
     ap.add_argument("--no-sim", action="store_true", help="do not start Isaac (attach to a running one)")
+    ap.add_argument("--no-profile", action="store_true", help="do not write the indoor parameter profile on connect")
     ap.add_argument("--no-gcs", action="store_true", help="do not open the MAVLink GCS link (e.g. QGC owns 14550)")
     args = ap.parse_args(argv)
     seed, split = choose_scene(None if args.random else (3 if args.seed is None else args.seed), args.split)
@@ -166,8 +167,8 @@ def main(argv=None):
     if not args.no_gcs:
         if not udp_port_free(14550):
             sys.exit("udp 14550 is in use (QGroundControl running?). Close it or start with --no-gcs.")
-        from dn_demo.gcs_link import GcsLink
-        gcs = GcsLink()
+        from dn_demo.gcs_link import INDOOR_PROFILE, GcsLink
+        gcs = GcsLink(auto_profile=None if args.no_profile else INDOOR_PROFILE)
         threading.Thread(target=gcs.run, args=(stop,), daemon=True).start()
     autonomy = None
     try:
