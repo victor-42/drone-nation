@@ -47,6 +47,15 @@ def test_default_vehicle_is_aos7_and_x500_stays_available():
     assert pegasus_aos7().mass == aos7_evo().mass and pegasus_aos7().esc_omega_scale == aos7_evo().esc_omega_scale
 
 
+def test_phase3_x500_configs_keep_px4_default_gains():
+    from dn_core.config import load_config
+    from dn_learning.train_local_nav import TrainLocalNavConfig
+    from dn_sim.vehicle.airframe import PX4Gains
+    for name in ("local_nav_gpu.yaml", "local_nav_gpu_ft.yaml", "local_nav_gpu_ft_facevel.yaml"):
+        cfg = load_config(TrainLocalNavConfig, REPO_ROOT / "configs" / "train" / name)
+        assert cfg.env.vehicle.gains == PX4Gains() and cfg.env.vehicle.airframe.mass == 2.0, name
+
+
 def test_aos7_geometry_and_hover():
     af = aos7_evo()
     p = px4_parameters(vehicle_aos7())
