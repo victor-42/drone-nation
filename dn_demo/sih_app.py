@@ -53,7 +53,7 @@ SIH_POST_PARAMS = {
     # sih_app as MAVLink ODOMETRY, like a VIO/mocap system) for position, velocity, height and yaw.
     # Tried first and rejected on the PC: baro height (random drift, EKF believed 1.3 m at 0.75 m true),
     # GPS height (+-0.5 m noise), SIH range sensor (reads ~0 on the ground, outside its valid range).
-    "EKF2_EV_CTRL": 15,
+    "EKF2_EV_CTRL": 11,            # hpos + vpos + yaw (with EV velocity: "vertical velocity unstable")
     "EKF2_HGT_REF": 3,
     "EKF2_GPS_CTRL": 0,
     "EKF2_BARO_CTRL": 0,
