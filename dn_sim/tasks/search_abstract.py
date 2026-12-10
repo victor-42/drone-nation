@@ -6,11 +6,19 @@ there at cruise speed (standing in for local nav + PX4) while the depth camera,
 the noisy-GT detector and the world model run every `sense_dt` seconds.
 
 The planner only ever sees what a real drone would have (world-model-derived
-candidates + features). Ground truth is used for flight, sensing and scoring,
-and exposed via `privileged()` for oracles, critics and evaluation.
+candidates + features, the belief grid). Ground truth is used for flight, sensing
+and scoring, and exposed via `privileged()` / `teacher_costs()` for oracles,
+teachers, critics and evaluation.
+
+Search v2 (ADR 0012): bears are placed by `ScenePriorSpec` (placement prior), a
+`BeliefGrid` is updated from the delayed detector frames, legs can fail with the
+local-nav abort model (`NavModelConfig`), and the observation is
+`dn_core.search.observation` (obs_version 2). obs_version 1 keeps the old
+candidate-token observation for the v1 scorer.
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 from dataclasses import dataclass, field
 
@@ -31,7 +39,10 @@ from dn_core.planning.candidates import (
 from dn_core.planning.distance import DistanceField, nearest_free_cell, path_length, shortcut_path
 from dn_core.planning.envelope import FlightEnvelope
 from dn_core.raycast import line_of_sight
-from dn_sim.scenes.indoor import IndoorSceneGenerator, Scene, SceneConfig
+from dn_core.search.belief_grid import BeliefGrid, BeliefGridConfig
+from dn_core.search.observation import NavModelConfig, SearchObsBuilder, SearchV2Schema
+from dn_core.search.priors import ScenePriorSpec, room_type_from_furniture
+from dn_sim.scenes.indoor import CATALOG, IndoorSceneGenerator, Scene, SceneConfig, SceneObject
 from dn_sim.scenes.solvability import check_solvability, generate_solvable
 from dn_sim.sensors.depth import DepthCamera, DepthCameraConfig, camera_rotation
 from dn_sim.sensors.detector import DetectorConfig, NoisyGTDetector
@@ -51,7 +62,8 @@ class SearchEnvConfig:
     scene: SceneConfig = field(default_factory=SceneConfig)
     envelope: FlightEnvelope = field(default_factory=FlightEnvelope)
     depth: DepthCameraConfig = field(default_factory=lambda: DepthCameraConfig(n_az=48, n_el=18))
-    detector: DetectorConfig = field(default_factory=DetectorConfig)
+    # remote detector on first hardware: ~0.3 s from exposure to detection (ADR 0008 / 0012)
+    detector: DetectorConfig = field(default_factory=lambda: DetectorConfig(latency=0.3))
     world_model: WorldModelConfig = field(default_factory=WorldModelConfig)
     # map bounds around the start (m). Must cover the largest scene from any start (scenes <= 16 x 13 m).
     map_half_extent: float = 20.0
@@ -60,7 +72,7 @@ class SearchEnvConfig:
     candidates: CandidateConfig = field(default_factory=CandidateConfig)
     reward: SearchRewardConfig = field(default_factory=SearchRewardConfig)
     flight_resolution_factor: int = 2      # true flight map = scene res * factor
-    speed: float = 1.5                     # m/s cruise (PLAN §8 decision 3)
+    speed: float = 1.25                    # m/s cruise; local-nav eval average (NavModelConfig)
     yaw_rate_max: float = 1.5              # rad/s
     sense_dt: float = 0.25                 # s between sensor frames
     time_budget: float = 300.0             # s
@@ -76,6 +88,113 @@ class SearchEnvConfig:
     dwell_time_verify: float = 1.25        # longer look when verifying a detection
     require_solvable: bool = True
     exhausted_after: int = 6               # consecutive decisions without new information -> done
+    # --- search v2 (ADR 0012) ---
+    obs_version: int = 2
+    belief: BeliefGridConfig = field(default_factory=BeliefGridConfig)
+    placement: ScenePriorSpec = field(default_factory=ScenePriorSpec)
+    nav: NavModelConfig = field(default_factory=NavModelConfig)
+    nav_failures: bool = True              # legs abort with the local-nav failure model
+    map_size: int = 64                     # scorer map crop (cells of map_resolution)
+    map_resolution: float = 0.4
+    record_messages: bool = False          # keep the onboard sensor messages (tests: obs replay)
+    teacher_view_radius: float = 1.5       # teacher: a bear counts as reached within this path distance
+
+
+# curriculum stages (ADR 0012 §4): overrides on top of SearchEnvConfig
+STAGES: dict[str, list[str]] = {
+    "room": ["scene.size_x=[4.5, 6.5]", "scene.size_y=[4.0, 6.0]", "scene.max_rooms=1",
+             "scene.furniture_per_room=[3, 6]", "scene.num_objects=[1, 3]", "time_budget=120"],
+    "flat": [],
+    "large": ["scene.size_x=[16.0, 22.0]", "scene.size_y=[12.0, 16.0]", "scene.max_rooms=9",
+              "scene.num_objects=[4, 6]", "time_budget=480", "map_half_extent=24", "max_decisions=400"],
+}
+
+
+def stage_overrides(stage: str) -> list[str]:
+    if stage not in STAGES:
+        raise KeyError(f"unknown stage {stage!r}; known: {sorted(STAGES)}")
+    return list(STAGES[stage])
+
+
+# ----------------------------------------------------------------------------- placement prior (sim only)
+def place_objects_with_prior(scene: Scene, spec: ScenePriorSpec, rng: np.random.Generator,
+                             scene_cfg: SceneConfig) -> list[SceneObject] | None:
+    """Re-place the scene's bears with the placement prior (same count). None if it fails."""
+    n = len(scene.objects)
+    kinds_by_room: dict[int, list[str]] = {r.id: [] for r in scene.rooms}
+    for b in scene.boxes:
+        kinds_by_room.setdefault(b.room, []).append(b.kind)
+    rtype = {rid: room_type_from_furniture(k, rng, spec) for rid, k in kinds_by_room.items()}
+    rw = {rid: spec.room_weight.get(t, 1.0) for rid, t in rtype.items()}
+    supports_kind = {k.name for k in CATALOG if k.supports_objects}
+    supports = [b for b in scene.boxes if b.kind in supports_kind and b.z1 <= spec.max_support_height]
+    w_sup = np.array([spec.support_weight.get(b.kind, 0.5) * rw.get(b.room, 1.0) for b in supports])
+    w_box = np.array([rw.get(b.room, 1.0) for b in scene.boxes])
+    w_room = np.array([rw.get(r.id, 1.0) * r.area for r in scene.rooms])
+    modes = ("on_furniture", "beside_furniture", "hidden", "open_floor")
+    p = np.array([spec.p_on_furniture, spec.p_beside_furniture, spec.p_hidden, spec.p_open_floor], float)
+    p /= p.sum()
+    height, sspec = scene.height, scene.spec
+    out: list[SceneObject] = []
+
+    def solid_at(xy, z) -> bool:
+        ij = sspec.world_to_cell(np.asarray(xy, float))
+        if not sspec.in_bounds(ij):
+            return True
+        return bool(height[ij[0], ij[1]] > z)
+
+    for _ in range(n * 80):
+        if len(out) >= n:
+            break
+        size = float(rng.uniform(*scene_cfg.object_size))
+        mode = modes[int(rng.choice(4, p=p))]
+        pos, room = None, -1
+        if mode == "on_furniture" and len(supports):
+            b = supports[int(rng.choice(len(supports), p=w_sup / w_sup.sum()))]
+            if b.x1 - b.x0 < size or b.y1 - b.y0 < size:
+                continue
+            pos = np.array([rng.uniform(b.x0 + size / 2, b.x1 - size / 2),
+                            rng.uniform(b.y0 + size / 2, b.y1 - size / 2), b.z1 + size / 2])
+            room = b.room
+        elif mode in ("beside_furniture", "hidden") and len(scene.boxes):
+            b = scene.boxes[int(rng.choice(len(scene.boxes), p=w_box / w_box.sum()))]
+            for _try in range(8):
+                side = int(rng.integers(4))
+                off = size / 2 + float(rng.uniform(0.03, 0.2))
+                normal = [np.array([0, -1.0]), np.array([0, 1.0]), np.array([-1.0, 0]), np.array([1.0, 0])][side]
+                if side < 2:
+                    xy = np.array([rng.uniform(b.x0, b.x1), (b.y0 - off) if side == 0 else (b.y1 + off)])
+                else:
+                    xy = np.array([(b.x0 - off) if side == 2 else (b.x1 + off), rng.uniform(b.y0, b.y1)])
+                if mode == "hidden":
+                    # partly hidden: a wall / other furniture within hidden_max_gap behind the bear
+                    probe = [xy + normal * (size / 2 + g) for g in np.linspace(0.05, spec.hidden_max_gap, 6)]
+                    if not any(solid_at(q, 0.5) for q in probe):
+                        continue
+                pos = np.array([xy[0], xy[1], size / 2])
+                break
+            room = b.room
+        elif mode == "open_floor":
+            r = scene.rooms[int(rng.choice(len(scene.rooms), p=w_room / w_room.sum()))]
+            if r.x1 - r.x0 < 1.0 or r.y1 - r.y0 < 1.0:
+                continue
+            pos = np.array([rng.uniform(r.x0 + 0.4, r.x1 - 0.4), rng.uniform(r.y0 + 0.4, r.y1 - 0.4), size / 2])
+            room = r.id
+        if pos is None:
+            continue
+        half = size / 2
+        corners = np.array([[pos[0] + dx, pos[1] + dy] for dx in (-half, 0, half) for dy in (-half, 0, half)])
+        ij = sspec.world_to_cell(corners)
+        if not sspec.in_bounds(ij).all():
+            continue
+        if (height[ij[:, 0], ij[:, 1]] > pos[2] - half + 1e-3).any():
+            continue
+        if any(np.linalg.norm(o.position[:2] - pos[:2]) < scene_cfg.object_min_separation for o in out):
+            continue
+        if np.linalg.norm(pos[:2] - scene.start_position[:2]) < 1.0:
+            continue
+        out.append(SceneObject(len(out), scene_cfg.object_class, pos.astype(float), size, mode, room))
+    return out if len(out) == n else None
 
 
 class AbstractSearchEnv:
@@ -87,28 +206,38 @@ class AbstractSearchEnv:
         self.detector = NoisyGTDetector(c.detector)
         self.cand_gen = CandidateGenerator(c.candidates)
         self.scene: Scene = None  # type: ignore[assignment]  # set by reset()
+        self.schema = SearchV2Schema(max_candidates=c.candidates.max_candidates, map_size=c.map_size,
+                                     map_resolution=c.map_resolution, planning_map_mode=c.belief.mode,
+                                     prior_enabled=c.belief.prior.enabled)
+        self.obs_builder = SearchObsBuilder(self.schema, dataclasses.replace(c.nav, speed=c.speed), c.time_budget)
 
     # ------------------------------------------------------------------ API
     def reset(self, seed: int, scene: Scene | None = None) -> dict:
         c = self.cfg
         self.episode_seed = seed
         self.rng = np.random.default_rng(seed + 7919)
+        self.nav_rng = np.random.default_rng(seed + 104729)
         if scene is not None:
             self.scene = scene
         elif c.require_solvable:
             self.scene, _, _ = generate_solvable(self.scene_gen, seed, c.envelope)
         else:
             self.scene = self.scene_gen.generate(seed)
+        if scene is None and c.placement.enabled:
+            self._apply_placement_prior(seed)
         sc = self.scene
         # ground-truth flight map (stands in for "local nav + PX4 get you there without collision")
         f = c.flight_resolution_factor
         self.flight_spec = sc.spec.coarsen(f)
         self.flight_free = c.envelope.free_mask(max_pool(sc.height, f, fill=sc.ceiling), self.flight_spec.resolution)
+        self._teacher_fields: dict[int, DistanceField] = {}
 
         if c.map_bounds_from_scene:
             self.wm = WorldModel(sc.spec.extent, c.envelope, c.world_model)
         else:
             self.wm = WorldModel.around(sc.start_position[:2], c.map_half_extent, c.envelope, c.world_model)
+        self.bgrid = BeliefGrid(self.wm.coverage.spec, c.belief)
+        self.messages: list[tuple] = []
         self.cand_gen.reset()
         self.position = sc.start_position.copy()
         self.position[2] = c.envelope.cruise_z
@@ -119,13 +248,28 @@ class AbstractSearchEnv:
         self.found: dict[int, float] = {}
         self.false_confirms = 0
         self.duplicate_confirms = 0
+        self.nav_aborts = 0
         self.no_info_streak = 0
         self._det_queue: list[tuple] = []   # (deliver_time, cam_pos, cam_rot, detections, depth)
         self.trajectory = [self.position.copy()]
-        self.wm.occ.mark_free_disk(self.position[:2], c.envelope.inflation_radius + 0.1)
+        r_free = c.envelope.inflation_radius + 0.1
+        self.wm.occ.mark_free_disk(self.position[:2], r_free)
+        self._log(("free_disk", self.position[:2].copy(), r_free))
         # initial look-around: one full turn on the spot (a real mission would do the same after takeoff)
         self._rotate_to(self.yaw + 2 * math.pi - 1e-3, full_turn=True)
         return self._observe()
+
+    def _apply_placement_prior(self, seed: int):
+        rng = np.random.default_rng(seed + 31337)
+        original = self.scene.objects
+        for _ in range(10):
+            objs = place_objects_with_prior(self.scene, self.cfg.placement, rng, self.cfg.scene)
+            if objs is None:
+                continue
+            self.scene.objects = objs
+            if not self.cfg.require_solvable or check_solvability(self.scene, self.cfg.envelope).solvable:
+                return
+        self.scene.objects = original      # keep the generator's (solvable) placement
 
     def step(self, action: int | Goal) -> tuple[dict, float, bool, dict]:
         c = self.cfg
@@ -163,7 +307,7 @@ class AbstractSearchEnv:
             done_reason = "exhausted"
         obs = self._observe()
         info = {"event": event, "new_found": new_found, "new_seen": new_seen, "goal_kind": goal.kind,
-                "time": self.time, "done_reason": done_reason}
+                "time": self.time, "dt": self.time - t0, "new_false": new_false, "done_reason": done_reason}
         if done_reason:
             info["metrics"] = self.metrics()
         return obs, float(reward), done_reason is not None, info
@@ -178,9 +322,10 @@ class AbstractSearchEnv:
             "time_to_first": times[0] if times else None,
             "time_to_all": times[-1] if len(times) == n and n else None,
             "time": self.time, "path_length": self.path_travelled, "decisions": self.decisions,
-            "false_confirms": self.false_confirms,
+            "false_confirms": self.false_confirms, "nav_aborts": self.nav_aborts,
             "seen_fraction": self.wm.coverage.seen_fraction(),
             "known_fraction": self._known_fraction_of_scene(),
+            "placements": [o.placement for o in self.scene.objects],
             "collisions": 0,   # abstract env flies collision-free paths by construction
         }
 
@@ -234,12 +379,69 @@ class AbstractSearchEnv:
         return {"unfound_objects": unfound, "object_views": views,
                 "objects": [(o.id, o.position.copy()) for o in self.scene.objects]}
 
+    def _bear_field(self, oid: int) -> DistanceField | None:
+        """GT geodesic distance field from an object (cached per episode). Privileged."""
+        if oid not in self._teacher_fields:
+            obj = self.scene.objects[oid]
+            src = nearest_free_cell(self.flight_free, self.flight_spec.world_to_cell(obj.position[:2]), 15)
+            self._teacher_fields[oid] = (DistanceField(self.flight_free, self.flight_spec, src)
+                                         if src is not None else None)  # type: ignore[assignment]
+        return self._teacher_fields[oid]
+
+    def teacher_costs(self, cands: list[Candidate] | None = None) -> np.ndarray:
+        """PRIVILEGED teacher (ADR 0012 §4): estimated metres until an unfound bear is reached if the drone
+        goes to candidate i first = known path cost to i + GT geodesic distance from i to the nearest
+        unfound bear beyond the view radius, + a yaw term. Lower is better."""
+        cands = self.candidates if cands is None else cands
+        unfound = [o.id for o in self.scene.objects if o.id not in self.found]
+        out = np.zeros(len(cands))
+        for i, cd in enumerate(cands):
+            cell = self.flight_spec.world_to_cell(cd.position[:2])
+            best = 1e3
+            for oid in unfound:
+                f = self._bear_field(oid)
+                if f is None:
+                    continue
+                d = float(f.distance_at(cell[None])[0])
+                if not np.isfinite(d):
+                    nf = nearest_free_cell(self.flight_free, cell, 6)
+                    d = float(f.dist[nf]) if nf is not None else 1e3
+                best = min(best, max(0.0, d - self.cfg.teacher_view_radius))
+            dyaw = abs(float(angle_diff(cd.yaw, self.yaw)))
+            out[i] = cd.path_cost + best + 0.3 * dyaw
+        return out
+
+    def critic_features(self) -> np.ndarray:
+        """PRIVILEGED critic input (asymmetric PPO): GT progress state. Never for the actor."""
+        n = len(self.scene.objects)
+        unfound = [o.id for o in self.scene.objects if o.id not in self.found]
+        cell = self.flight_spec.world_to_cell(self.position[:2])
+        ds = []
+        for oid in unfound:
+            f = self._bear_field(oid)
+            d = float(f.distance_at(cell[None])[0]) if f is not None else 50.0
+            ds.append(min(50.0, d) if np.isfinite(d) else 50.0)
+        ds = sorted(ds) + [0.0] * 6
+        return np.array([len(unfound) / 6.0, n / 6.0, ds[0] / 20.0, ds[1] / 20.0, sum(ds) / 60.0,
+                         self.time / self.cfg.time_budget, len(self.found) / 6.0, self.false_confirms / 3.0],
+                        dtype=np.float32)
+
     # ------------------------------------------------------------------ internals
+    def _log(self, msg: tuple):
+        if self.cfg.record_messages:
+            self.messages.append(msg)
+
     def _observe(self) -> dict:
         cands, _ = self.cand_gen.generate(self.wm, self.position, self.yaw, self.rng)
         self.candidates: list[Candidate] = cands
-        return build_observation(cands, self.wm, self.position, self.yaw, self.time, self.cfg.time_budget,
-                                 self.cfg.candidates.max_candidates)
+        if self.cfg.obs_version == 1:
+            return build_observation(cands, self.wm, self.position, self.yaw, self.time, self.cfg.time_budget,
+                                     self.cfg.candidates.max_candidates)
+        obs = self.obs_builder.build(cands, self.wm, self.bgrid, self.position, self.yaw, self.time)
+        for cd, g, gc in zip(cands, obs["belief_gain"], obs["belief_gain_confirm"]):
+            cd.extra["belief_gain"] = float(g)
+            cd.extra["belief_gain_confirm"] = float(gc)
+        return obs
 
     def _check_index(self, idx: int) -> int:
         if not (0 <= idx < len(self.candidates)):
@@ -269,6 +471,10 @@ class AbstractSearchEnv:
         pts[0] = self.position[:2]
         pts = shortcut_path(free, spec, pts)
         total = path_length(pts)
+        # local-nav abort model: the leg fails part-way with the calibrated per-metre hazard
+        abort_at = None
+        if c.nav_failures and total > 1e-6 and self.nav_rng.random() < float(c.nav.p_fail(total)):
+            abort_at = float(self.nav_rng.uniform(0.15, 0.95)) * total
         step = c.speed * c.sense_dt
         n = max(1, int(math.ceil(total / step))) if total > 1e-6 else 0
         seg_len = np.linalg.norm(np.diff(pts, axis=0), axis=1) if len(pts) > 1 else np.zeros(0)
@@ -290,6 +496,13 @@ class AbstractSearchEnv:
             self._tick()
             if len(self.found) == len(self.scene.objects) or self.time >= c.time_budget:
                 return "terminal"
+            if abort_at is not None and s >= abort_at:
+                self.nav_aborts += 1
+                for _ in range(max(1, int(round(c.nav.recovery_s / c.sense_dt)))):
+                    if self.time >= c.time_budget:
+                        break
+                    self._tick()
+                return "nav_abort"
             if c.replan_on_new_hypothesis and len(self.wm.belief.unresolved()) > n_hyp0 and goal.kind != "verify":
                 return "new_hypothesis"
             if self.time - leg_start >= c.max_leg_time:
@@ -342,14 +555,21 @@ class AbstractSearchEnv:
         depth = self.camera.capture(sc, self.position, self.yaw, stamp=self.time, rng=self.rng,
                                     t=self.time if sc.dynamic_actors else None)
         self.wm.integrate(depth, rot_depth, [], None)
+        self._log(("depth", depth, rot_depth))
         rot_det = camera_rotation(self.yaw, c.detector.mount_pitch_deg)
         dets = self.detector.detect(sc, self.position, self.yaw, stamp=self.time, rng=self.rng)
         self._det_queue.append((self.time + c.detector.latency, self.position.copy(), rot_det, dets, depth))
         while self._det_queue and self._det_queue[0][0] <= self.time + 1e-9:
             _, pos, rot, dets_, depth_ = self._det_queue.pop(0)
             confirmed = self.wm.belief.update(dets_, pos, rot, depth_)
+            self.bgrid.update(depth_, pos, rot, dets_)
+            self._log(("det", pos, rot, dets_, depth_))
             for hid in confirmed:
                 self._score_confirmation(hid)
+            if confirmed:
+                found_pos = [self.wm.belief.hypotheses[h].position.copy() for h in confirmed]
+                self.bgrid.mark_found(found_pos)
+                self._log(("found", found_pos))
 
     def _score_confirmation(self, hid: int):
         h = self.wm.belief.hypotheses[hid]
@@ -364,27 +584,51 @@ class AbstractSearchEnv:
             self.false_confirms += 1
 
 
+def replay_onboard(env: AbstractSearchEnv):
+    """Rebuild the onboard world model + belief grid from the recorded sensor messages only (no scene).
+    Used by tests to prove the observation is computable on the drone."""
+    c = env.cfg
+    wm = WorldModel.around(env.scene.start_position[:2], c.map_half_extent, c.envelope, c.world_model) \
+        if not c.map_bounds_from_scene else WorldModel(env.scene.spec.extent, c.envelope, c.world_model)
+    bg = BeliefGrid(wm.coverage.spec, c.belief)
+    for msg in env.messages:
+        if msg[0] == "free_disk":
+            wm.occ.mark_free_disk(msg[1], msg[2])
+        elif msg[0] == "depth":
+            wm.integrate(msg[1], msg[2], [], None)
+        elif msg[0] == "det":
+            _, pos, rot, dets, depth = msg
+            wm.belief.update(dets, pos, rot, depth)
+            bg.update(depth, pos, rot, dets)
+        elif msg[0] == "found":
+            bg.mark_found(msg[1])
+    return wm, bg
+
+
 def run_episode(env: AbstractSearchEnv, planner, seed: int) -> dict:
     """Run one episode with a planner from dn_core.planning.planners. Returns the metrics dict."""
     from dn_core.planning.planners import OraclePlanner, PlannerContext
 
-    env.reset(seed)
+    obs = env.reset(seed)
     planner.reset(np.random.default_rng(seed + 1))
     done, info = False, {}
+    privileged_planner = isinstance(planner, OraclePlanner) or getattr(planner, "privileged", False)
     while not done:
         ctx = PlannerContext(env.time, env.position, env.yaw, env.candidates, env.wm,
-                             env.privileged() if isinstance(planner, OraclePlanner) else None)
+                             env.privileged() if isinstance(planner, OraclePlanner) else None,
+                             search=env.bgrid, obs=obs, env=env if privileged_planner else None)
         if isinstance(planner, OraclePlanner):
             goal = planner.goal(ctx)
             if goal is None:           # nothing reachable left for the oracle: fall back to exploring
                 goal = env._goal_of(0)
-            _, _, done, info = env.step(goal)
+            obs, _, done, info = env.step(goal)
         else:
-            _, _, done, info = env.step(planner.select(ctx))
+            obs, _, done, info = env.step(planner.select(ctx))
     m = info["metrics"]
     m["planner"] = planner.name
     m["done_reason"] = info["done_reason"]
     return m
 
 
-__all__ = ["AbstractSearchEnv", "SearchEnvConfig", "run_episode", "GLOBAL_DIM", "check_solvability"]
+__all__ = ["AbstractSearchEnv", "SearchEnvConfig", "run_episode", "GLOBAL_DIM", "check_solvability", "STAGES",
+           "stage_overrides", "place_objects_with_prior", "replay_onboard"]

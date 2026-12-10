@@ -1,0 +1,35 @@
+{
+ "scenes": 300,
+ "stage": "flat",
+ "area_m2": {
+  "unknown": 0.0,
+  "floor": 16466.719999999998,
+  "support": 3976.839999999997,
+  "near_support": 7370.279999999993,
+  "tall": 6715.880000000004,
+  "near_tall": 8620.760000000004
+ },
+ "bears": {
+  "unknown": 0.0,
+  "floor": 132.0,
+  "support": 572.0,
+  "near_support": 368.0,
+  "tall": 7.0,
+  "near_tall": 109.0
+ },
+ "density_per_m2": {
+  "unknown": 0.0,
+  "floor": 0.008016168368685447,
+  "support": 0.14383279186489786,
+  "near_support": 0.04993026045143473,
+  "tall": 0.0010423056993275634,
+  "near_tall": 0.012643896825801896
+ },
+ "mean_density_non_tall": 0.03854196328158933,
+ "placement_modes": {
+  "on_furniture": 571,
+  "hidden": 94,
+  "beside_furniture": 317,
+  "open_floor": 206
+ }
+}

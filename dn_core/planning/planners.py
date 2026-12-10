@@ -26,6 +26,9 @@ class PlannerContext:
     candidates: list[Candidate]
     world_model: object = None
     privileged: dict | None = None
+    search: object = None             # onboard BeliefGrid (search v2)
+    obs: dict | None = None           # the env's current observation (v2: map/tokens/mask/global)
+    env: object = None                # PRIVILEGED: only passed to planners with `privileged = True` (teachers)
 
 
 def goal_from_candidate(cd: Candidate, stamp: float, scan: bool = False) -> Goal:
@@ -103,6 +106,65 @@ class ClassicalPlanner(Planner):
             cost[0, k + 1] = cost[k + 1, 0] = ctx.candidates[i].path_cost
         tour = open_tour(cost, 0)
         return int(top[tour[1] - 1])
+
+
+@dataclass
+class BeliefClassicalConfig(ClassicalConfig):
+    belief_weight: float = 400.0      # coverage-cell equivalents per expected bear detection
+    confirm_weight: float = 400.0     # extra for expected detections inside the confirmation range
+
+
+class BeliefClassicalPlanner(ClassicalPlanner):
+    """Classical NBV with the v2 belief: value = coverage gain + w * expected detections under the belief
+    (+ verify bonus), cost = path + yaw. Same TSP refinement as ClassicalPlanner. Needs the v2 env
+    (candidate.extra['belief_gain'])."""
+    name = "classical_belief"
+
+    def __init__(self, cfg: BeliefClassicalConfig | None = None):
+        super().__init__(cfg or BeliefClassicalConfig())
+
+    def utilities(self, ctx: PlannerContext) -> np.ndarray:
+        c = self.cfg
+        assert isinstance(c, BeliefClassicalConfig)
+        u = np.zeros(len(ctx.candidates))
+        for i, cd in enumerate(ctx.candidates):
+            value = (cd.gain + c.belief_weight * cd.extra.get("belief_gain", 0.0)
+                     + c.confirm_weight * cd.extra.get("belief_gain_confirm", 0.0))
+            if cd.kind == "verify":
+                value += c.verify_bonus * (0.5 + cd.confidence)
+            if cd.kind == "fallback":
+                value = 1e-3
+            cost = cd.path_cost + c.yaw_cost * abs(float(angle_diff(cd.yaw, ctx.yaw))) + c.cost_offset
+            u[i] = value / cost
+        return u
+
+
+class TeacherPlanner(Planner):
+    """PRIVILEGED teacher for imitation (ADR 0012 §4): picks the candidate with the lowest
+    `env.teacher_costs()` (path to the candidate + GT geodesic distance on to the nearest unfound bear).
+    Restricted to the deployable candidate set, so the student can in principle imitate it."""
+    name = "teacher"
+    privileged = True
+
+    def select(self, ctx: PlannerContext) -> int:
+        if ctx.env is None:
+            raise RuntimeError("TeacherPlanner needs the env (privileged) in the context")
+        return int(np.argmin(ctx.env.teacher_costs(ctx.candidates)))
+
+
+class ScorerPlanner(Planner):
+    """Deployable learned planner: `score_fn(obs) -> logits (K,)` over the v2 observation (torch model or
+    ONNX runtime); argmax over the valid candidates."""
+
+    def __init__(self, score_fn, name: str = "learned"):
+        self.score_fn = score_fn
+        self.name = name
+
+    def select(self, ctx: PlannerContext) -> int:
+        if ctx.obs is None or "map" not in ctx.obs:
+            raise RuntimeError("ScorerPlanner needs the v2 observation in the context")
+        logits = np.asarray(self.score_fn(ctx.obs), dtype=np.float64)[:len(ctx.candidates)]
+        return int(np.argmax(logits))
 
 
 class OraclePlanner(Planner):
