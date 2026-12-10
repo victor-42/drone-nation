@@ -113,6 +113,11 @@ def main():
         af = {"iris": pegasus_iris, "pegasus_x500": pegasus_x500, "x500": AirframeParams}[args.airframe]()
         vc = VehicleConfig(airframe=af, gains=PX4Gains())
     vc.randomization.enabled = False
+    if args.delay is None and args.tier2:
+        # Tier 2 (pegasus_sysid) sends setpoints over MAVLink in lock-step: ~0 transport delay, the same
+        # Tier-1 setting tools/sysid_compare uses (--delay 0.0). The 0.04 s ROS 2 default would add 40 ms.
+        args.delay = 0.0
+        print("[isaac_vehicle_check] --tier2 given: setpoint delay 0 (MAVLink SITL)", flush=True)
     if args.delay is not None:
         vc.command_delay_s = args.delay
     cfg = DNQuadEnvCfg()
