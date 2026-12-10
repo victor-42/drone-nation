@@ -35,11 +35,32 @@ app = SimulationApp({"headless": args.headless, "width": 1600, "height": 900})
 import numpy as np  # noqa: E402
 import omni.timeline  # noqa: E402
 
+from dn_core.planning.envelope import FlightEnvelope  # noqa: E402
 from dn_demo.session import GT_PORTS, SIM_CMD_PORT, gt_packet, write_session  # noqa: E402
 from dn_sim.scenes.indoor import IndoorSceneGenerator  # noqa: E402
+from dn_sim.tasks.local_nav import LocalNavConfig  # noqa: E402
 from dn_sim.tier2.pegasus_world import make_world, vehicle_state  # noqa: E402
 
 STOP = {"flag": False}
+BODY_HALF_HEIGHT = LocalNavConfig().body_half_height
+CRASH_FALL_S = 2.5          # keep rendering the destroyed airframe fall/tumble this long before ending the session
+
+
+def make_collision_check(scene):
+    """Tier-1 collision rule (ground truth height map, same as tools/tier2_local_nav_worker.py): hits
+    anything within the robot radius that is higher than the body bottom."""
+    env = FlightEnvelope()
+    res = scene.spec.resolution
+    rc = int(math.ceil(env.robot_radius / res))
+    offs = np.array([(i, j) for i in range(-rc, rc + 1) for j in range(-rc, rc + 1)
+                     if (i * res) ** 2 + (j * res) ** 2 <= env.robot_radius ** 2])
+
+    def collides(p) -> bool:
+        ij = scene.spec.world_to_cell(np.asarray(p[:2])[None])[0]
+        cells = scene.spec.clip(ij[None] + offs)
+        return bool(scene.height[cells[:, 0], cells[:, 1]].max() > p[2] - BODY_HALF_HEIGHT)
+
+    return collides
 
 
 def _stop(*_):
@@ -106,6 +127,8 @@ def main():
     world, vehicle = make_world(scene, args.vehicle, vehicle_id=args.instance)
     world.reset()
     dt = world.get_physics_dt()
+    collides = make_collision_check(scene)
+    crash_t = None
     cam = ViewCam(scene, args.camera)
     out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     cmd = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -141,6 +164,16 @@ def main():
                   flush=True)
             last_log, last_log_t = w, t
         st = vehicle_state(vehicle, t)
+        if crash_t is None and info["ready"] and st.position[2] > 0.4 and collides(st.position):
+            crash_t = t
+            if hasattr(vehicle, "crashed"):
+                vehicle.crashed = True       # cut rotor thrust: the airframe is destroyed, not bounced off
+            info.update(crashed=True, crash_pos=[float(v) for v in st.position])
+            write_session(info)
+            print(f"[sim_app] crash: hit the scene at {info['crash_pos']} (t={t:.1f} s) - ending the session",
+                  flush=True)
+        elif crash_t is not None and t - crash_t > CRASH_FALL_S:
+            STOP["flag"] = True
         if not info["ready"] and t >= 3.0:          # resting on the floor: this is the PX4 local origin
             info.update(ready=True, spawn=[float(v) for v in st.position], start_yaw=float(st.yaw),
                         ready_wall=time.time())

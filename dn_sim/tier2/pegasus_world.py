@@ -65,17 +65,39 @@ DEFAULT_VEHICLE = "aos7"
 class ParamMultirotor(Multirotor):
     """Pegasus' Iris articulation re-parameterised from a PegasusVehicleSpec: body mass/inertia overwritten
     (set_vehicle_mass), rotor thrusts (with motor lag) applied on the body at the spec's rotor positions, yaw
-    moment and drag computed here (the Iris rotor links only stay as visuals)."""
+    moment and drag computed here (the Iris rotor links only stay as visuals).
+
+    `crashed` (set by the caller, e.g. on a wall/prop strike detected from ground truth) permanently cuts
+    rotor thrust and torque: the airframe is destroyed and just falls/tumbles under gravity and contacts
+    from then on, instead of continuing to fly (or being pushed back out of the wall every step, which looks
+    like a bounce)."""
 
     def __init__(self, *a, spec: PegasusVehicleSpec, **kw):
         self.spec = spec
         self._f = np.zeros(len(spec.rotor_xy))
+        self.crashed = False
         super().__init__(*a, **kw)
+
+    def handle_propeller_visual(self, rotor_number, force: float, articulation):
+        """Spin the rotor joint at the angular velocity the commanded thrust actually implies (omega =
+        sqrt(force / k), clamped to omega_max), instead of Pegasus' fixed 5/100 rad/s placeholder - which is
+        far below a real prop's few-thousand-RPM range and reads as "way too slow" in rendered video."""
+        sp = self.spec
+        omega = min((force / sp.k) ** 0.5, sp.omega_max) if force > 0.0 else 0.0
+        joint = self.get_dc_interface().find_articulation_dof(articulation, "joint" + str(rotor_number))
+        self.get_dc_interface().set_dof_velocity(joint, omega * self._thrusters.rot_dir[rotor_number])
 
     def update(self, dt: float):
         import carb
         sp = self.spec
         articulation = self.get_dc_interface().get_articulation(self._stage_prefix)
+        if self.crashed:
+            self._f[:] = 0.0
+            for i in range(len(sp.rotor_xy)):
+                self.handle_propeller_visual(i, 0.0, articulation)
+            for backend in self._backends:
+                backend.update(dt)
+            return
         ref = self._backends[0].input_reference() if len(self._backends) != 0 else [0.0] * 4
         self._thrusters.set_input_reference(ref)
         forces_z, _, _ = self._thrusters.update(self._state, dt)       # k * clamp(omega)^2
