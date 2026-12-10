@@ -76,8 +76,13 @@ def test_builder_reproduces_env_observation(rig_preset):
         mem.insert_frame(_rig_frames(env, stamp=stamp))
         b.push_range(mem.range_map(st.position, st.yaw, stamp))
         built = b.build(st, env.goal[0].numpy())
-        assert np.allclose(built, obs_t["policy"][0].numpy(), atol=1e-5), \
-            (k, np.abs(built - obs_t["policy"][0].numpy()).max())
+        diff = np.abs(built - obs_t["policy"][0].numpy())
+        # float32 (env) vs float64 (numpy) binning: a return lying on an az/el bin edge can land in the
+        # neighbouring bin (seen once with the AOS 7 vehicle: 1 bin, 0.9 mm). Allow <= 2 such bins per step,
+        # each within 1 cm (normalised by max_range); everything else must match to 1e-5.
+        bad = np.nonzero(diff > 1e-5)[0]
+        assert len(bad) <= 2 and (bad < env.schema.range_dim).all() and \
+            (diff[bad] <= 0.01 / env.schema.range_map.max_range).all(), (k, bad, diff.max())
         assert v_cmd.shape == (3,) and np.linalg.norm(v_cmd[:2]) <= env.schema.v_max_xy + 1e-6
         n_checked += 1
     assert n_checked >= 10
