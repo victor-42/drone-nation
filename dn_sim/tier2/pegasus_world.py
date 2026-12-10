@@ -62,6 +62,10 @@ VEHICLES = {"x500": lambda: PegasusVehicleSpec(pegasus_x500(), "dn_x500"),
 DEFAULT_VEHICLE = "aos7"
 
 
+VISUAL_OMEGA_FRACTION = 0.25     # cap the rotor-visual spin at this fraction of omega_max; see
+                                 # ParamMultirotor.handle_propeller_visual
+
+
 class ParamMultirotor(Multirotor):
     """Pegasus' Iris articulation re-parameterised from a PegasusVehicleSpec: body mass/inertia overwritten
     (set_vehicle_mass), rotor thrusts (with motor lag) applied on the body at the spec's rotor positions, yaw
@@ -79,11 +83,18 @@ class ParamMultirotor(Multirotor):
         super().__init__(*a, **kw)
 
     def handle_propeller_visual(self, rotor_number, force: float, articulation):
-        """Spin the rotor joint at the angular velocity the commanded thrust actually implies (omega =
-        sqrt(force / k), clamped to omega_max), instead of Pegasus' fixed 5/100 rad/s placeholder - which is
-        far below a real prop's few-thousand-RPM range and reads as "way too slow" in rendered video."""
+        """Spin the rotor joint at an angular velocity that scales with the commanded thrust (omega =
+        sqrt(force / k)), instead of Pegasus' fixed 5/100 rad/s placeholder - which was far below a real
+        prop's few-thousand-RPM range and read as "way too slow" in rendered video.
+
+        Capped well below the physical omega_max (VISUAL_OMEGA_FRACTION): `set_dof_velocity` drives this
+        through the articulation's real physics joint (it is a PhysX rigid body, not a pure render-only
+        transform), and the full ~1000-2600 rad/s rotor speed fed into it destabilised flight (one motor's
+        joint visibly lagging, PX4 fighting to hold attitude) - the joint's own (tiny but nonzero) mass/
+        inertia couples back into the airframe at that speed. A quarter of omega_max is still a few hundred
+        rad/s - clearly spinning, nowhere near the old placeholder - without perturbing the rigid body."""
         sp = self.spec
-        omega = min((force / sp.k) ** 0.5, sp.omega_max) if force > 0.0 else 0.0
+        omega = min((force / sp.k) ** 0.5, VISUAL_OMEGA_FRACTION * sp.omega_max) if force > 0.0 else 0.0
         joint = self.get_dc_interface().find_articulation_dof(articulation, "joint" + str(rotor_number))
         self.get_dc_interface().set_dof_velocity(joint, omega * self._thrusters.rot_dir[rotor_number])
 
@@ -119,8 +130,12 @@ class ParamMultirotor(Multirotor):
             backend.update(dt)
 
 
-ROTOR_LINK_MASS = 1e-3          # kg: Iris rotor links are visual only (thrust is applied on the body)
-ROTOR_LINK_INERTIA = 1e-7       # kg m^2 (diagonal)
+ROTOR_LINK_MASS = 1e-4          # kg: Iris rotor links are visual only (thrust is applied on the body).
+                                 # Lowered another 10x from the original 1e-3: at the realistic spin
+                                 # speed handle_propeller_visual now drives through the joint (see
+                                 # VISUAL_OMEGA_FRACTION), even this "visual only" link's own mass/inertia
+                                 # measurably coupled back into the airframe through the articulation.
+ROTOR_LINK_INERTIA = 1e-9       # kg m^2 (diagonal); same reason, lowered another 100x from 1e-7
 
 
 def set_vehicle_mass(vehicle: Multirotor, spec: PegasusVehicleSpec) -> dict:
