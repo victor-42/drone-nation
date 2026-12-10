@@ -37,7 +37,7 @@ from dn_learning.infra import SchemaMismatch, load_checkpoint
 from dn_learning.models import LocalNavActorCritic
 from dn_sim.scenes.indoor import SceneConfig
 from dn_sim.tasks.local_nav import LocalNavConfig, LocalNavEnv
-from dn_sim.vehicle.airframe import VehicleConfig, pegasus_x500
+from dn_sim.vehicle.airframe import VehicleConfig, aos7_gains, pegasus_aos7
 
 EPISODE_KEYS = ("success", "collision", "timeout", "return", "length_s", "min_clearance", "path_m", "avg_speed",
                 "ctg0")
@@ -266,11 +266,12 @@ def test_conditions() -> list[EvalCondition]:
 
 
 def default_eval_env() -> LocalNavConfig:
-    """Target task: the Tier-2 vehicle (Pegasus X500 + PX4 airframe 22001_dn_x500, nominal parameters, no
-    randomisation) with the PX4-like controller, furnished rooms, hard collisions."""
+    """Target task: the Tier-2 vehicle (Pegasus AOS 7 EVO + PX4 airframe 22002_dn_aos7, ADR 0009, nominal
+    parameters, no randomisation) with the PX4-like controller, furnished rooms, hard collisions. (Phase-3
+    results were evaluated on the X500: VehicleConfig(airframe=pegasus_x500(), gains=PX4Gains()).)"""
     return LocalNavConfig(num_envs=256, split="test", n_scenes=32, vehicle_model="px4_like", collision_mode="hard",
                           scene=SceneConfig(num_dynamic_actors=(0, 2)),
-                          vehicle=VehicleConfig(airframe=pegasus_x500()))
+                          vehicle=VehicleConfig(airframe=pegasus_aos7(), gains=aos7_gains()))
 
 
 @dataclass

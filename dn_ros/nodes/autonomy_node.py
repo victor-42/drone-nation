@@ -44,9 +44,11 @@ class AutonomyNode(Node):
         super().__init__("dn_autonomy")
         self.declare_parameter("avoidance", "vfh")
         self.declare_parameter("cruise_z", 1.3)
+        self.declare_parameter("fmu_prefix", "/fmu")     # PX4 SITL instance i > 0: /px4_i/fmu
+        fmu = str(self.get_parameter("fmu_prefix").value).rstrip("/")
         self.core = AutonomyCore(AutonomyConfig(cruise_z=float(self.get_parameter("cruise_z").value)))
         fast, slow = MutuallyExclusiveCallbackGroup(), MutuallyExclusiveCallbackGroup()
-        self.create_subscription(VehicleOdometry, "/fmu/out/vehicle_odometry", self._on_odom, PX4_SUB_QOS,
+        self.create_subscription(VehicleOdometry, f"{fmu}/out/vehicle_odometry", self._on_odom, PX4_SUB_QOS,
                                  callback_group=fast)
         self.create_subscription(PointCloud2, "/dn/sensor/depth", self._on_depth, 5, callback_group=fast)
         self.create_subscription(String, "/dn/autonomy/command", self._on_command, 10, callback_group=slow)

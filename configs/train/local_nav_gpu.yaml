@@ -12,12 +12,54 @@ env:
     # Tier-2 vehicle (Pegasus X500 + PX4 22001_dn_x500: ESC map, PX4's CA geometry/KM), with the Gazebo
     # x500 motor lag and placeholder drag as the *nominal* point; the randomisation ranges below include
     # Pegasus' values (no drag, ~1 ms motor lag).
+    # Fully explicit X500 (Gazebo x500 + Tier-2 ESC map / PX4 CA geometry) + PX4 v1.14 default gains: configs
+    # are merged over the VehicleConfig defaults, which are the AOS 7 EVO since ADR 0009.
     airframe:
       name: x500_tier2_dr
+      mass: 2.0
+      inertia: [0.02167, 0.02167, 0.04]
+      rotor_xy: [[0.174, -0.174], [-0.174, 0.174], [0.174, 0.174], [-0.174, -0.174]]
+      rotor_dir: [1.0, 1.0, -1.0, -1.0]
+      motor_constant: 8.54858e-06
+      moment_constant: 0.016
+      max_rot_velocity: 1000.0
+      motor_tau_up: 0.0125
+      motor_tau_down: 0.025
+      thrust_model_factor: 0.0
+      drag_linear: [0.1, 0.1, 0.15]
+      drag_quadratic: [0.05, 0.05, 0.08]
+      angular_drag: [0.002, 0.002, 0.005]
+      radius: 0.38
       esc_omega_scale: 850.0
       esc_omega_offset: 150.0
       alloc_moment_constant: 0.05
-      alloc_rotor_xy: [[0.13, -0.22], [-0.13, 0.20], [0.13, 0.22], [-0.13, -0.20]]
+      alloc_rotor_xy: [[0.13, -0.22], [-0.13, 0.2], [0.13, 0.22], [-0.13, -0.2]]
+    gains:
+      vel_xy_p: 1.8
+      vel_xy_i: 0.4
+      vel_xy_d: 0.2
+      vel_z_p: 4.0
+      vel_z_i: 2.0
+      vel_z_d: 0.0
+      tilt_max_deg: 45.0
+      thr_min: 0.08
+      thr_max: 1.0
+      vel_xy_max: 12.0
+      vel_z_max_up: 3.0
+      vel_z_max_down: 1.5
+      att_roll_p: 6.5
+      att_pitch_p: 6.5
+      att_yaw_p: 2.8
+      yaw_weight: 0.4
+      rate_max_rp_deg: 220.0
+      rate_max_yaw_deg: 200.0
+      rate_rp_p: 0.15
+      rate_rp_i: 0.2
+      rate_rp_d: 0.003
+      rate_yaw_p: 0.2
+      rate_yaw_i: 0.1
+      rate_yaw_d: 0.0
+      rate_i_lim: 0.3
     randomization:
       enabled: true
       mass_scale: [0.85, 1.15]
