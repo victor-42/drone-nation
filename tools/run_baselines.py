@@ -132,6 +132,8 @@ def main(argv=None):
     ap.add_argument("--stage", default=None, help="curriculum stage preset: room | flat | large")
     ap.add_argument("--gate", default=None, help="learned planner name to check against the phase-5 gate")
     ap.add_argument("--out", default=None, help="write per-episode rows + summary as JSON")
+    ap.add_argument("--merge", nargs="+", default=None,
+                    help="instead of running: merge the rows of earlier --out reports (same stage/split/seeds)")
     ap.add_argument("overrides", nargs="*", help="dotted config overrides, e.g. time_budget=200")
     args = ap.parse_args(argv)
     from dn_sim.tasks.search_abstract import SearchEnvConfig, stage_overrides
@@ -140,7 +142,12 @@ def main(argv=None):
     seeds = seeds_for_split(args.split, args.episodes, start=args.seed_start)
     jobs = [(p, s, args.config, overrides) for s in seeds for p in args.planners]
     t0 = time.time()
-    if args.workers <= 1:
+    if args.merge:
+        reports = [json.loads(Path(m).read_text()) for m in args.merge]
+        seed_set = set(seeds)
+        rows = [r for rep in reports for r in rep["rows"] if r["seed"] in seed_set]
+        args.planners = sorted({r["planner"] for r in rows})
+    elif args.workers <= 1:
         rows = [_worker(j) for j in jobs]
     else:
         import multiprocessing as mp

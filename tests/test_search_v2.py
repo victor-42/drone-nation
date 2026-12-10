@@ -240,6 +240,26 @@ def test_ppo_targets_semi_mdp():
     assert adv[0] == pytest.approx(ret[0])                     # value 0 -> advantage == return
 
 
+def test_run_baselines_merge_and_report(tmp_path):
+    import json
+
+    from dn_sim.scenes.indoor import seeds_for_split
+    from tools.run_baselines import main
+    from tools.search_v2_report import report
+    seeds = seeds_for_split("test", 3)
+
+    def row(p, s, t):
+        return {"planner": p, "seed": s, "time_to_all": t, "time_to_first": 5.0, "found_fraction": 1.0,
+                "false_confirms": 0, "path_length": 10.0, "done_reason": "all_found", "wall_s": 1.0}
+    a, b, out = tmp_path / "a.json", tmp_path / "b.json", tmp_path / "m.json"
+    a.write_text(json.dumps({"rows": [row("classical", s, 100.0 + i) for i, s in enumerate(seeds)]}))
+    b.write_text(json.dumps({"rows": [row("learned", s, 50.0 + i) for i, s in enumerate(seeds)]}))
+    main(["--merge", str(a), str(b), "--split", "test", "--episodes", "3", "--gate", "learned", "--out", str(out)])
+    d = json.loads(out.read_text())
+    assert d["gate"]["episodes"] == 3 and d["gate"]["median_reduction"][0] == pytest.approx(1 - 51 / 101)
+    assert "learned - classical" in d["paired"] and "Gate" in report(str(out))
+
+
 def test_search_gate_statistics():
     from dn_core.search.evaluation import paired_median_reduction, search_gate
     rng = np.random.default_rng(0)
