@@ -92,10 +92,11 @@ class AutonomyConfig:
     wm_period: float = 0.1            # integrate depth into the world model at <= 10 Hz
     min_map_z: float = 0.4            # m above the take-off spot
     max_state_age: float = 0.3
-    yaw_slow_angle: float = 1.2       # slow down while the camera turns more than this towards travel
+    yaw_slow_angle: float = 0.8       # slow down while the camera turns more than this towards travel
+                                      # (the depth camera looks ahead ~+-43 deg: do not fly into unseen space)
     plan_margin: float = 4.0          # global path: search window = start/goal bounding box + this (m)
-    path_comfort: float = 0.35        # global path: prefer this much more than the inflation radius ...
-    path_comfort_cost: float = 3.0    # ... a cell at the inflation boundary costs (1 + this) x its length
+    path_comfort: float = 0.45        # global path: prefer this much more than the inflation radius ...
+    path_comfort_cost: float = 4.0    # ... a cell at the inflation boundary costs (1 + this) x its length
     task: str = "local_nav"
 
 
@@ -446,11 +447,14 @@ class AutonomyCore:
             goal = None if self.goal is None else self.goal.copy()
         if goal is None:
             return
-        path = self._global_path(free, spec, pos[:2], goal[:2], clearance=clearance_map(occupied, spec.resolution))
+        clearance = clearance_map(occupied, spec.resolution)
+        path = self._global_path(free, spec, pos[:2], goal[:2], clearance=clearance)
         with self.lock:
             if self.goal is not None and np.allclose(self.goal, goal):
                 self.path = path
-            self._plan_free = (free, spec)
+            # the sub-goal's line of sight is checked against the comfortable free space (see _global_path)
+            comfy = free & (clearance >= self.env.inflation_radius + self.cfg.path_comfort)
+            self._plan_free = (comfy, spec)
             self.last_plan_ms = 1000 * (time.perf_counter() - t0)
 
     def _global_path(self, free: np.ndarray, spec, start_xy, goal_xy,
