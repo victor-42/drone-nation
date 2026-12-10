@@ -186,7 +186,7 @@ def paired(a: dict, b: dict, mask: np.ndarray | None = None) -> dict:
     return {k: paired_difference_ci(a[k][m], b[k][m]) for k in ("success", "collision", "timeout")}
 
 
-NARROW_WIDTH = 0.9        # m: a route whose widest option is narrower than this needs a door / furniture gap
+NARROW_WIDTH = 1.0        # m: a route whose widest option is narrower than this needs a door or furniture gap
 
 
 def episode_tags(env: LocalNavEnv, plan: dict, step: float = 0.05) -> dict[str, np.ndarray]:
@@ -194,7 +194,7 @@ def episode_tags(env: LocalNavEnv, plan: dict, step: float = 0.05) -> dict[str, 
     door     - start and goal lie in different rooms, the route must pass a door (0.8-1.0 m wide);
     width_m  - widest passage width of the best route = 2 x (max over paths of the min clearance along the
                path), from connectivity of {clearance >= t} for t on a `step` grid (lower bound, grid-quantised);
-    narrow   - width_m < NARROW_WIDTH (the route needs a door or a 0.7-0.9 m furniture gap)."""
+    narrow   - width_m < NARROW_WIDTH (the route needs a 0.8-1.0 m door or a 0.7-0.9 m furniture gap)."""
     from scipy.ndimage import label
     n = plan["n"]
     door = np.zeros(n, dtype=bool)
