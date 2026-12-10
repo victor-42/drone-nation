@@ -22,7 +22,8 @@ if [ "$want_bridge" = 1 ]; then
     echo "zenoh-bridge-ros2dds $ZV already in $BIN"
   else
     tmp="$(mktemp -d)"
-    url="https://github.com/eclipse-zenoh/zenoh-plugin-ros2dds/releases/download/$ZV/zenoh-plugin-ros2dds-$ZV-x86_64-unknown-linux-gnu-standalone.zip"
+    # musl build: the gnu build needs glibc >= 2.38, Ubuntu 22.04 has 2.35
+    url="https://github.com/eclipse-zenoh/zenoh-plugin-ros2dds/releases/download/$ZV/zenoh-plugin-ros2dds-$ZV-${DN_ZENOH_TARGET:-x86_64-unknown-linux-musl}-standalone.zip"
     echo "downloading $url"
     curl -fsSL -o "$tmp/bridge.zip" "$url"
     python3 -m zipfile -e "$tmp/bridge.zip" "$tmp/x"
