@@ -267,9 +267,13 @@ def main():
         record("land_px4_autodisarm", ok, landed=row["landed"], z=row["pos"] and row["pos"][2])
         if not ok:              # known sim issue: PX4's land detector stays in LANDING (docs/DEMO.md)
             ok, row = wait_for(lambda s, r: r["pos"] and r["pos"][2] < 0.15 and math.hypot(*r["vel"]) < 0.15, 30)
-            post("/api/gcs/touchdown_disarm")
+            try:
+                post("/api/gcs/touchdown_disarm")
+            except urllib.error.HTTPError as err:   # 409 = not resting on the ground: record, do not crash
+                print(f"[demo_check] touchdown_disarm refused: {err}", flush=True)
             ok, row = wait_for(lambda s, r: not r["armed"], 15)
-            record("land_touchdown_disarm", ok, landed=row["landed"], z=row["pos"] and row["pos"][2])
+            record("land_touchdown_disarm", ok, landed=row["landed"], z=row["pos"] and row["pos"][2],
+                   vel=row["vel"], mode=row["mode"])
     sticks.stop.set()
     clearance = clearance_by_mode(get("/api/state")["session"])
     for k, v in clearance.items():
