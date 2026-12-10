@@ -172,7 +172,13 @@ def main():
     if "takeoff" in steps:
         post("/api/gcs/mode", {"mode": "Position"})
         time.sleep(1)
-        post("/api/gcs/arm_takeoff", {"alt": 1.3})
+        # PX4 answers TEMPORARILY_REJECTED until its estimator is ready (late on a slow sim): retry like a pilot
+        t_arm = time.time() + 60 * args.timeout_scale
+        while True:
+            post("/api/gcs/arm_takeoff", {"alt": 1.3})
+            armed, row = wait_for(lambda s, r: r["armed"], 8)
+            if armed or time.time() > t_arm:
+                break
         ok, row = wait_for(lambda s, r: r["armed"] and r["pos"] and r["pos"][2] > 1.1, 90)
         time.sleep(3)
         record("takeoff", ok, z=row["pos"] and row["pos"][2], mode=row["mode"])
