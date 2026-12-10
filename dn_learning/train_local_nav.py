@@ -192,8 +192,11 @@ def _latest_resumable(run_dir: Path) -> Path | None:
     return cks[-1] if cks else None
 
 
-# run-time-only settings that may be changed when resuming (same task, curriculum and model)
-RESUME_SAFE_OVERRIDES = ("env.cuda_graph", "env.compile_sensing", "checkpoint_every", "validation.every")
+# settings that may be changed when resuming (prefixes). Run-time only (graph / compile / bookkeeping), plus the
+# vehicle randomisation ranges - the latter changes the task from the resume point on and is logged in
+# resume_overrides.txt so it can be reported.
+RESUME_SAFE_OVERRIDES = ("env.cuda_graph", "env.compile_sensing", "checkpoint_every", "validation.every",
+                         "env.vehicle.randomization.")
 
 
 def train(cfg: TrainLocalNavConfig | None = None, name: str = "local_nav", runs_root=None,
@@ -205,7 +208,8 @@ def train(cfg: TrainLocalNavConfig | None = None, name: str = "local_nav", runs_
         cfg = from_dict(TrainLocalNavConfig, load_yaml(run_dir / "config.yaml"))
         if resume_overrides:
             # e.g. env.cuda_graph=false after a GPU fault: only settings that do not change the task / curriculum
-            bad = [o for o in resume_overrides if o.split("=", 1)[0] not in RESUME_SAFE_OVERRIDES]
+            bad = [o for o in resume_overrides
+                   if not o.split("=", 1)[0].startswith(RESUME_SAFE_OVERRIDES)]
             if bad:
                 raise ValueError(f"resume override(s) {bad} not allowed (allowed: {RESUME_SAFE_OVERRIDES})")
             cfg = from_dict(TrainLocalNavConfig, apply_overrides(to_dict(cfg), list(resume_overrides)))

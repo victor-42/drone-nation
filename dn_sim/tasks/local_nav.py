@@ -507,10 +507,13 @@ class LocalNavEnv:
         pos_before = self.vehicle.pos.clone()
         self.vehicle.step(v_w, yaw_sp, yaw_rate, c.control_dt)
         self.t += c.control_dt
+        diverged = self._guard_vehicle_state(pos_before)
 
         pos = self.vehicle.pos
         self.ep_stats["path"] += (pos - pos_before).norm(dim=1)
         coll, penetration, out_of_bounds = self._collision(pos)
+        coll = coll | diverged
+        out_of_bounds = out_of_bounds | diverged
         clear = self._lookup(self.clear2d, self.scene_idx, pos[:, :2], 0.0) - c.envelope.robot_radius
         apos, _, arad, _, aon = self.actor_state(self.t)
         actor_d = torch.where(aon, (apos - pos[:, None, :2]).norm(dim=-1) - arad,
@@ -566,6 +569,28 @@ class LocalNavEnv:
             self._reset(ids)
             self._sense(ids, fresh=True)
         return self._obs(), reward, done, extras
+
+    def _guard_vehicle_state(self, pos_before: torch.Tensor) -> torch.Tensor:
+        """Envs whose vehicle state became non-finite or ran away (|v| > 20 m/s, |omega| > 100 rad/s: a
+        numerically diverged randomised airframe) end the episode as a crash. Their state is replaced by a
+        finite hover state at the previous position before sensing, so no NaN reaches the (unchecked, compiled)
+        sensing kernels - a NaN index there was an illegal memory access (Xid 13) in phase3-aos7. No host sync."""
+        v = self.vehicle
+        ok = torch.isfinite(v.pos).all(1) & torch.isfinite(v.vel).all(1) & (v.vel.norm(dim=1) < 20.0)
+        if hasattr(v, "omega"):
+            ok = ok & torch.isfinite(v.omega).all(1) & (v.omega.norm(dim=1) < 100.0)
+        if hasattr(v, "quat"):
+            ok = ok & torch.isfinite(v.quat).all(1)
+        bad = ~ok
+        v.pos.copy_(torch.where(bad[:, None], pos_before, v.pos))
+        v.vel.copy_(torch.where(bad[:, None], torch.zeros_like(v.vel), v.vel))
+        if hasattr(v, "omega"):
+            v.omega.copy_(torch.where(bad[:, None], torch.zeros_like(v.omega), v.omega))
+        if hasattr(v, "quat"):
+            q0 = torch.zeros_like(v.quat)
+            q0[:, 0] = 1.0
+            v.quat.copy_(torch.where(bad[:, None], q0, v.quat))
+        return bad
 
     def _yaw_command(self, v_cmd_w: torch.Tensor | None = None):
         """Yaw setpoint / rate per yaw mode: 0 face goal, 1 fixed, 2 spin (rate), 3 face the commanded
@@ -710,8 +735,9 @@ class LocalNavEnv:
             y = ox * Rk[:, None, 0, 1] + oy * Rk[:, None, 1, 1] + oz * Rk[:, None, 2, 1]
             z = ox * Rk[:, None, 0, 2] + oy * Rk[:, None, 1, 2] + oz * Rk[:, None, 2, 2]
             ha, hv = math.radians(s.hfov_deg) / 2, math.radians(s.vfov_deg) / 2
-            fa = torch.floor((ha - torch.atan2(y, x)) * (s.n_az / (2 * ha)))
-            fe = torch.floor((hv - torch.atan2(z, torch.sqrt(x * x + y * y))) * (s.n_el / (2 * hv)))
+            fa = torch.nan_to_num(torch.floor((ha - torch.atan2(y, x)) * (s.n_az / (2 * ha))), nan=-1.0)
+            fe = torch.nan_to_num(torch.floor((hv - torch.atan2(z, torch.sqrt(x * x + y * y))) * (s.n_el / (2 * hv))),
+                                  nan=-1.0)
             inside = (x > 0) & (fa >= 0) & (fa < s.n_az) & (fe >= 0) & (fe < s.n_el)
             ray = (self.sensor_start[k] + fe.clamp(0, s.n_el - 1) * s.n_az + fa.clamp(0, s.n_az - 1)).long()
             see = see | (inside & (torch.gather(ray_d, 1, ray) > torch.sqrt(x * x + y * y + z * z) + tol))

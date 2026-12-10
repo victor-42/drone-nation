@@ -15,11 +15,14 @@ env:
   device: cuda
   vehicle_model: reduced
   vehicle:
+    # DR ranges = the ones the AOS 7 tune was verified on (ADR 0009 gain robustness, 64 randomised vehicles).
+    # A wider set (mass 0.8-1.25, inertia 0.7-1.3, motor lag 0.5-1.5) produced PX4-like runaways (one of 512
+    # vehicles climbed at 17 m/s under random setpoints) and was dropped at iteration 400 (ADR 0016).
     randomization:
       enabled: true
-      mass_scale: [0.8, 1.25]
-      inertia_scale: [0.7, 1.3]
-      motor_tau_scale: [0.5, 1.5]
+      mass_scale: [0.85, 1.15]
+      inertia_scale: [0.8, 1.2]
+      motor_tau_scale: [0.7, 1.3]
       hover_thrust_error: [-0.05, 0.05]
       command_delay_s: [0.02, 0.08]
       drag_scale: [0.5, 2.0]
