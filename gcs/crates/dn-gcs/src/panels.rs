@@ -75,10 +75,42 @@ fn stick_widget(ui: &mut Ui, x: f32, y: f32, label: &str, active: bool) {
 }
 
 // ============================================================================ pilot (left)
+/// Navball (attitude sphere) at the top of the pilot panel: attitude from MAVLink ATTITUDE,
+/// prograde from LOCAL_POSITION_NED velocity, goal marker from the autonomy status (if fresh).
+fn attitude_ball(ui: &mut Ui, sn: &Snap) {
+    use dn_gcs_core::navball;
+    let v = &sn.v;
+    let pos = v.position_enu.map(|p| p.map(|x| x as f64)).or_else(|| {
+        sn.autonomy
+            .as_ref()
+            .and_then(|a| a.position.as_ref())
+            .filter(|p| p.len() >= 3)
+            .map(|p| [p[0], p[1], p[2]])
+    });
+    let goal = match (pos, sn.autonomy.as_ref().and_then(|a| a.goal.as_ref())) {
+        (Some(p), Some(g)) => navball::goal_direction_enu(p, g),
+        _ => None,
+    };
+    let data = crate::navball::NavballData {
+        attitude: v.attitude(),
+        prograde: v
+            .velocity_enu
+            .and_then(|w| navball::prograde_from_enu_velocity(w.map(|x| x as f64))),
+        goal,
+        stale: v.attitude_t.is_some() && !v.connected,
+    };
+    ui.vertical_centered(|ui| {
+        let size = ui.available_width().clamp(150.0, 240.0);
+        crate::navball::navball(ui, size, &data);
+        crate::navball::readout(ui, &data);
+    });
+}
+
 pub fn pilot(ui: &mut Ui, sn: &Snap, st: &mut UiState, input: &mut Input, act: &mut Vec<Action>) {
     let v = &sn.v;
     let enabled = !sn.replay;
     section(ui, "Pilot", "MAVLink → PX4 (no ROS)");
+    attitude_ball(ui, sn);
     ui.add_enabled_ui(enabled, |ui| {
         ui.horizontal_wrapped(|ui| {
             if ui.button(RichText::new("Arm").color(style::WARN)).clicked() {

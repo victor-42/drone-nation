@@ -4,6 +4,7 @@
 mod app;
 mod input;
 mod map_view;
+mod navball;
 mod panels;
 mod sound;
 mod style;
