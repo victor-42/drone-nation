@@ -104,11 +104,16 @@ def bear_camera(scene, o):
 
 
 def best_bear_yaw(scene, p0):
-    bears = [np.asarray(o.position, dtype=float) for o in scene.objects]
+    """Yaw from p0 that sees most bears 1-8 m away, and a pitch that puts them in the image."""
+    bears = [np.asarray(o.position, dtype=float) for o in scene.objects
+             if np.linalg.norm(np.asarray(o.position[:2]) - p0[:2]) >= 1.0]
     yaws = np.linspace(-math.pi, math.pi, 72, endpoint=False)
     scores = [_in_view(scene, p0, y, bears, max_dist=8.0) for y in yaws]
     k = int(np.argmax(scores))
-    return float(yaws[k]), int(scores[k])
+    seen = [b for b in bears if _in_view(scene, p0, float(yaws[k]), [b], max_dist=8.0)]
+    dep = [math.degrees(math.atan2(p0[2] - b[2], np.linalg.norm(b[:2] - p0[:2]))) for b in seen]
+    pitch = float(np.clip(np.mean(dep), 15.0, 35.0)) if dep else 15.0
+    return float(yaws[k]), int(scores[k]), pitch
 
 
 def main() -> int:
@@ -154,13 +159,16 @@ def main() -> int:
         poses[f"bear_{o.id}"] = (c[0], c[1], c[2], 69.0)
     p0 = np.array([*takeoff_position(scene), CAM_Z])
     poses["drone_start"] = (p0, float(scene.start_yaw), 0.0, HFOV)
-    yb, nb = best_bear_yaw(scene, p0)
-    print(f"[render_bears] drone_best yaw {math.degrees(yb):.0f} deg sees {nb} bears (height-field LOS)", flush=True)
-    poses["drone_best"] = (p0, yb, 10.0, HFOV)
+    yb, nb, pb = best_bear_yaw(scene, p0)
+    print(f"[render_bears] drone_best yaw {math.degrees(yb):.0f} deg pitch {pb:.0f} sees {nb} bears 1-8 m away "
+          f"(height-field LOS)", flush=True)
+    poses["drone_best"] = (p0, yb, pb, HFOV)
     x0, y0, x1, y1 = scene.spec.extent
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-    # top view needs to be below nothing: the scene has no ceiling prim, so a camera above sees inside
-    poses["overview"] = (np.array([cx, cy, 3.0 + 1.6 * max(x1 - x0, y1 - y0) / 2]), 0.0, 90.0, 60.0)
+    # top view (the scene has no ceiling prim): fit the larger extent into the smaller (vertical) FOV
+    vfov = 2 * math.atan(math.tan(math.radians(60.0) / 2) * args.height / args.width)
+    z_top = 1.1 * max(x1 - x0, y1 - y0) / 2 / math.tan(vfov / 2) + 2.5
+    poses["overview"] = (np.array([cx, cy, z_top]), 0.0, 90.0, 60.0)
 
     cams = {}
     for name, (pos, yaw, pitch, _fov) in poses.items():
