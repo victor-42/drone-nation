@@ -1,0 +1,136 @@
+"""GPU-free simulator backend of the demo: PX4 SITL v1.14 with its built-in SIH physics (sihsim_quadx)
+instead of Isaac Sim + Pegasus. Same contract as dn_demo.sim_app: writes the session file once the vehicle
+rests on the ground and streams ground truth (scene frame, ENU/FLU) to the GT ports, so the simulated
+depth node, the autonomy nodes, the web dashboard and the desktop GCS work unchanged.
+
+Limits (documented in docs/GCS.md): no rendering, no collisions with the generated scene (SIH only knows
+the ground plane), quadrotor dynamics of PX4's SIH model, not the X500. Use it for GCS/link/autonomy-UI
+work when the GPU is busy or unavailable; flight-physics questions need the Isaac backend.
+
+    python -m dn_demo.sih_app --seed 3 --instance 2        # usually: dn_demo.launch --sim sih --instance 2
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from dn_demo.session import GT_PORTS, demo_dir, gt_packet, write_session
+
+# NED <-> ENU (swap x/y, negate z) and FRD <-> FLU (negate y/z); both are their own inverse
+NED_ENU = np.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])
+FRD_FLU = np.diag([1.0, -1.0, -1.0])
+EARTH_R = 6378137.0
+
+
+def ned_to_enu_state(q_ned_wxyz, v_ned) -> tuple[np.ndarray, np.ndarray]:
+    """PX4 attitude (body FRD in NED, quaternion w,x,y,z) and NED velocity -> (quat w,x,y,z of body FLU in
+    ENU, ENU velocity)."""
+    w, x, y, z = q_ned_wxyz
+    r = NED_ENU @ Rotation.from_quat([x, y, z, w]).as_matrix() @ FRD_FLU
+    qx, qy, qz, qw = Rotation.from_matrix(r).as_quat()
+    return np.array([qw, qx, qy, qz]), NED_ENU @ np.asarray(v_ned, dtype=float)
+
+
+def geo_to_local_enu(lat, lon, alt, lat0, lon0, alt0) -> np.ndarray:
+    """Flat-earth offset (m, ENU) of (lat, lon, alt) from the home point; fine for a few hundred metres."""
+    north = math.radians(lat - lat0) * EARTH_R
+    east = math.radians(lon - lon0) * EARTH_R * math.cos(math.radians(lat0))
+    return np.array([east, north, alt - alt0])
+
+
+def px4_command(instance: int, workdir: Path) -> tuple[list[str], dict]:
+    root = Path(os.environ.get("PX4_ROOT", Path.home() / "dn_stack" / "PX4-Autopilot"))
+    build = root / "build" / "px4_sitl_default"
+    cmd = [str(build / "bin" / "px4"), str(build / "etc"), "-s", "etc/init.d-posix/rcS", "-i", str(instance),
+           "-w", str(workdir), "-d"]
+    env = dict(os.environ)
+    env.update(PX4_SIM_MODEL="sihsim_quadx", PX4_SYS_AUTOSTART="10040", PX4_SIMULATOR="sihsim",
+               PX4_UXRCE_DDS_PORT=str(8888 + instance))
+    return cmd, env
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--seed", type=int, default=3)
+    ap.add_argument("--split", default=None)
+    ap.add_argument("--instance", type=int, default=0, help="PX4 SITL instance (ports 18570+i, 8888+i)")
+    args = ap.parse_args(argv)
+
+    from pymavlink import mavutil
+
+    from dn_sim.scenes.indoor import IndoorSceneGenerator
+    from dn_sim.scenes.spawn import takeoff_position
+
+    scene = IndoorSceneGenerator().generate(args.seed, args.split)
+    spawn_xy = takeoff_position(scene)
+    session = f"{scene.seed}-{scene.split}-{int(time.time())}"
+    info = {"session": session, "seed": scene.seed, "split": scene.split, "vehicle": "sih_quadx",
+            "backend": "sih", "instance": args.instance, "pid": os.getpid(), "started": time.time(),
+            "ready": False}
+    write_session(info)
+
+    workdir = Path(tempfile.mkdtemp(prefix=f"sih{args.instance}_", dir=demo_dir()))
+    cmd, env = px4_command(args.instance, workdir)
+    log = open(workdir / "px4.log", "w")
+    px4 = subprocess.Popen(cmd, env=env, cwd=str(workdir), stdout=log, stderr=subprocess.STDOUT,
+                           stdin=subprocess.DEVNULL)
+    stop = {"flag": False}
+
+    def _stop(*_):
+        stop["flag"] = True
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    # SIH streams the TRUE state as HIL_STATE_QUATERNION to udp 19410+i (px4-rc.mavlink)
+    gt_in = mavutil.mavlink_connection(f"udpin:127.0.0.1:{19410 + args.instance}", source_system=250)
+    out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    print(f"[sih_app] scene seed={scene.seed} split={scene.split} instance={args.instance} spawn_xy="
+          f"{spawn_xy.tolist()} px4 log={workdir / 'px4.log'}", flush=True)
+    home = None
+    t0 = time.time()
+    try:
+        while not stop["flag"]:
+            if px4.poll() is not None:
+                print(f"[sih_app] PX4 exited with {px4.returncode}, see {workdir / 'px4.log'}", flush=True)
+                return 1
+            m = gt_in.recv_match(type="HIL_STATE_QUATERNION", blocking=True, timeout=0.5)
+            if m is None:
+                continue
+            lat, lon, alt = m.lat * 1e-7, m.lon * 1e-7, m.alt * 1e-3
+            if home is None:
+                home = (lat, lon, alt)
+            p = geo_to_local_enu(lat, lon, alt, *home)
+            q, v = ned_to_enu_state(m.attitude_quaternion, (m.vx * 0.01, m.vy * 0.01, m.vz * 0.01))
+            pos = np.array([spawn_xy[0] + p[0], spawn_xy[1] + p[1], max(0.0, p[2])])
+            t = time.time() - t0
+            if not info["ready"] and t >= 3.0:
+                yaw = math.atan2(2 * (q[0] * q[3] + q[1] * q[2]), 1 - 2 * (q[2] ** 2 + q[3] ** 2))
+                info.update(ready=True, spawn=[float(spawn_xy[0]), float(spawn_xy[1]), 0.0], start_yaw=yaw,
+                            ready_wall=time.time())
+                write_session(info)
+                print(f"[sih_app] ready: spawn={info['spawn']} after {t:.1f} s wall", flush=True)
+            pkt = gt_packet(t, pos, q, v, session)
+            for port in GT_PORTS:
+                out.sendto(pkt, ("127.0.0.1", port))
+    finally:
+        px4.terminate()
+        try:
+            px4.wait(5)
+        except subprocess.TimeoutExpired:
+            px4.kill()
+        print("[sih_app] stopped", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

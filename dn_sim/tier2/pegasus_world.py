@@ -29,6 +29,7 @@ from scipy.spatial.transform import Rotation
 from dn_core.config import REPO_ROOT
 from dn_core.interfaces import StateEstimate
 from dn_sim.scenes.export import build_usd_stage, scene_to_dict
+from dn_sim.scenes.spawn import takeoff_position  # noqa: F401  (moved; re-exported for old imports)
 
 # X500 = PX4 Gazebo x500 model.sdf (see dn_sim.vehicle.airframe.pegasus_x500); FLU rotor positions in the
 # PX4 motor order, ESC map omega = 150 + 850 u like SIM_GZ_EC_MIN/MAX of airframe 4001_gz_x500.
@@ -87,22 +88,6 @@ def scene_usd(scene, out_dir: str | Path | None = None) -> Path:
     if not path.exists():
         build_usd_stage(scene_to_dict(scene), path)
     return path
-
-
-def takeoff_position(scene, radius: float = 0.5) -> np.ndarray:
-    """Nearest floor spot to the scene start with nothing (not even low furniture) within `radius`.
-    Scene starts are chosen for cruise height and can be above a low box; spawning a vehicle inside a
-    collider makes PhysX push it out violently and PX4's EKF rejects the IMU."""
-    from scipy.ndimage import distance_transform_edt
-    occupied = scene.height > 0.02
-    clear = distance_transform_edt(~occupied) * scene.spec.resolution
-    ok = clear >= radius
-    ij = np.argwhere(ok)
-    if len(ij) == 0:
-        raise RuntimeError("no free take-off spot in the scene")
-    xy = scene.spec.cell_to_world(ij)
-    k = int(np.argmin(np.linalg.norm(xy - scene.start_position[:2], axis=1)))
-    return xy[k]
 
 
 def make_world(scene=None, vehicle: str = "x500", *, px4_dir: str | None = None, vehicle_id: int = 0,

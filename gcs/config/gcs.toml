@@ -20,6 +20,13 @@ zenoh = ["tcp/127.0.0.1:7447"]
 simctl = "http://127.0.0.1:8080"
 params_on_connect = "indoor"
 
+[profiles.sih]
+description = "GPU-free sim: PX4 SIH instance 2 (tools/demo.sh --sim sih --instance 2 ...), see docs/GCS.md"
+mavlink = "udpout:127.0.0.1:18572"
+zenoh = ["tcp/127.0.0.1:7447"]
+simctl = "http://127.0.0.1:8080"
+params_on_connect = "indoor"
+
 [profiles.real]
 description = "Real drone (future): telemetry over WiFi/radio, autonomy over WiFi"
 # e.g. a WiFi MAVLink bridge sending to the GCS on 14550, or a radio: "serial:/dev/ttyUSB0:57600"

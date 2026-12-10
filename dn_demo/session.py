@@ -14,11 +14,26 @@ import random
 import time
 from pathlib import Path
 
-GT_PORTS = (14660, 14661)          # sim -> sim sensor node, sim -> web app
+
+def gt_ports() -> tuple[int, int]:
+    """(sim -> sim sensor node, sim -> web app); $DN_GT_PORTS="a,b" for a second demo instance."""
+    env = os.environ.get("DN_GT_PORTS", "")
+    if env:
+        a, b = (int(v) for v in env.split(",")[:2])
+        return a, b
+    return 14660, 14661
+
+
+GT_PORTS = gt_ports()               # evaluated at import: child processes inherit the launcher's env
 SIM_CMD_PORT = 14662                # web app -> sim (viewport camera mode)
 
 
 def demo_dir() -> Path:
+    """$DN_DEMO_DIR, else $DN_RUNS_DIR/demo (session file + process logs)."""
+    if os.environ.get("DN_DEMO_DIR"):
+        d = Path(os.environ["DN_DEMO_DIR"]).expanduser()
+        d.mkdir(parents=True, exist_ok=True)
+        return d
     from dn_learning.registry import runs_root
     d = runs_root() / "demo"
     d.mkdir(parents=True, exist_ok=True)

@@ -61,6 +61,11 @@ class PX4BridgeNode(Node):
         # seconds and PX4 rejects offboard ("Switching to OFFBOARD is currently not available").
         self.declare_parameter("stamp_on_receipt", True)
         self.stamp_on_receipt = bool(self.get_parameter("stamp_on_receipt").value)
+        # PX4 SITL instance i > 0 namespaces its XRCE topics (/px4_i/fmu/...); dn_demo.launch --instance
+        self.declare_parameter("fmu_prefix", "/fmu")
+        fmu = str(self.get_parameter("fmu_prefix").value).rstrip("/")
+        self.declare_parameter("target_system", 1)           # MAV_SYS_ID of SITL instance i = i + 1
+        self.target_system = int(self.get_parameter("target_system").value)
         self.exec = MissionExecutive(ExecConfig())
         self.position = None
         self.yaw = None
@@ -71,15 +76,15 @@ class PX4BridgeNode(Node):
         self.sp: VelocitySetpoint | None = None
         self.yaw_sp: float | None = None
         self.n_odom = 0
-        self.create_subscription(VehicleOdometry, "/fmu/out/vehicle_odometry", self._on_odom, PX4_SUB_QOS)
-        self.create_subscription(VehicleStatus, "/fmu/out/vehicle_status", self._on_status, PX4_SUB_QOS)
+        self.create_subscription(VehicleOdometry, f"{fmu}/out/vehicle_odometry", self._on_odom, PX4_SUB_QOS)
+        self.create_subscription(VehicleStatus, f"{fmu}/out/vehicle_status", self._on_status, PX4_SUB_QOS)
         self.create_subscription(TwistStamped, "/dn/velocity_setpoint", self._on_sp, 10)
         self.create_subscription(Float64, "/dn/yaw_setpoint", self._on_yaw_sp, 10)
         self.create_subscription(Bool, "/dn/start", self._on_start, 10)
         self.create_subscription(String, "/dn/autonomy/command", self._on_command, 10)
-        self.pub_mode = self.create_publisher(OffboardControlMode, "/fmu/in/offboard_control_mode", PX4_QOS)
-        self.pub_traj = self.create_publisher(TrajectorySetpoint, "/fmu/in/trajectory_setpoint", PX4_QOS)
-        self.pub_cmd = self.create_publisher(VehicleCommand, "/fmu/in/vehicle_command", PX4_QOS)
+        self.pub_mode = self.create_publisher(OffboardControlMode, f"{fmu}/in/offboard_control_mode", PX4_QOS)
+        self.pub_traj = self.create_publisher(TrajectorySetpoint, f"{fmu}/in/trajectory_setpoint", PX4_QOS)
+        self.pub_cmd = self.create_publisher(VehicleCommand, f"{fmu}/in/vehicle_command", PX4_QOS)
         self.pub_status = self.create_publisher(String, "/dn/executive/status", 10)
         self.create_timer(0.02, self._tick)
         self.create_timer(0.2, self._publish_status)
@@ -191,7 +196,7 @@ class PX4BridgeNode(Node):
         msg.timestamp = ts_us
         msg.command = command
         msg.param1, msg.param2 = float(p1), float(p2)
-        msg.target_system, msg.target_component = 1, 1
+        msg.target_system, msg.target_component = self.target_system, 1
         msg.source_system, msg.source_component = 1, 1
         msg.from_external = True
         self.pub_cmd.publish(msg)
