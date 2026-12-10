@@ -55,8 +55,9 @@ impl Deframer {
                     }
                     let len = self.buf[1] as usize;
                     let signed = self.buf[2] & 0x01 != 0;
-                    let id =
-                        self.buf[7] as u32 | (self.buf[8] as u32) << 8 | (self.buf[9] as u32) << 16;
+                    let id = (self.buf[7] as u32)
+                        | ((self.buf[8] as u32) << 8)
+                        | ((self.buf[9] as u32) << 16);
                     (
                         12 + len + if signed { 13 } else { 0 },
                         id,
