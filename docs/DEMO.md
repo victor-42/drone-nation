@@ -132,7 +132,11 @@ Not verified / missing:
 - [ ] Web GCS from Victor's laptop specifically (only another tailnet host was used). The web GCS has no
       authentication: bind it to 127.0.0.1 (default) or a trusted network only.
 - [ ] Rendered depth / RGB camera of the drone (depth is the Tier-1 ray-cast model at the true pose); no
-      object detector in the demo (bears are not "found" by the autonomy).
+      object detector in the demo (bears are not "found" by the autonomy: `/dn/autonomy/objects` is always
+      empty). The bears are in the Isaac stage (`/World/DNScene/Objects/teddy_bear_NN`, brown sphere
+      placeholders with semantic label `teddy_bear`, no collider; scene USD v3); check a scene with
+      `python -m tools.bear_check --seed 3` (pxr only) or `$ISAACSIM_PYTHON -m tools.bear_check --seed 3 --kit`.
+      The v3 placeholders have not been looked at in the Isaac viewport yet.
 - [ ] Learned search scorer (only the classical planner is wired).
 
 Known issues:
