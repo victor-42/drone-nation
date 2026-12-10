@@ -19,7 +19,10 @@ from dn_core.planning.shield import ShieldConfig, shield_velocity
 
 @dataclass
 class VFHConfig:
-    clearance: float = 1.5          # a sector is blocked if any bin in it is closer than this
+    # a sector is blocked if any bin in it is closer than this. Kept at 1.5 m on purpose: on the AOS 7 rig +
+    # 0.8-1.0 m doors, 0.6-0.8 m was worse on the same 256 test episodes (door routes -0.07..-0.14 success,
+    # paired), see ADR 0010 "VFH+ clearance"; the shield, not VFH, has to squeeze through doors.
+    clearance: float = 1.5
     widen: int = 1                  # also block +- this many neighbouring sectors (robot width)
     speed: float = 1.5
     slow_dist: float = 1.0          # slow down within this distance of the goal

@@ -1,6 +1,6 @@
 # Status of the v1 draft
 
-*Last updated 2026-12-09. Branch `phase3` (phase-3 section below; the rest as on `main`).*
+*Last updated 2026-12-10 (branch `hw-sensors`: section "Sensor rig"). Phase-3 numbers below were measured with the old camera and are kept for reference.*
 
 ## What exists and is verified (CPU, no Isaac / ROS / PX4)
 
@@ -166,6 +166,45 @@ PX4 (+0.133 [0.033, 0.244] per scene vs. the bare policy).
 evaluation (`tools/tier2_eval_local_nav.py` + `tools/tier2_local_nav_worker.py`).
 Throughput (4096 envs, `profile_*.json`): reduced 48.4k, px4_like 41.7k env-steps/s (23.9k without the
 CUDA graph); env init 15-17 s.
+
+## Sensor rig (ADR 0010, branch `hw-sensors`, 2026-12-10)
+
+All range sensing now comes from the AOS 7 rig (front Arducam ToF + left/right/back VL53L5CX, policy;
+up TF-Luna / down MTF-01 exposed as `aux_ranges`, not in the policy). LocalNavSchema v2 (old local-nav
+checkpoints are refused - **the phase-3 policy must be retrained**). Old camera = `rig_preset=x500_d435`.
+Detection stays the emulated noisy-GT detector, latency 0.3 s (assumed remote inference). Result files:
+`docs/results/hw_sensors/` (code commit eb21ac1, before = 3d56753).
+
+- **Throughput** (RTX 3090, 4096 envs, median of 3): reduced 44.6k -> **109k** env-steps/s, px4_like
+  38.2k -> **74.8k** (sensing `torch.compile`d; eager rig 16.1k); peak VRAM 1.4 GB. Phase-0 gate 10k: passed.
+- **Scene gate** (`tools/scene_gate --n 1000`, doors 0.8-1.0 m, furniture gaps 0.7-0.9 m, radius 0.24 m):
+  **1000/1000 solvable**; 981 on the first draw, 17 on the 2nd, 2 on the 3rd; the 21 rejected draws: 11
+  "objects never confirmable", 10 "objects never visible" (none for narrow passages); 6.4 s on 8 workers.
+  Rendered scene seeds 0 and 7 (`scene_0.png`, `scene_7.png`; classical planner finds 4/4 bears in 56 s / 132 s).
+- **Abstract search baselines** (val, 20 episodes, same seeds as the table above, `val20_rig.json`):
+  oracle 1.000 / T_all 24 s [22, 27]; classical found 0.988 [0.96, 1.00], all 0.95 [0.85, 1.00], T_all
+  121 s [91, 156], T_first 21.7 s [16.3, 27.0]; random found 0.963 [0.93, 1.00], all 0.85 [0.70, 1.00],
+  T_all 173 s [144, 205]. Paired vs the v5 numbers above: classical T_all -39 s [-86, +10] (not resolved),
+  random T_all -46 s [-81, -10], random found +0.07 [+0.03, +0.11] (scenes changed too: furniture gaps,
+  doors - pairing by seed only). Rig vs camera ablation on the new code (`sensing=camera`, latency 0.1):
+  classical T_all -16 s [-63, +34], not resolved. Classical - random with the rig: T_all -53 s [-84, -22].
+- **Local-nav baselines** (test split, 32 scenes, 256 planned episodes per condition, sysID'd **X500
+  PX4-like model** - the AOS 7 gains are on `hw-vehicle`, not merged; AOS 7 envelope, hard collisions):
+  - static, yaw to goal: VFH+ **0.836** [0.785, 0.879], straight+shield 0.781 [0.730, 0.832]
+  - dynamic, yaw to goal: VFH+ 0.742 [0.688, 0.793], straight+shield 0.680 [0.621, 0.734]
+  - static, yaw mix: VFH+ 0.832 [0.785, 0.875], straight+shield 0.773 [0.723, 0.824]
+  - dynamic, yaw mix: VFH+ 0.734 [0.680, 0.789], straight+shield 0.684 [0.625, 0.738]
+  - rig - old camera (same episodes), VFH+: +0.062 [0.020, 0.105], +0.043 [0.000, 0.086], +0.086
+    [0.047, 0.125], +0.074 [0.031, 0.117]; on door routes +0.16..+0.24.
+  - (phase-3 table, old camera/scenes: VFH+ 0.789 / 0.668 / 0.773 / 0.656 - not paired, different scenes.)
+  - **Doors dominate the failures**: 81/256 episodes cross a door; VFH+ 0.47-0.52 success there (failures
+    ~0.45 collisions), routes without a passage < 1.0 m: 0.99 (static). The retrained policy must be
+    judged on door routes (`subsets` in the eval report).
+  - **VFH+ clearance sweep** (manager's hypothesis that 1.5 m is too conservative): 0.8 / 0.7 / 0.6 m are
+    worse or equal on all, door and narrow routes (e.g. 0.6 m door routes -0.123 [-0.235, 0.000] static,
+    -0.136 [-0.247, -0.012] dynamic) -> **default kept at 1.5 m** (ADR 0010).
+- Tools: `eval_local_nav --vfh_variants`, per-episode `door` / `width_m` / `narrow` tags + subset reports,
+  `tools/compare_baselines.py`, `tools/analyze_hw_sensors_eval.py`.
 
 ## Demo stack
 

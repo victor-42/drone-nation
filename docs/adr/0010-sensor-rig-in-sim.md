@@ -73,8 +73,36 @@ elevation band). Old checkpoints / ONNX exports are refused by fingerprint; poli
 old edge-inclusive grid, so not bit-identical to v1). `SearchEnvConfig.sensing = "camera"` does the same
 for the abstract search env.
 
-## Throughput (RTX 3090, 4096 envs, `tools/profile_local_nav.py`, GPU shared with another agent's job)
-See docs/STATUS.md ("Sensor rig (ADR 0010)"). The rig casts 384 policy rays (+2 aux) instead of 128 and
-keeps 3x the memory points; eagerly that cost 3.5x throughput, so the full-batch ray cast, see-through
-clearing and binning are `torch.compile`d on CUDA (`LocalNavConfig.compile_sensing`, eager on CPU and for
-partial resets; a CUDA test checks compiled == eager). The vehicle CUDA graph is unchanged.
+## Throughput (RTX 3090, 4096 envs, `tools/profile_local_nav.py --steps 100`)
+The rig casts 384 policy rays (+2 aux) instead of 128 and keeps 3x the memory points; eagerly that costs
+throughput, so the full-batch ray cast, see-through clearing and binning are `torch.compile`d on CUDA
+(`LocalNavConfig.compile_sensing`, eager on CPU and for partial resets; a CUDA test checks compiled ==
+eager). The vehicle CUDA graph is unchanged. Median of 3 interleaved repeats, GPU otherwise idle
+(2026-12-10, `docs/results/hw_sensors/profile/`), before = commit 3d56753 (old camera, eager sensing):
+
+- reduced vehicle: before 44.6k env-steps/s (44.4k / 44.6k / 56.3k) -> rig **109k** (105k / 109k / 148k)
+- px4_like vehicle: before 38.2k (38.2k / 38.2k / 40.6k) -> rig **74.8k** (74.4k / 74.8k / 88.4k)
+- px4_like, rig, `compile_sensing=false` (eager): 16.1k (1 run) - the compile is what pays for the rig
+- px4_like, `rig_preset=x500_d435` ablation in the new code: 146k (1 run)
+- peak VRAM 1.36 GB (eager 4.3 GB); env init 3.5-3.8 s incl. compile (before 1.3-1.6 s).
+
+## Results with the rig (details: docs/STATUS.md "Sensor rig (ADR 0010)")
+Vehicle model in all local-nav evaluations: the **sysID'd Tier-2 X500** (`pegasus_x500` airframe + PX4-like
+controller, nominal, hard collisions) with the AOS 7 envelope (robot radius 0.24 m, shield d_safe 0.32 m).
+The AOS 7 PX4-like gains live on branch `hw-vehicle` (not merged); re-run when they land.
+- Same 256 planned test episodes per condition, rig vs. old-camera ablation: VFH+ +0.04..+0.09 success
+  (paired CIs above 0 in all 4 conditions), on door routes +0.16..+0.24. The side/back VL53L5CX matter.
+- Door routes are the failure mode: 81/256 test episodes cross a door; VFH+ succeeds on 0.47-0.52 of them
+  (failures are collisions, ~0.45), on routes without a passage < 1.0 m on 0.99 (static).
+
+## VFH+ clearance (decision: keep 1.5 m)
+Hypothesis (manager agent): `VFHConfig.clearance = 1.5` m (+ widen 1) blocks 0.8-1.0 m doors for a 0.24 m
+drone. Measured on the same episodes (`--vfh_variants 0.8:1 0.7:1 0.6:1 0.6:0`): every retuned variant is
+**worse or equal**, never better - static_face all routes 0.7 m: -0.035 [-0.074, +0.008], door routes
+-0.099 [-0.210, +0.025]; 0.6 m: -0.043 [-0.082, -0.004] (all), door -0.123 [-0.235, 0.000]; dynamic_face
+0.6 m door -0.136 [-0.247, -0.012]. Likely reason (not isolated by an experiment): VFH only picks the
+heading; the CBF shield (d_safe 0.32 m) does the
+close-range work. With a large clearance VFH lines up with the door from further away (the door sector is the
+only unblocked one when it faces the opening); with a small one it heads for the door edge and the PX4-like
+lag (tau ~0.55 s) carries it into the frame. Default stays 1.5 m; the sweep is reproducible with
+`dn_learning.eval_local_nav --vfh_variants`.
