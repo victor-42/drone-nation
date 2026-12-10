@@ -18,6 +18,7 @@ pub mod config;
 pub mod health;
 pub mod map;
 pub mod mav;
+pub mod navball;
 pub mod px4;
 pub mod record;
 pub mod ros;
