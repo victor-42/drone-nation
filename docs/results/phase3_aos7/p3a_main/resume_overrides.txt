@@ -1,0 +1,3 @@
+2026-12-10T15:07:19 env.cuda_graph=false
+2026-12-10T15:22:41 env.cuda_graph=true env.vehicle.randomization.mass_scale=[0.85,1.15] env.vehicle.randomization.inertia_scale=[0.8,1.2] env.vehicle.randomization.motor_tau_scale=[0.7,1.3]
+2026-12-10T15:45:38 checkpoint_every=25 env.vehicle.randomization.mass_scale=[0.85,1.15] env.vehicle.randomization.inertia_scale=[0.8,1.2] env.vehicle.randomization.motor_tau_scale=[0.7,1.3]

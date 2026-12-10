@@ -1,0 +1,27 @@
+{
+ "state": "finished",
+ "updated": "2026-12-10T16:48:03",
+ "stage": "doors_dynamic",
+ "stage_index": 5,
+ "iteration": 1220,
+ "total_iterations": 1220,
+ "last": {
+  "ep/success": 0.8263244032859802,
+  "ep/collision": 0.1305297613143921,
+  "fps": 85093.52354786478
+ },
+ "best": {
+  "checkpoint": "ckpt/best.pt",
+  "metric": "val/success",
+  "value": 0.9375,
+  "iteration": 1200,
+  "stage": "doors_dynamic",
+  "eval": "eval/val_it001200.json",
+  "onnx": "exports/best.onnx"
+ },
+ "reason": "RuntimeError('CUDA error: unspecified launch failure\\nCUDA kernel errors might be asynchronously reported at some other API call, so the stacktrace below might be incorrect.\\nFor debugging consider passing CUDA_LAUNCH_BLOCKING=1\\nCompile with `TORCH_USE_CUDA_DSA` to enable device-side assertions.\\n')",
+ "final": {
+  "checkpoint": "ckpt/final.pt",
+  "onnx": "exports/final.onnx"
+ }
+}
