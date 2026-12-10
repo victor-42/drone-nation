@@ -99,6 +99,7 @@ def main(argv=None):
     ap.add_argument("--seed_start", type=int, default=0)
     ap.add_argument("--legs", type=int, default=3)
     ap.add_argument("--vehicle_id", type=int, default=1)
+    ap.add_argument("--vehicle", choices=["aos7", "x500", "iris"], default="aos7")
     ap.add_argument("--timeout_s", type=float, default=1200.0, help="wall limit per launch")
     ap.add_argument("--resume_dir", default=None)
     ap.add_argument("--out_root", default=None, help="default: <run>/eval (or $DN_RUNS_DIR/tier2)")
@@ -133,6 +134,7 @@ def main(argv=None):
                 _kill_px4_instance(args.vehicle_id)
                 cmd = [py, "-m", "tools.tier2_local_nav_worker", "--headless", "--seed", str(seed), "--split",
                        args.split, "--policy", spec, "--legs", str(args.legs), "--vehicle_id", str(args.vehicle_id),
+                       "--vehicle", args.vehicle,
                        "--out", str(out), "--yaw", args.yaw] + (["--shield"] if name.startswith("policy+shield:") else [])
                 t0 = time.time()
                 log = work / f"{tag}_seed{seed}.log"
@@ -148,6 +150,7 @@ def main(argv=None):
                 reports[name].append(json.loads(out.read_text()))
     agg = aggregate(reports, args.legs)
     rep = {"created": stamp, "split": args.split, "seeds": seeds, "legs_per_scene": args.legs, "yaw": args.yaw,
+           "vehicle": args.vehicle, "vehicle_id": args.vehicle_id,
            "controllers": controllers, "work_dir": str(work), "summary": agg,
            "wall_s": time.time() - t_start}
     path = work.parent / f"{work.name}.json"
