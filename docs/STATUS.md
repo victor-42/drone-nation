@@ -176,6 +176,37 @@ evaluation (`tools/tier2_eval_local_nav.py` + `tools/tier2_local_nav_worker.py`)
 Throughput (4096 envs, `profile_*.json`): reduced 48.4k, px4_like 41.7k env-steps/s (23.9k without the
 CUDA graph); env init 15-17 s.
 
+## Phase 3 - AOS 7 + sensor rig (2026-12-10)
+
+Policy `20261210-134340_p3a_main_a4139e3b4fa1` (`configs/train/local_nav_aos7.yaml`: AOS 7 EVO, PX4-like
+controller with the AOS 7 tune, 4-sensor range rig, schema v2, hard-route curriculum weight for door /
+< 1 m passages; 1220 iterations, best val 0.9375 at it 1200). Fine-tune `20261210-171340_p3a_ft_bbefca11f218`
+(people + doors, `local_nav_aos7_ft.yaml`) gave no gain (static 0.965, dynamic 0.887 - identical). Results:
+`docs/results/phase3_aos7/`, PC `~/dn_runs/phase3_aos7/`.
+
+Tier 1, test split, 256 episodes per condition, same episodes for all controllers (success [95 % CI]):
+
+| condition | policy | policy + shield | VFH+ | policy - VFH+ (paired) |
+|---|---|---|---|---|
+| static, face goal | **0.965** [0.941, 0.984] | 0.965 | 0.953 | +0.012 [-0.020, 0.043] |
+| people, face goal | **0.887** [0.848, 0.922] | 0.875 | 0.855 | +0.031 [-0.004, 0.070] |
+| static, mixed yaw | 0.926 | 0.910 | 0.926 | +0.000 [-0.039, 0.039] |
+| people, mixed yaw | 0.855 | 0.836 | 0.832 | +0.023 [-0.016, 0.066] |
+
+Mean speed of successful episodes 1.52-1.55 m/s (policy), 1.37-1.39 (policy + shield), 1.11-1.13 (VFH+).
+Doors remain the weak spot (static, face goal, 81 door episodes: policy 0.889, + shield 0.938).
+
+**Gate (PLAN §5 phase 3; dynamic target lowered to 85 % on 2026-12-10, ADR 0006 amendment):**
+- static >= 95 %: **yes** (0.965).
+- dynamic >= 85 %: **yes** (0.887; the old 90 % target was missed).
+- 1.5-2 m/s: **yes** (1.52-1.55 m/s).
+- beats the classical baselines: **not shown** - +0.0 to +0.03 over VFH+, every paired CI includes 0 (VFH+ itself
+  gained a lot from the 360 deg range rig).
+- same policy >= 90 % in Tier 2 through PX4 (Pegasus AOS 7 + airframe 22002, instance 5): **not yet** - run
+  still in progress at the merge; partial result on the 16 test scenes finished by all three controllers
+  (48 planned legs): policy + shield 0.750 of planned legs (0 collisions), policy 0.604 (4 collisions),
+  VFH+ 0.583 (2 collisions). Final report when done: `~/dn_runs/phase3_aos7/tier2/tier2_aos7.json` on the PC.
+
 ## Sensor rig (ADR 0010, branch `hw-sensors`, 2026-12-10)
 
 All range sensing now comes from the AOS 7 rig (front Arducam ToF + left/right/back VL53L5CX, policy;
@@ -253,6 +284,20 @@ go-to, classical search) switch at runtime; scenes change from the UI. Verified 
 list and known issues: [DEMO.md](DEMO.md), [ADR 0007](adr/0007-demo-stack.md).
 `dn_ros/nodes/px4_bridge_node.py` is no longer a draft: it ran against PX4 SITL via uXRCE-DDS.
 
+Desktop GCS (Rust/egui, `gcs/`, [GCS.md](GCS.md), ADR 0011) replaces the web GCS for daily use; the web GCS stays.
+Verified on main (2026-12-10, PC, Isaac demo, AOS 7, instance 0): `dn-gcs-cli --profile sim flight` all steps PASS
+(connect, pre-flight, take-off, modes, manual sticks, ROS/Zenoh + layer switch, offboard go-to + pilot take-over,
+land); room test (`tools.gcs_room_test`) 4/4 PASS (2 door-waypoint missions, 2 direct go-tos through the door);
+GUI screenshot checked (links green, navball, floor plan, trained AOS 7 policies listed). GPU-free backend: PX4 SIH
+(`tools/demo.sh --sim sih --instance 2`, generic quad, no scene collisions - link/UI tests only).
+
+## Search v2 (ADR 0012) - code merged, gate NOT evaluated
+
+Belief grid + detector-model interface, placement priors, v2 observation (egocentric maps + candidate tokens),
+`SearchV2Scorer` (CNN + attention, privileged critic), BC/DAgger/PPO trainer, ONNX runtime. One training run on the
+PC (`~/dn_runs/search_v2/20261210-115638_v2_main_2391bc2f90c4`, best val median time-to-all 125.75 s). The gate
+comparison against classical / oracle / random (paired CIs) and the ablations were not run.
+
 ## Scaffolds / not run yet
 
 - `dn_sim/isaac/local_nav_isaac.py` — Isaac Lab task (config consistency is tested; no Isaac here).
@@ -275,7 +320,7 @@ list and known issues: [DEMO.md](DEMO.md), [ADR 0007](adr/0007-demo-stack.md).
 
 ## Decisions needed (PLAN §8)
 
-1. Airframe: X500 (needs ≥ 1.3 m doors in sim) or a 250–500 g indoor frame (ADR 0004).
+1. ~~Airframe~~: decided - iFlight AOS 7 EVO (ADR 0008/0009).
 2. Object classes: bears only vs open vocabulary.
 3. Speed target for the local policy (default 2 m/s cap, 1.5 m/s cruise).
 4. GPU machine for Isaac Lab and how jobs are started there.
