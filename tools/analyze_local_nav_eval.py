@@ -26,6 +26,16 @@ def load(p: str) -> dict:
         return json.load(fh)
 
 
+def load_many(paths: list[str]) -> dict:
+    """Several reports (e.g. one per condition) merged into one {conditions: ...}."""
+    reps = [load(p) for p in paths]
+    out = dict(reps[0])
+    out["conditions"] = {}
+    for r in reps:
+        out["conditions"].update(r["conditions"])
+    return out
+
+
 def _masks(tags: dict) -> dict[str, np.ndarray]:
     door, narrow = np.array(tags["door"], bool), np.array(tags["narrow"], bool)
     return {"all": np.ones_like(door), "door": door, "narrow": narrow, "wide": ~narrow}
@@ -97,12 +107,12 @@ def print_report(res: dict):
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("report")
+    ap.add_argument("report", nargs="+", help="one or more reports (merged by condition)")
     ap.add_argument("--ref", default=None)
     ap.add_argument("--vs", default=None)
     ap.add_argument("--json", default=None)
     args = ap.parse_args(argv)
-    res = analyze(load(args.report), load(args.ref) if args.ref else None, args.vs)
+    res = analyze(load_many(args.report), load(args.ref) if args.ref else None, args.vs)
     print_report(res)
     if args.json:
         with open(args.json, "w") as fh:
