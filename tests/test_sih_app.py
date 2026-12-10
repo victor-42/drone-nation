@@ -33,6 +33,20 @@ def test_geo_offset():
     assert p[2] == pytest.approx(1.0)
 
 
+def test_ev_odometry_is_ned_relative_to_home():
+    from types import SimpleNamespace
+
+    from dn_demo.sih_app import ev_odometry_fields
+    m = SimpleNamespace(lat=int((47.0 + 1e-5) * 1e7), lon=int(8.0 * 1e7), alt=1500, time_usec=123,
+                        attitude_quaternion=[1.0, 0.0, 0.0, 0.0], vx=100, vy=-50, vz=-20,
+                        rollspeed=0.0, pitchspeed=0.0, yawspeed=0.1)
+    f = ev_odometry_fields(m, (47.0, 8.0, 0.5), np.random.default_rng(0))
+    assert f["x"] == pytest.approx(math.radians(1e-5) * 6378137.0, abs=0.05)      # north
+    assert f["y"] == pytest.approx(0.0, abs=0.05) and f["z"] == pytest.approx(-1.0, abs=0.05)   # up 1 m
+    assert (f["vx"], f["vy"], f["vz"]) == pytest.approx((1.0, -0.5, -0.2))
+    assert f["frame_id"] == 1 and f["time_usec"] == 123
+
+
 def test_px4_command_instance_ports(tmp_path):
     cmd, env = px4_command(2, tmp_path)
     assert cmd[cmd.index("-i") + 1] == "2"

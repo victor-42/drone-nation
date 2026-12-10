@@ -49,13 +49,35 @@ def geo_to_local_enu(lat, lon, alt, lat0, lon0, alt0) -> np.ndarray:
 
 
 SIH_POST_PARAMS = {
-    # Height from the simulated GPS (noisy, no drift) instead of the simulated baro, whose random drift
-    # lets EKF2 believe it climbed 1.3 m while it rose 0.75 m (seen on the PC). The SIH range sensor
-    # reads ~0 on the ground (below its valid range), so EKF2 falls back to baro there - not usable either.
-    "EKF2_HGT_REF": 1,
+    # Indoor-drone estimation: EKF2 fuses external vision odometry (here: SIH ground truth, sent by
+    # sih_app as MAVLink ODOMETRY, like a VIO/mocap system) for position, velocity, height and yaw.
+    # Tried first and rejected on the PC: baro height (random drift, EKF believed 1.3 m at 0.75 m true),
+    # GPS height (+-0.5 m noise), SIH range sensor (reads ~0 on the ground, outside its valid range).
+    "EKF2_EV_CTRL": 15,
+    "EKF2_HGT_REF": 3,
+    "EKF2_GPS_CTRL": 0,
     "EKF2_BARO_CTRL": 0,
     "EKF2_RNG_CTRL": 0,
+    "EKF2_MAG_TYPE": 5,
+    "EKF2_EV_DELAY": 0,
+    "COM_ARM_WO_GPS": 1,
 }
+EV_NOISE_M = 0.01             # white noise added to the vision position (m)
+
+
+def ev_odometry_fields(m, home, rng) -> dict:
+    """MAVLink ODOMETRY (LOCAL_NED pose + velocity) from a HIL_STATE_QUATERNION message, relative to home."""
+    lat, lon, alt = m.lat * 1e-7, m.lon * 1e-7, m.alt * 1e-3
+    p = geo_to_local_enu(lat, lon, alt, *home)
+    n = rng.normal(0.0, EV_NOISE_M, 3)
+    nan21 = [float("nan")] + [0.0] * 20
+    return dict(time_usec=int(m.time_usec), frame_id=1, child_frame_id=1,       # MAV_FRAME_LOCAL_NED
+                x=float(p[1] + n[0]), y=float(p[0] + n[1]), z=float(-p[2] + n[2]),
+                q=[float(v) for v in m.attitude_quaternion],
+                vx=m.vx * 0.01, vy=m.vy * 0.01, vz=m.vz * 0.01,
+                rollspeed=float(m.rollspeed), pitchspeed=float(m.pitchspeed), yawspeed=float(m.yawspeed),
+                pose_covariance=nan21, velocity_covariance=nan21, reset_counter=0,
+                estimator_type=3, quality=100)                                    # MAV_ESTIMATOR_TYPE_VIO
 
 
 def px4_command(instance: int, workdir: Path) -> tuple[list[str], dict]:
@@ -111,6 +133,10 @@ def main(argv=None):
 
     # SIH streams the TRUE state as HIL_STATE_QUATERNION to udp 19410+i (px4-rc.mavlink)
     gt_in = mavutil.mavlink_connection(f"udpin:127.0.0.1:{19410 + args.instance}", source_system=250)
+    # vision odometry into PX4's onboard API link (udp 14580+i), as the companion computer would send it
+    ev_out = mavutil.mavlink_connection(f"udpout:127.0.0.1:{14580 + args.instance}",
+                                        source_system=args.instance + 1, source_component=197)
+    rng = np.random.default_rng(args.seed)
     out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     print(f"[sih_app] scene seed={scene.seed} split={scene.split} instance={args.instance} spawn_xy="
           f"{spawn_xy.tolist()} px4 log={workdir / 'px4.log'}", flush=True)
@@ -127,6 +153,7 @@ def main(argv=None):
             lat, lon, alt = m.lat * 1e-7, m.lon * 1e-7, m.alt * 1e-3
             if home is None:
                 home = (lat, lon, alt)
+            ev_out.mav.odometry_send(**ev_odometry_fields(m, home, rng))
             p = geo_to_local_enu(lat, lon, alt, *home)
             q, v = ned_to_enu_state(m.attitude_quaternion, (m.vx * 0.01, m.vy * 0.01, m.vz * 0.01))
             pos = np.array([spawn_xy[0] + p[0], spawn_xy[1] + p[1], max(0.0, p[2])])
