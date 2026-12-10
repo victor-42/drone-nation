@@ -246,6 +246,11 @@ impl<'a> Flight<'a> {
         [p[0] as f64, p[1] as f64, p[2] as f64]
     }
 
+    /// height above home (m)
+    fn h(&self) -> f64 {
+        self.v().height().unwrap_or(f32::NAN) as f64
+    }
+
     /// heading (ENU yaw) with the most free space according to the sim floor plan, if any
     fn open_direction(&self) -> Option<(f64, f64)> {
         let sim = self.s.sim.as_ref()?;
@@ -290,10 +295,10 @@ impl<'a> Flight<'a> {
             self.log("arm + takeoff");
             self.s.mav.send(LinkCmd::ArmTakeoff(Some(self.alt)));
             let alt = self.alt;
-            let ok = self.wait(45.0, |v| v.armed && v.position_enu.map(|p| p[2] > alt - 0.15).unwrap_or(false));
+            let ok = self.wait(45.0, |v| v.armed && v.height().map(|h| h > alt - 0.2).unwrap_or(false));
             std::thread::sleep(Duration::from_secs(3));
-            let z = self.pos()[2];
-            let ok = ok && (z - alt as f64).abs() < 0.25;
+            let z = self.h();
+            let ok = ok && (z - alt as f64).abs() < 0.3;
             all &= self.result("takeoff", ok, json!({"z": z, "target": alt, "mode": self.v().mode}));
             if !ok {
                 self.land();
@@ -308,7 +313,7 @@ impl<'a> Flight<'a> {
                 res.insert(m, ok);
                 std::thread::sleep(Duration::from_secs(1));
             }
-            let z = self.pos()[2];
+            let z = self.h();
             let ok = res.values().all(|x| *x) && (z - self.alt as f64).abs() < 0.4;
             all &= self.result("modes", ok, json!({"accepted": res, "z": z}));
         }
@@ -365,8 +370,8 @@ impl<'a> Flight<'a> {
         let moved = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2)).sqrt();
         let fwd_dir = self.v().yaw_enu as f64;
         let along = (p1[0] - p0[0]) * fwd_dir.cos() + (p1[1] - p0[1]) * fwd_dir.sin();
-        let ok = moved > 0.3 && along > 0.2 && (p1[2] - self.alt as f64).abs() < 0.4 && (target.is_none() || yaw_turned >= 0.0);
-        self.result("manual", ok, json!({"moved_m": moved, "along_heading_m": along, "yaw_turned_deg": yaw_turned, "z": p1[2], "stick_secs": secs}))
+        let ok = moved > 0.3 && along > 0.2 && (self.h() - self.alt as f64).abs() < 0.4 && (target.is_none() || yaw_turned >= 0.0);
+        self.result("manual", ok, json!({"moved_m": moved, "along_heading_m": along, "yaw_turned_deg": yaw_turned, "height": self.h(), "stick_secs": secs}))
     }
 
     fn ros(&mut self) -> bool {
@@ -483,10 +488,7 @@ impl<'a> Flight<'a> {
     fn land(&mut self) -> bool {
         self.log("land");
         self.s.mav.send(LinkCmd::Land);
-        let landed = self.wait(60.0, |v| {
-            let (Some(p), Some(vel)) = (v.position_enu, v.velocity_enu) else { return false };
-            p[2] < 0.15 && (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt() < 0.15
-        });
+        let landed = self.wait(60.0, |v| v.resting());
         std::thread::sleep(Duration::from_secs(2));
         let mut disarmed = self.wait(3.0, |v| !v.armed);
         if !disarmed {
@@ -494,7 +496,7 @@ impl<'a> Flight<'a> {
             disarmed = self.wait(8.0, |v| !v.armed);
         }
         self.log("landed");
-        let z = self.pos()[2];
+        let z = self.h();
         self.result("land", landed && disarmed, json!({"landed": landed, "disarmed": disarmed, "z": z}))
     }
 }

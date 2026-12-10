@@ -348,7 +348,8 @@ impl MavCore {
         // stats window
         if now - self.win_t >= 1.0 {
             let dt = (now - self.win_t).max(1e-3);
-            self.state.link.rate_hz = if self.win_t > 0.0 { self.win_frames as f64 / dt } else { 0.0 };
+            // the first window starts at link start (now = 0), so it is a valid window too
+            self.state.link.rate_hz = self.win_frames as f64 / dt;
             let tot = self.win_lost + self.win_rx;
             if tot > 0 {
                 self.state.link.loss_pct = 100.0 * self.win_lost as f64 / tot as f64;
@@ -522,14 +523,14 @@ impl MavCore {
     /// Force-disarm, but only when the telemetry shows the vehicle resting on the ground (the Pegasus
     /// X500 keeps PX4's land detector in LANDING, so PX4 never auto-disarms in the sim).
     pub fn touchdown_disarm(&mut self, now: f64) -> Result<(), String> {
-        let (Some(p), Some(v)) = (self.state.position_enu, self.state.velocity_enu) else {
+        let (Some(h), Some(v)) = (self.state.height(), self.state.velocity_enu) else {
             self.event(Level::Warn, "touchdown disarm refused: no position");
             return Err("no position estimate".into());
         };
         let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        if p[2] > 0.15 || speed > 0.15 {
+        if !self.state.resting() {
             self.event(Level::Warn, "touchdown disarm refused: not resting on the ground");
-            return Err(format!("not resting on the ground (z {:.2} m, |v| {:.2} m/s)", p[2], speed));
+            return Err(format!("not resting on the ground (height {h:.2} m, |v| {speed:.2} m/s)"));
         }
         self.disarm(now, true);
         Ok(())

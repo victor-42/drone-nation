@@ -164,6 +164,7 @@ pub fn pilot(ui: &mut Ui, sn: &Snap, st: &mut UiState, input: &mut Input, act: &
         &[
             ("mode / status", format!("{} / {}", v.mode, v.system_status)),
             ("position (ENU)", p.map(|p| format!("{:.2}, {:.2}, {:.2} m", p[0], p[1], p[2])).unwrap_or("--".into())),
+            ("height above home", fmt_opt(v.height().map(|x| x as f64), 2) + " m"),
             (
                 "velocity",
                 vel.map(|w| format!("{:.2}, {:.2}, {:.2} m/s (|v| {:.2})", w[0], w[1], w[2], (w[0] * w[0] + w[1] * w[1]).sqrt())).unwrap_or("--".into()),

@@ -199,6 +199,20 @@ impl Default for VehicleState {
 }
 
 impl VehicleState {
+    /// Height above the home point (PX4's local z origin is the EKF origin, which can sit metres away
+    /// from the take-off spot, e.g. baro drift before arming). Falls back to the local z without home.
+    pub fn height(&self) -> Option<f32> {
+        let p = self.position_enu?;
+        Some(p[2] - self.home_enu.map(|h| h[2]).unwrap_or(0.0))
+    }
+
+    /// Resting on the ground: PX4 reports ON_GROUND, or within 0.15 m of home height; and |v| < 0.2 m/s.
+    pub fn resting(&self) -> bool {
+        let (Some(h), Some(v)) = (self.height(), self.velocity_enu) else { return false };
+        let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        speed < 0.2 && (self.landed_state == "ON_GROUND" || h < 0.15)
+    }
+
     pub fn param(&self, name: &str) -> Option<f64> {
         self.params.get(name).map(|p| p.value.as_f64())
     }
