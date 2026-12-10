@@ -724,6 +724,13 @@ class LocalNavEnv:
             return fn
         cache = self.__dict__.setdefault("_compiled", {})
         if name not in cache:
+            # dynamo caches per code object: 4 rig sensors (different ray counts) x the training env x the
+            # validation envs (other batch sizes) x curriculum rebuilds exceed the default limit of 8 graphs,
+            # after which the training env silently fell back to eager (~2x slower; phase3-aos7)
+            import torch._dynamo.config as dcfg
+            for key in ("recompile_limit", "cache_size_limit"):
+                if hasattr(dcfg, key) and getattr(dcfg, key) < 64:
+                    setattr(dcfg, key, 64)
             cache[name] = torch.compile(fn, dynamic=False)
         return cache[name]
 
