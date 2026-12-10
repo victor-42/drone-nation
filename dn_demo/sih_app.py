@@ -70,13 +70,19 @@ def ev_odometry_fields(m, home, rng) -> dict:
     lat, lon, alt = m.lat * 1e-7, m.lon * 1e-7, m.alt * 1e-3
     p = geo_to_local_enu(lat, lon, alt, *home)
     n = rng.normal(0.0, EV_NOISE_M, 3)
-    nan21 = [float("nan")] + [0.0] * 20
+    # upper-triangular 6x6 covariances, diagonal at 0, 6, 11, 15, 18, 20 (zeros would read as "exact")
+    pose_cov = [0.0] * 21
+    vel_cov = [0.0] * 21
+    for i, var in zip((0, 6, 11, 15, 18, 20), (1e-4, 1e-4, 1e-4, 1e-3, 1e-3, 1e-3)):
+        pose_cov[i] = var
+    for i, var in zip((0, 6, 11, 15, 18, 20), (1e-2, 1e-2, 1e-2, 1e-2, 1e-2, 1e-2)):
+        vel_cov[i] = var
     return dict(time_usec=int(m.time_usec), frame_id=1, child_frame_id=1,       # MAV_FRAME_LOCAL_NED
                 x=float(p[1] + n[0]), y=float(p[0] + n[1]), z=float(-p[2] + n[2]),
                 q=[float(v) for v in m.attitude_quaternion],
                 vx=m.vx * 0.01, vy=m.vy * 0.01, vz=m.vz * 0.01,
                 rollspeed=float(m.rollspeed), pitchspeed=float(m.pitchspeed), yawspeed=float(m.yawspeed),
-                pose_covariance=nan21, velocity_covariance=nan21, reset_counter=0,
+                pose_covariance=pose_cov, velocity_covariance=vel_cov, reset_counter=0,
                 estimator_type=3, quality=100)                                    # MAV_ESTIMATOR_TYPE_VIO
 
 
