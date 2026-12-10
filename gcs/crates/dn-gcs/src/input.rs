@@ -1,6 +1,6 @@
 //! Virtual sticks from the keyboard (egui input) and a gamepad (gilrs).
 
-use dn_gcs_core::sticks::{from_gamepad, from_keys, Keys};
+use dn_gcs_core::sticks::{from_gamepad, from_keys, KeyboardState, StickKey, KEY_WATCHDOG_S};
 use egui::Key;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +17,10 @@ pub struct Input {
     pub sticks: [f32; 4],
     pub gamepad_name: Option<String>,
     pad_moved: bool,
+    /// keyboard stick state machine (key events, focus loss, watchdog)
+    pub kb: KeyboardState,
+    /// set when the watchdog cut off a key (the app logs it)
+    pub watchdog_note: Option<String>,
     #[cfg(feature = "gamepad")]
     gilrs: Option<gilrs::Gilrs>,
     pub gamepad_error: Option<String>,
@@ -38,6 +42,8 @@ impl Input {
             sticks: [0.0, 0.0, 0.5, 0.0],
             gamepad_name: None,
             pad_moved: false,
+            kb: KeyboardState::new(),
+            watchdog_note: None,
             #[cfg(feature = "gamepad")]
             gilrs,
             gamepad_error: err,
@@ -52,34 +58,41 @@ impl Input {
     pub fn poll(&mut self, ctx: &egui::Context) -> Option<[f32; 4]> {
         let mut out = None;
         self.source = Source::None;
-        let keys = if self.keyboard && !ctx.wants_keyboard_input() {
-            Some(ctx.input(|i| Keys {
-                forward: i.key_down(Key::W),
-                back: i.key_down(Key::S),
-                left: i.key_down(Key::A),
-                right: i.key_down(Key::D),
-                yaw_left: i.key_down(Key::Q),
-                yaw_right: i.key_down(Key::E),
-                up: i.key_down(Key::R) || i.key_down(Key::ArrowUp),
-                down: i.key_down(Key::F) || i.key_down(Key::ArrowDown),
-                boost: i.modifiers.shift,
-            }))
-        } else {
-            None
-        };
-        let key_held = keys
-            .as_ref()
-            .map(|k| {
-                k.forward
-                    || k.back
-                    || k.left
-                    || k.right
-                    || k.yaw_left
-                    || k.yaw_right
-                    || k.up
-                    || k.down
-            })
-            .unwrap_or(false);
+        // key events of this frame -> the keyboard state machine (dn_gcs_core::sticks::KeyboardState:
+        // release by logical or physical key, release all on focus loss, watchdog)
+        let active = self.keyboard && !ctx.wants_keyboard_input();
+        let (keys, tripped) = ctx.input(|i| {
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Key {
+                        key,
+                        physical_key,
+                        pressed,
+                        ..
+                    } => self.kb.on_key(
+                        stick_key(*key),
+                        physical_key.and_then(stick_key),
+                        *pressed,
+                        i.time,
+                    ),
+                    egui::Event::WindowFocused(false) => self.kb.release_all(),
+                    _ => {}
+                }
+            }
+            if !active || !i.focused {
+                self.kb.release_all();
+            }
+            self.kb
+                .tick(i.time, i.modifiers.shift, |k| i.key_down(egui_key(k)))
+        });
+        if tripped {
+            self.watchdog_note = Some(format!(
+                "keyboard sticks: no key event for {KEY_WATCHDOG_S} s while a key was down -> neutral (watchdog #{})",
+                self.kb.watchdog_trips
+            ));
+        }
+        let keys = active.then_some(keys);
+        let key_held = keys.as_ref().map(|k| k.any()).unwrap_or(false);
         #[cfg(feature = "gamepad")]
         if let Some(g) = self.gilrs.as_mut() {
             while let Some(ev) = g.next_event() {
@@ -115,6 +128,37 @@ impl Input {
         }
         self.sticks = out.unwrap_or([0.0, 0.0, 0.5, 0.0]);
         out
+    }
+}
+
+fn stick_key(k: Key) -> Option<StickKey> {
+    Some(match k {
+        Key::W => StickKey::W,
+        Key::S => StickKey::S,
+        Key::A => StickKey::A,
+        Key::D => StickKey::D,
+        Key::Q => StickKey::Q,
+        Key::E => StickKey::E,
+        Key::R => StickKey::R,
+        Key::F => StickKey::F,
+        Key::ArrowUp => StickKey::Up,
+        Key::ArrowDown => StickKey::Down,
+        _ => return None,
+    })
+}
+
+fn egui_key(k: StickKey) -> Key {
+    match k {
+        StickKey::W => Key::W,
+        StickKey::S => Key::S,
+        StickKey::A => Key::A,
+        StickKey::D => Key::D,
+        StickKey::Q => Key::Q,
+        StickKey::E => Key::E,
+        StickKey::R => Key::R,
+        StickKey::F => Key::F,
+        StickKey::Up => Key::ArrowUp,
+        StickKey::Down => Key::ArrowDown,
     }
 }
 

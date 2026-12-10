@@ -488,6 +488,9 @@ impl eframe::App for GcsApp {
                 self.s.mav.set_sticks(s[0], s[1], s[2], s[3]);
             }
         }
+        if let Some(note) = self.input.watchdog_note.take() {
+            self.s.mav.event(Level::Warn, &note);
+        }
         let sn = self.snap();
         self.compute_alerts(&sn);
         if let Some(p) = sn.v.position_enu {

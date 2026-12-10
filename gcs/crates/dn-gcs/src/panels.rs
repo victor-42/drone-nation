@@ -231,10 +231,18 @@ pub fn pilot(ui: &mut Ui, sn: &Snap, st: &mut UiState, input: &mut Input, act: &
                 ui.label(format!("source: {src}"));
                 ui.label(format!("x {:+.2}  y {:+.2}", s[0], s[1]));
                 ui.label(format!("z {:.2}  r {:+.2}", s[2], s[3]));
+                if input.kb.watchdog_trips > 0 {
+                    ui.label(
+                        RichText::new(format!("key watchdog: {}", input.kb.watchdog_trips))
+                            .small()
+                            .color(style::WARN),
+                    )
+                    .on_hover_text("a stick key was still down without key events (lost key-up?) - sticks were set to neutral");
+                }
             });
         });
         ui.label(
-            RichText::new("Keys: W/S fwd/back, A/D left/right, Q/E yaw, R/F (↑/↓) up/down, Shift = full stick. Fly in Position. No input for 0.5 s = neutral sticks.")
+            RichText::new("Keys: W/S fwd/back, A/D left/right, Q/E yaw, R/F (↑/↓) up/down, Shift = full stick. Fly in Position. Neutral on key release, focus loss, or no key event for 0.6 s (needs key auto-repeat).")
                 .small()
                 .color(style::MUTED),
         );
