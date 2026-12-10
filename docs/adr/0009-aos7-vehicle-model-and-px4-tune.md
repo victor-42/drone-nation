@@ -89,6 +89,23 @@ measured on an idle GPU). With 1024 envs: 8,400 env-steps/s (launch-bound, not a
 Tier 2 smoke (`tools/tier2_smoke.py --headless --seed 3 --vehicle aos7 --vehicle_id 3`, VFH + shield):
 goal reached after 4.1 s flight, minimum clearance 0.35 m, final distance 0.39 m.
 
+## Independent verification (2026-12-10 12:00–13:05, commits d6a20f6 … 1a51865)
+Everything re-run from scratch on the RTX 3090, PX4 instance 3:
+- physics_sanity --airframe aos7: 25/25 nominal, 25/25 --randomized.
+- Gate re-run (`pegasus_sysid_aos7_20261210-115104.json`): tau T1/T2 vx 0.213/0.246, vy 0.220/0.236,
+  vz 0.103/0.103, yaw 0.199/0.216 s (max 13 %); dead time vx 0.164/0.162, vy 0.160/0.170, vz 0.050/0.066,
+  yaw 0.103/0.118 s (max 16 ms): PASS. Isaac PhysX == CPU to 3 decimals on all axes, Isaac vs PX4 PASS.
+- tier2_smoke VFH, seeds 3/5/11: all reached the goal (flight 4.2/2.9/2.5 s, min clearance 0.35/1.55/2.90 m).
+- Training smoke `20261210-114933_hwv_aos7_smoke` (px4_like + AOS 7, 1024 envs, 80 it, 3.3 min, 20-25k
+  env-steps/s): train success 0 -> 0.42; eval_local_nav test (256 episodes/condition) best.pt success
+  0.17–0.58 vs VFH 0.79–0.93; both ONNX exports load in OnnxPolicyRuntime; `tools.runs list` shows the run;
+  the exported policy flew a Tier-2 leg through PX4 (seed 3) and reached the goal (min clearance 0.27 m).
+- Demo (`tools/demo.sh --headless --instance 3 --vehicle aos7`, scripted `tools.demo_check`): takeoff,
+  Offboard, VFH go-to 3.6 m (ended 0.49 m from the goal) PASS. Landing: PX4 stays in LANDING after
+  touchdown (same Pegasus issue as the X500, docs/DEMO.md); the guarded touchdown-disarm worked.
+  The PC was CPU-saturated by other jobs (load ~40): the demo sim ran at 0.2x real time, hence
+  `demo_check --timeout-scale` and the arm retry (PX4 answers TEMPORARILY_REJECTED before its estimator is ready).
+
 ## Limits
 - All AOS 7 numbers are estimates (ADR 0008 "measure"); the gate validates PX4 vs our controller model
   on the *same* estimated physics, not against the real drone.
