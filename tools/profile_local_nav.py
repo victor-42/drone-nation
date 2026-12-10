@@ -18,7 +18,7 @@ import torch
 from dn_core.config import load_config
 from dn_sim.tasks.local_nav import LocalNavConfig, LocalNavEnv
 
-TIMED = ("_reset", "_sense", "_raycast", "_clear_memory", "_bin_memory", "_privileged_ranges", "_obs",
+TIMED = ("_reset", "_sense", "_raycast", "_clear_memory", "_bin_memory", "_sense_aux", "_privileged_ranges", "_obs",
          "_collision", "_ctg_now")
 
 
@@ -45,6 +45,8 @@ def main(argv=None):
     acc: dict[str, float] = defaultdict(float)
     calls: dict[str, int] = defaultdict(int)
     for name in TIMED:
+        if not hasattr(env, name):
+            continue
         fn = getattr(env, name)
 
         def wrapped(*a, _fn=fn, _name=name, **k):
@@ -83,6 +85,8 @@ def main(argv=None):
     rep = {"device": args.device, "num_envs": env.n, "vehicle_model": cfg.vehicle_model, "init_s": init_s,
            "steps": args.steps, "step_s": total / args.steps, "env_steps_per_s": env.n * args.steps / total,
            "resets_per_step": resets / args.steps,
+           "rig": [s.name for s in getattr(env, "sensors", [])], "rays": int(getattr(env, "ray_dirs", torch.zeros(0)).shape[0]),
+           "peak_vram_gb": torch.cuda.max_memory_allocated() / 1e9 if dev.type == "cuda" else None,
            "breakdown_s_per_step": {k: v / args.steps for k, v in sorted(acc.items(), key=lambda kv: -kv[1])},
            "calls_per_step": {k: v / args.steps for k, v in calls.items()}}
     print(json.dumps(rep, indent=1), flush=True)

@@ -34,7 +34,7 @@ except ImportError as err:  # pragma: no cover
 
 from dn_core.interfaces import StateEstimate
 from dn_demo.autonomy import AutonomyConfig, AutonomyCore
-from dn_demo.sensing import unpack_depth
+from dn_demo.sensing import unpack_depth_frames
 from dn_ros.nodes.px4_bridge_node import PX4_SUB_QOS
 from dn_ros.px4_frames import frd_to_flu, ned_to_enu, quat_ned_frd_to_enu_flu
 
@@ -44,9 +44,11 @@ class AutonomyNode(Node):
         super().__init__("dn_autonomy")
         self.declare_parameter("avoidance", "vfh")
         self.declare_parameter("cruise_z", 1.3)
+        self.declare_parameter("fmu_prefix", "/fmu")     # PX4 SITL instance i > 0: /px4_i/fmu
+        fmu = str(self.get_parameter("fmu_prefix").value).rstrip("/")
         self.core = AutonomyCore(AutonomyConfig(cruise_z=float(self.get_parameter("cruise_z").value)))
         fast, slow = MutuallyExclusiveCallbackGroup(), MutuallyExclusiveCallbackGroup()
-        self.create_subscription(VehicleOdometry, "/fmu/out/vehicle_odometry", self._on_odom, PX4_SUB_QOS,
+        self.create_subscription(VehicleOdometry, f"{fmu}/out/vehicle_odometry", self._on_odom, PX4_SUB_QOS,
                                  callback_group=fast)
         self.create_subscription(PointCloud2, "/dn/sensor/depth", self._on_depth, 5, callback_group=fast)
         self.create_subscription(String, "/dn/autonomy/command", self._on_command, 10, callback_group=slow)
@@ -87,7 +89,7 @@ class AutonomyNode(Node):
         self.last_odom = st.stamp
 
     def _on_depth(self, msg):
-        self.core.on_depth(unpack_depth(msg.data, self._now()))
+        self.core.on_depth(unpack_depth_frames(msg.data, self._now()))
         self.n_depth += 1
 
     def _on_command(self, msg):

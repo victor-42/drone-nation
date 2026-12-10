@@ -1,8 +1,9 @@
-"""Tier 2 end-to-end smoke test of the shared basis: generated scene + X500 + PX4 SITL in Pegasus,
-depth (Tier-1 camera model at the true pose) -> LocalObstacleMemory -> LocalNavObsBuilder -> policy
+"""Tier 2 end-to-end smoke test of the shared basis: generated scene + AOS 7 EVO (default; or X500 / Iris)
++ PX4 SITL in Pegasus,
+range rig (Tier-1 sensor-rig model at the true pose, ADR 0010) -> LocalObstacleMemory -> LocalNavObsBuilder -> policy
 runtime (VFH+ baseline or an ONNX policy) -> velocity setpoint over MAVLink offboard.
 
-    $ISAACSIM_PYTHON -m tools.tier2_smoke --headless --seed 3 [--policy latest]
+    $ISAACSIM_PYTHON -m tools.tier2_smoke --headless --seed 3 [--vehicle aos7] [--vehicle_id 2] [--policy latest]
 
 Climbs to cruise height, hovers, then flies to a sub-goal ~4 m away along free space.
 Writes $DN_RUNS_DIR/tier2/smoke_<time>.json (trajectory, min clearance to the scene, result).
@@ -19,7 +20,8 @@ from pathlib import Path
 parser = argparse.ArgumentParser()
 parser.add_argument("--headless", action="store_true")
 parser.add_argument("--seed", type=int, default=3)
-parser.add_argument("--vehicle", choices=["x500", "iris"], default="x500")
+parser.add_argument("--vehicle", choices=["aos7", "x500", "iris"], default="aos7")
+parser.add_argument("--vehicle_id", type=int, default=0, help="PX4 SITL instance (offboard udp 14540+id)")
 parser.add_argument("--policy", default="vfh", help="vfh | straight_shield | <onnx path or run id>")
 parser.add_argument("--max_wall_s", type=float, default=600.0)
 parser.add_argument("--empty", action="store_true", help="debug: no scene, start at origin")
@@ -37,21 +39,12 @@ from dn_core.perception.range_map import LocalObstacleMemory  # noqa: E402
 from dn_core.planning.distance import DistanceField, nearest_free_cell  # noqa: E402
 from dn_core.planning.envelope import FlightEnvelope  # noqa: E402
 from dn_core.policy.local_nav_io import BaselineRuntime, LocalNavObsBuilder, OnnxPolicyRuntime  # noqa: E402
+from dn_demo.sensing import tier1_depth_camera_config, tier1_range_rig  # noqa: E402,F401  (legacy name kept)
 from dn_sim.scenes.indoor import IndoorSceneGenerator  # noqa: E402
-from dn_sim.sensors.depth import DepthCamera, DepthCameraConfig  # noqa: E402
-from dn_sim.tasks.local_nav import LocalNavConfig  # noqa: E402
 from dn_sim.tier2.mavlink_offboard import Offboard  # noqa: E402
 from dn_sim.tier2.pegasus_world import body_rotation, make_world, vehicle_state  # noqa: E402
 
 CRUISE_Z = 1.3
-
-
-def tier1_depth_camera_config() -> DepthCameraConfig:
-    """The depth camera exactly as the Tier-1 local-nav task simulates it (same rays, range, noise)."""
-    c = LocalNavConfig().camera
-    return DepthCameraConfig(n_az=c.n_az, n_el=c.n_el, hfov_deg=c.hfov_deg, vfov_deg=c.vfov_deg,
-                             mount_pitch_deg=c.mount_pitch_deg, min_range=c.min_range, max_range=c.max_range,
-                             sigma_base=c.sigma_base, sigma_z2=c.sigma_z2, hole_prob=c.hole_prob, hole_prob_far=0.0)
 
 
 def pick_subgoal(scene, env: FlightEnvelope, dist: float = 4.0) -> np.ndarray:
@@ -69,7 +62,7 @@ def main():
     scene = IndoorSceneGenerator().generate(args.seed)
     env = FlightEnvelope()
     goal = pick_subgoal(scene, env)
-    world, vehicle = make_world(None if args.empty else scene, args.vehicle,
+    world, vehicle = make_world(None if args.empty else scene, args.vehicle, vehicle_id=args.vehicle_id,
                                 start=(0.0, 0.0) if args.empty else None)
     world.reset()
     dt = world.get_physics_dt()
@@ -79,9 +72,9 @@ def main():
     else:
         from dn_learning.registry import find_policy
         runtime = OnnxPolicyRuntime(find_policy(args.policy))
-    cam = DepthCamera(tier1_depth_camera_config())
-    mem = LocalObstacleMemory(builder.schema.range_map)
-    ob = Offboard()
+    rig = tier1_range_rig()                       # the Tier-1 sensor rig (ADR 0010) at the true pose
+    mem = LocalObstacleMemory.for_rig(builder.schema.range_map, rig.sensors)
+    ob = Offboard(url=f"udpin:0.0.0.0:{14540 + args.vehicle_id}", target_system=args.vehicle_id + 1)
     timeline = omni.timeline.get_timeline_interface()
     timeline.play()
     wall0, step, phase, t_phase = time.time(), 0, "connect", 0.0
@@ -119,8 +112,8 @@ def main():
                 runtime.reset()
         if phase in ("hover", "fly") and t - last_sense >= 0.05:          # 20 Hz like the Tier-1 control step
             last_sense = t
-            depth = cam.capture(scene, st.position, st.yaw, stamp=t, rng=rng, body_rot=body_rotation(st))
-            mem.insert(depth)
+            frames = rig.capture(scene, st.position, st.yaw, stamp=t, rng=rng, body_rot=body_rotation(st))
+            mem.insert_frame(frames)
             builder.push_range(mem.range_map(st.position, st.yaw, t))
             if phase == "fly":
                 obs = builder.build(st, goal)
@@ -143,7 +136,7 @@ def main():
     edt = distance_transform_edt(~occ) * scene.spec.resolution
     tr = np.array(traj) if traj else np.zeros((0, 4))
     cl = [float(edt[tuple(scene.spec.clip(scene.spec.world_to_cell(p[None, 1:3]))[0])]) for p in tr] if len(tr) else []
-    rep = {"seed": args.seed, "vehicle": args.vehicle, "policy": args.policy, "phase": phase, "result": result,
+    rep = {"seed": args.seed, "vehicle": args.vehicle, "vehicle_id": args.vehicle_id, "policy": args.policy, "phase": phase, "result": result,
            "goal": goal.tolist(), "start": scene.start_position.tolist(), "fly_time": float(tr[-1, 0] - tr[0, 0]) if len(tr) else None,
            "min_clearance_m": min(cl) if cl else None, "final_dist": float(np.linalg.norm(goal[:2] - tr[-1, 1:3])) if len(tr) else None,
            "traj": tr.tolist(), "status_text": ob.status_text[-20:], "wall_s": time.time() - wall0}

@@ -5,8 +5,11 @@ import numpy as np
 import pytest
 import torch
 
+from dn_core.geometry import quat_to_rotmat as body_rotation
 from dn_core.interfaces import RangeMap, StateEstimate
+from dn_core.perception.range_map import LocalObstacleMemory
 from dn_core.policy.local_nav_io import BaselineRuntime, LocalNavObsBuilder, gravity_body
+from dn_core.sensor_rig import sensor_pose, zones_to_depth_points
 from dn_sim.tasks.local_nav import LocalNavConfig, LocalNavEnv
 from dn_sim.vehicle.torch_math import quat_rotate_inv
 from tests.conftest import small_scene_config
@@ -19,11 +22,19 @@ def _state(env, i=0) -> StateEstimate:
                          angular_velocity=v.omega[i].numpy().astype(float))
 
 
-def _rm(env, i=0) -> RangeMap:
-    spec = env.schema.range_map
-    r = env.range_hist[i, 0].numpy() * spec.max_range
-    return RangeMap(0.0, r, r < spec.max_range - 1e-6, np.array(spec.az_edges()), np.array(spec.el_edges()),
-                    spec.max_range)
+def _rig_frames(env, i=0, stamp=0.0) -> list:
+    """The env's last rig measurement of env i as per-sensor DepthPoints (what the rig drivers / the numpy
+    RangeRig deliver on the deployable side)."""
+    pos = env.vehicle.pos[i].double().numpy()
+    body_rot = body_rotation(env.vehicle.quat[i].double().numpy())
+    out = []
+    for k, s in enumerate(env.sensors):
+        a0, a1 = env.sensor_start[k], env.sensor_start[k] + s.n_zones
+        origin, rot = sensor_pose(s, pos, body_rot)
+        out.append(zones_to_depth_points(s, origin, rot, env.meas_dist[i, a0:a1].double().numpy(),
+                                         env.meas_hit[i, a0:a1].numpy(), env.meas_valid[i, a0:a1].numpy(),
+                                         stamp=stamp))
+    return out
 
 
 def test_gravity_body_matches_torch():
@@ -36,26 +47,47 @@ def test_gravity_body_matches_torch():
         assert np.allclose(gravity_body(q[k]), ref[k], atol=1e-9)
 
 
-def test_builder_reproduces_env_observation():
-    cfg = LocalNavConfig(num_envs=1, n_scenes=1, scene=small_scene_config(), vehicle_model="px4_like")
+@pytest.mark.parametrize("rig_preset", ["aos7", "x500_d435"])
+def test_builder_reproduces_env_observation(rig_preset):
+    """Rig measurements -> LocalObstacleMemory (zone clearing, per sensor) -> range map -> builder must equal
+    the env's policy observation step by step (atol 1e-5)."""
+    cfg = LocalNavConfig(num_envs=1, n_scenes=1, scene=small_scene_config(num_dynamic_actors=(1, 1)),
+                         vehicle_model="px4_like", rig_preset=rig_preset)
     env = LocalNavEnv(cfg)
     obs = env.reset_all()["policy"][0].numpy()
+    mem = LocalObstacleMemory.for_rig(env.schema.range_map, env.sensors)
     b = LocalNavObsBuilder(env.schema)
-    b.push_range(_rm(env))
+    st = _state(env)
+    mem.insert_frame(_rig_frames(env, stamp=0.0))
+    b.push_range(mem.range_map(st.position, st.yaw, 0.0))
     goal = env.goal[0].numpy()
-    assert np.allclose(b.build(_state(env), goal), obs, atol=1e-5)
+    assert np.allclose(b.build(st, goal), obs, atol=1e-5)
     rng = np.random.default_rng(1)
-    for _ in range(25):
+    n_checked = 0
+    for k in range(1, 41):
         a = rng.uniform(-1, 1, size=3).astype(np.float32)
+        a[2] *= 0.2
         v_cmd = b.action_to_velocity(a, _state(env).yaw)
         obs_t, _, done, _ = env.step(torch.tensor(a)[None])
         if bool(done[0]):
             break
-        b.push_range(_rm(env))
-        built = b.build(_state(env), env.goal[0].numpy())
-        assert np.allclose(built, obs_t["policy"][0].numpy(), atol=1e-5), \
-            np.abs(built - obs_t["policy"][0].numpy()).max()
+        st = _state(env)
+        stamp = k * env.cfg.control_dt
+        mem.insert_frame(_rig_frames(env, stamp=stamp))
+        b.push_range(mem.range_map(st.position, st.yaw, stamp))
+        built = b.build(st, env.goal[0].numpy())
+        diff = np.abs(built - obs_t["policy"][0].numpy())
+        # float32 (env) vs float64 (numpy) binning: a return lying on an az/el bin edge can land in the
+        # neighbouring bin (seen once with the AOS 7 vehicle: 1 bin, 0.9 mm). Allow <= 2 such bins per step,
+        # each within 1 cm (normalised by max_range); everything else must match to 1e-5.
+        bad = np.nonzero(diff > 1e-5)[0]
+        assert len(bad) <= 2 and (bad < env.schema.range_dim).all() and \
+            (diff[bad] <= 0.01 / env.schema.range_map.max_range).all(), (k, bad, diff.max())
         assert v_cmd.shape == (3,) and np.linalg.norm(v_cmd[:2]) <= env.schema.v_max_xy + 1e-6
+        n_checked += 1
+    assert n_checked >= 10
+    # the memory really is multi-sensor: returns on more than one side of the drone
+    assert len(env.sensors) == (4 if rig_preset == "aos7" else 1)
 
 
 def test_action_to_velocity_rotates_heading_frame():

@@ -13,8 +13,8 @@ What this module has to add inside Isaac Lab (phase 0/1 work items):
      cascade in torch and write forces/torques with
      `articulation.set_external_force_and_torque`), so Tier 1 and the CPU stand-in
      share the controller code.
-  3. Depth: `isaaclab.sensors.RayCaster` with a pinhole pattern matching
-     LocalNavCameraConfig (16x8 rays now; GPU ray-cast instead of RTX, PLAN §3.6),
+  3. Range sensors: one `isaaclab.sensors.RayCaster` per rig sensor with the zone-centre ray pattern of
+     dn_core.sensor_rig.rig_rays (AOS 7 rig, ADR 0010; GPU ray-cast instead of RTX, PLAN §3.6),
      then the same memory/binning code as LocalNavEnv._sense (move it into a
      backend-independent helper first).
   4. Collisions: contact sensor on the body + the same height-field clearance query
