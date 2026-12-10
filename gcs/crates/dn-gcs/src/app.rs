@@ -451,8 +451,9 @@ impl GcsApp {
                             if found == total { style::OK } else { style::INFO },
                         )
                         .on_hover_text(
-                            "Ground-truth bears found this sim session (drone came within 1 m \
-                             of the true position). Operator display only, not known to the drone.",
+                            "Ground-truth bears found this sim session (the bear was ahead of the \
+                             drone's true heading, inside the front camera's cone). Operator display \
+                             only, not known to the drone.",
                         );
                     }
                     if sn.replay {

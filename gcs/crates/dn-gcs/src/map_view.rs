@@ -22,11 +22,13 @@ pub enum ClickMode {
 pub const GT_BEARS_LABEL: &str = "bears: SIM GROUND TRUTH (not known to the drone)";
 const GT_BEAR_COLOR: Color32 = Color32::from_rgb(230, 80, 200);
 const FOUND_BEAR_COLOR: Color32 = Color32::from_rgb(90, 220, 110);
-/// Horizontal distance (m) from a bear's true position at which the operator view counts it as
-/// "found" - ground truth only (ADR 0003 bears sit <= 1.4 m up; this is a flat distance, not a real
-/// detector), so the GCS can show progress without the search-v2 detector/belief pipeline being wired
-/// into the live demo yet.
-const FOUND_RADIUS_M: f64 = 1.0;
+/// Front-camera cone a bear must be in, ground truth only, to count as "found" in the operator view -
+/// the real detector only looks out of the front of the airframe (`dn_sim.sensors.detector.DetectorConfig`:
+/// hfov_deg 69, max_range 5 m). This is a flat 2D heading/range gate (no vertical FOV, no occlusion, no
+/// detection probability), so the GCS can show search progress without the search-v2 detector/belief
+/// pipeline being wired into the live demo yet.
+const FOUND_HALF_FOV_RAD: f64 = 69.0 * std::f64::consts::PI / 180.0 / 2.0;
+const FOUND_RANGE_M: f64 = 5.0;
 
 pub struct Layers {
     pub floorplan: bool,
@@ -130,9 +132,11 @@ impl MapView {
         (self.found_bears.len(), self.last_n_objects)
     }
 
-    /// Ground-truth "found" tracking (operator display only, see `FOUND_RADIUS_M`): a bear counts as
-    /// found once the vehicle's true position has come within range of it. Resets whenever the sim
-    /// session changes (new `tools/demo.sh` run or scene restart), not on a GCS reconnect.
+    /// Ground-truth "found" tracking (operator display only, see `FOUND_HALF_FOV_RAD`/`FOUND_RANGE_M`):
+    /// a bear counts as found once it has been inside the front camera's cone - ahead of the vehicle's
+    /// true heading, within range - not merely close to the drone (it has no side/rear/belly sensor).
+    /// Resets whenever the sim session changes (new `tools/demo.sh` run or scene restart), not on a GCS
+    /// reconnect.
     fn update_found(&mut self, sn: &Snap, floorplan: &Option<FloorPlan>, shift: [f64; 2]) {
         let session = sn
             .sim
@@ -150,7 +154,11 @@ impl MapView {
             return;
         };
         self.last_n_objects = fp.objects.len();
-        let Some(gt) = sn.sim.as_ref().and_then(|s| s.gt_local()) else {
+        let sim = sn.sim.as_ref();
+        let (Some(gt), Some(yaw)) = (
+            sim.and_then(|s| s.gt_local()),
+            sim.and_then(|s| s.gt_yaw()),
+        ) else {
             return;
         };
         let gt = [gt[0] + shift[0], gt[1] + shift[1]];
@@ -159,8 +167,12 @@ impl MapView {
                 continue;
             }
             let p = fp.to_local.apply([o.x, o.y]);
-            let d = ((p[0] - gt[0]).powi(2) + (p[1] - gt[1]).powi(2)).sqrt();
-            if d <= FOUND_RADIUS_M {
+            let (dx, dy) = (p[0] - gt[0], p[1] - gt[1]);
+            let dist = dx.hypot(dy);
+            let bearing = dy.atan2(dx);
+            let off_axis = (bearing - yaw + std::f64::consts::PI).rem_euclid(2.0 * std::f64::consts::PI)
+                - std::f64::consts::PI;
+            if dist <= FOUND_RANGE_M && off_axis.abs() <= FOUND_HALF_FOV_RAD {
                 self.found_bears.insert(i);
             }
         }

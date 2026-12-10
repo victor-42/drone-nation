@@ -50,6 +50,17 @@ impl SimState {
             p.get(2)?.as_f64()? - o(2),
         ])
     }
+    /// Simulator ground-truth yaw (rad, ENU), from the `gt.q` quaternion (wxyz, see `dn_demo.session.gt_packet`).
+    pub fn gt_yaw(&self) -> Option<f64> {
+        let q = self.state.as_ref()?["gt"]["q"].as_array()?;
+        let (w, x, y, z) = (
+            q.first()?.as_f64()?,
+            q.get(1)?.as_f64()?,
+            q.get(2)?.as_f64()?,
+            q.get(3)?.as_f64()?,
+        );
+        Some((2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z)))
+    }
 }
 
 #[derive(Clone)]
@@ -318,6 +329,21 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    #[test]
+    fn gt_yaw_from_quaternion() {
+        let of = |yaw: f64| {
+            let (w, z) = ((yaw / 2.0).cos(), (yaw / 2.0).sin()); // pure yaw rotation, x = y = 0
+            SimState {
+                state: Some(serde_json::json!({"gt": {"q": [w, 0.0, 0.0, z]}})),
+                ..Default::default()
+            }
+        };
+        for yaw in [0.0, 0.3, std::f64::consts::FRAC_PI_2, -2.5, std::f64::consts::PI - 0.01] {
+            assert!((of(yaw).gt_yaw().unwrap() - yaw).abs() < 1e-9, "yaw {yaw}");
+        }
+        assert!(SimState::default().gt_yaw().is_none());
     }
 
     #[test]
