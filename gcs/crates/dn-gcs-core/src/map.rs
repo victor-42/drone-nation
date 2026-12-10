@@ -54,6 +54,18 @@ pub struct Marker {
     pub label: String,
 }
 
+/// Correction from "scene minus spawn" to PX4's actual local frame: the local position of the take-off
+/// spot (HOME_POSITION, set where the vehicle rested before take-off). PX4's local origin is the EKF
+/// origin - in SITL the first (noisy) GPS fix, measured 0.4 m away from the take-off spot in SIH - so a sim
+/// scene point p maps to `p - spawn + home_shift(home)` (ADR 0001 assumes home = origin). Zero without
+/// a home position.
+pub fn home_shift(home_enu: Option<[f32; 3]>) -> [f64; 2] {
+    home_enu
+        .filter(|h| h[0].is_finite() && h[1].is_finite())
+        .map(|h| [h[0] as f64, h[1] as f64])
+        .unwrap_or([0.0, 0.0])
+}
+
 /// Metric floor plan in its own frame.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct FloorPlan {
@@ -69,6 +81,14 @@ pub struct FloorPlan {
 }
 
 impl FloorPlan {
+    /// The same plan shifted by `d` in the local frame (see [`home_shift`]).
+    pub fn shifted(&self, d: [f64; 2]) -> Self {
+        let mut f = self.clone();
+        f.to_local.x += d[0];
+        f.to_local.y += d[1];
+        f
+    }
+
     /// From the simulator scene JSON (dn_sim.scenes.export.scene_to_dict, served by the sim control
     /// API). The scene frame's PX4 local origin is the spawn point (session `spawn`).
     pub fn from_scene_json(v: &Value) -> Option<Self> {
@@ -351,6 +371,12 @@ mod tests {
         // the spawn point is the PX4 local origin
         assert_eq!(fp.to_local.apply([2.0, 3.0]), [0.0, 0.0]);
         assert_eq!(fp.local_bounds().unwrap(), [-2.0, -3.0, 8.0, 5.0]);
+        // PX4's EKF origin 0.4 m off the take-off spot: home (local) = (-0.4, 0.1) -> scene spawn maps there
+        let sh = home_shift(Some([-0.4, 0.1, 0.0]));
+        let p = fp.shifted(sh).to_local.apply([2.0, 3.0]);
+        assert!((p[0] + 0.4).abs() < 1e-6 && (p[1] - 0.1).abs() < 1e-6);
+        assert_eq!(home_shift(None), [0.0, 0.0]);
+        assert_eq!(home_shift(Some([f32::NAN, 0.0, 0.0])), [0.0, 0.0]);
         // clearance: from the local origin (scene 2,3) south hits the wall at y 0.1 -> 2.9 m;
         // the 0.8 m table is ignored for min_top 1.0 but blocks for min_top 0.5
         let south = -std::f64::consts::FRAC_PI_2;

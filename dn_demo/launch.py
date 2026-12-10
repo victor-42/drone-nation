@@ -108,7 +108,7 @@ class Launcher:
         ros_args = []
         if name == "autonomy" and self.args.avoidance != "vfh":
             ros_args += ["-p", f"avoidance:={self.args.avoidance}"]
-        if name in ("bridge", "autonomy") and inst > 0:       # PX4 instance i: /px4_i/fmu/...
+        if name in ("bridge", "autonomy", "depth") and inst > 0:       # PX4 instance i: /px4_i/fmu/...
             ros_args += ["-p", f"fmu_prefix:=/px4_{inst}/fmu"]
         if name == "bridge" and inst > 0:                      # MAV_SYS_ID of instance i = i + 1
             ros_args += ["-p", f"target_system:={inst + 1}"]

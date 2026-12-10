@@ -54,6 +54,13 @@ SIH_POST_PARAMS = {
     # left the ground; GPS height jumped +-0.5 m. Range height flew the scripted checks best.
     "EKF2_HGT_REF": 2,
     "EKF2_RNG_CTRL": 2,
+    # SIH corrupts its IMU with large white noise (simulator_sih/sih.cpp: accel std 0.5/1.7/1.4 m/s^2, gyro
+    # 0.14/0.07/0.03 rad/s) while EKF2's defaults assume 0.35 m/s^2 / 0.015 rad/s, and its GPS velocity is
+    # good (std <= 0.16 m/s, sensor_gps_sim). Matching the EKF noise model cut the horizontal position jitter
+    # at rest from 0.12/0.23 m to 0.05/0.04 m std (N/E) and the velocity jitter from 0.14/0.32 to 0.06/0.12 m/s.
+    "EKF2_ACC_NOISE": 1.0,
+    "EKF2_GYR_NOISE": 0.1,
+    "EKF2_GPS_V_NOISE": 0.1,
 }
 SIH_EV_PARAMS = {
     # EXPERIMENTAL (--ev): EKF2 on external vision odometry (SIH ground truth sent as MAVLink ODOMETRY,

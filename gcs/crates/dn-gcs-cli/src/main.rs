@@ -830,11 +830,23 @@ impl<'a> Flight<'a> {
                 }
             }
         }
+        // scene -> PX4 local: p - spawn + home (HOME_POSITION = the take-off spot in the local frame;
+        // PX4's EKF origin is not exactly there, see map::home_shift)
+        let home = self.v().home_enu;
+        let shift = if spec.scene_frame {
+            dn_gcs_core::map::home_shift(home)
+        } else {
+            [0.0, 0.0]
+        };
         let local: Vec<[f64; 2]> = spec
             .points
             .iter()
-            .map(|p| [p[0] - spawn[0], p[1] - spawn[1]])
+            .map(|p| [p[0] - spawn[0] + shift[0], p[1] - spawn[1] + shift[1]])
             .collect();
+        self.log(&format!(
+            "frames: spawn {spawn:?}, home {home:?} -> local = scene - spawn + ({:.2}, {:.2})",
+            shift[0], shift[1]
+        ));
         // avoidance layer
         self.s.ros_command(&cmd::set_avoidance(&spec.avoidance));
         let t = Instant::now();
@@ -957,7 +969,8 @@ impl<'a> Flight<'a> {
         self.result(
             "goto",
             ok,
-            json!({"state": m.summary(), "spawn": spawn, "waypoints_scene": spec.points,
+            json!({"state": m.summary(), "spawn": spawn, "home_enu": home, "home_shift": shift,
+                   "waypoints_scene": spec.points,
                    "waypoints_local": local, "avoidance": spec.avoidance, "fly_s": fly_s,
                    "reached_at_s": m.reached_at.iter().map(|t| t - m.events.first().map(|e| e.0).unwrap_or(0.0)).collect::<Vec<_>>(),
                    "start_local": p0, "end_local": p1, "end_error_local_m": err,

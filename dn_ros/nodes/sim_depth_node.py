@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import socket
+import time
 
 import numpy as np
 
@@ -22,8 +23,16 @@ except ImportError as err:  # pragma: no cover
     raise ImportError("dn_ros.nodes.sim_depth_node needs rclpy") from err
 
 from dn_demo.autonomy import body_rotation
-from dn_demo.sensing import FIELDS, POINT_STEP, pack_depth, shift_depth, tier1_depth_camera_config
+from dn_demo.sensing import (
+    FIELDS,
+    POINT_STEP,
+    local_frame_offset,
+    pack_depth,
+    shift_depth,
+    tier1_depth_camera_config,
+)
 from dn_demo.session import GT_PORTS, read_session
+from dn_ros.px4_frames import ned_to_enu
 from dn_sim.scenes.indoor import IndoorSceneGenerator
 from dn_sim.sensors.depth import DepthCamera
 
@@ -32,6 +41,17 @@ class SimDepthNode(Node):
     def __init__(self):
         super().__init__("dn_sim_depth")
         self.declare_parameter("rate_hz", 20.0)
+        # place the cloud with the vehicle's own position estimate (like a real body-mounted camera), see
+        # dn_demo.sensing.local_frame_offset; false = scene minus spawn (true pose, ignores estimator errors)
+        self.declare_parameter("estimate_frame", True)
+        self.declare_parameter("fmu_prefix", "/fmu")     # PX4 SITL instance i > 0: /px4_i/fmu
+        self.est = None                                  # (monotonic time, ENU position)
+        if bool(self.get_parameter("estimate_frame").value):
+            from px4_msgs.msg import VehicleOdometry
+
+            from dn_ros.nodes.px4_bridge_node import PX4_SUB_QOS
+            fmu = str(self.get_parameter("fmu_prefix").value).rstrip("/")
+            self.create_subscription(VehicleOdometry, f"{fmu}/out/vehicle_odometry", self._on_odom, PX4_SUB_QOS)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", GT_PORTS[0]))
         self.sock.setblocking(False)
@@ -57,6 +77,11 @@ class SimDepthNode(Node):
         self.session = info["session"]
         self.get_logger().info(f"scene seed={info['seed']} split={info.get('split')} origin={self.offset.tolist()}")
 
+    def _on_odom(self, msg):
+        p = np.array(msg.position, dtype=float)
+        if np.all(np.isfinite(p)):
+            self.est = (time.monotonic(), ned_to_enu(p))
+
     def _drain(self):
         while True:
             try:
@@ -77,7 +102,8 @@ class SimDepthNode(Node):
         yaw = float(np.arctan2(rot[1, 0], rot[0, 0]))
         now = self.get_clock().now()
         d = self.cam.capture(self.scene, p, yaw, stamp=now.nanoseconds * 1e-9, rng=self.rng, body_rot=rot)
-        d = shift_depth(d, self.offset)
+        est = self.est[1] if self.est is not None and time.monotonic() - self.est[0] < 0.3 else None
+        d = shift_depth(d, local_frame_offset(self.offset, p, est))
         msg = PointCloud2()
         msg.header.stamp = now.to_msg()
         msg.header.frame_id = "dn_local"

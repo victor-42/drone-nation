@@ -192,7 +192,7 @@ mod tests {
         let c = Config::builtin();
         let (_, sim) = c.profile(Some("sim")).unwrap();
         let (_, real) = c.profile(Some("real")).unwrap();
-        assert_eq!(sim.mavlink, "udpout:127.0.0.1:18570");
+        assert_eq!(sim.mavlink, "udpout:127.0.0.1:18570@24570");
         assert!(!sim.zenoh.is_empty() && !sim.simctl.is_empty());
         assert!(real.simctl.is_empty(), "no sim control on the real drone");
         // the indoor profile equals the web GCS profile

@@ -131,10 +131,12 @@ impl MapView {
 
     pub fn show(&mut self, ui: &mut egui::Ui, sn: &Snap, s: &Session, actions: &mut Vec<Action>) {
         self.update_textures(ui.ctx(), s);
+        // sim scene: placed with the measured take-off spot (HOME_POSITION), see map::home_shift
+        let shift = dn_gcs_core::map::home_shift(sn.v.home_enu);
         let floorplan: Option<FloorPlan> = sn
             .sim
             .as_ref()
-            .and_then(|x| x.scene.clone())
+            .and_then(|x| x.scene.as_ref().map(|f| f.shifted(shift)))
             .or_else(|| s.floorplan.clone());
         // toolbar
         ui.horizontal_wrapped(|ui| {
@@ -553,6 +555,7 @@ impl MapView {
         // sim ground truth
         if self.layers.true_pose {
             if let Some(gt) = sn.sim.as_ref().and_then(|s| s.gt_local()) {
+                let gt = [gt[0] + shift[0], gt[1] + shift[1]];
                 painter.circle_stroke(to([gt[0], gt[1]]), 10.0, Stroke::new(1.5, Color32::WHITE));
             }
         }

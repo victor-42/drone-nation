@@ -27,7 +27,22 @@ impl Endpoint {
             .split_once(':')
             .ok_or_else(|| anyhow!("endpoint {s:?}: expected kind:address"))?;
         match kind {
-            "udpout" | "udp" => Ok(Self::UdpOut(check_hostport(rest)?)),
+            "udpout" | "udp" => {
+                // optional fixed local port: udpout:host:port@local_port
+                let (hp, local) = match rest.rsplit_once('@') {
+                    Some((hp, l)) => {
+                        l.parse::<u16>()
+                            .map_err(|_| anyhow!("bad local port {l:?} in {s:?}"))?;
+                        (hp, Some(l))
+                    }
+                    None => (rest, None),
+                };
+                check_hostport(hp)?;
+                Ok(Self::UdpOut(match local {
+                    Some(l) => format!("{hp}@{l}"),
+                    None => hp.to_string(),
+                }))
+            }
             "udpin" => Ok(Self::UdpIn(check_hostport(rest)?)),
             "tcpout" | "tcp" => Ok(Self::TcpOut(check_hostport(rest)?)),
             "serial" => {
@@ -95,17 +110,31 @@ pub struct Udp {
 }
 
 impl Udp {
+    /// udpout to `host:port`, optionally from a fixed local port (`host:port@local_port`). PX4's UDP
+    /// MAVLink instance adopts the FIRST sender (address + port) as its partner for its whole lifetime
+    /// (mavlink_receiver.cpp, v1.14): a GCS that reconnects from a new ephemeral port is never answered.
+    /// A fixed local port lets the CLI and the desktop GCS reconnect (one at a time) to the same PX4.
     pub fn out(addr: &str) -> Result<Self> {
+        let (addr, local) = match addr.rsplit_once('@') {
+            Some((a, l)) => (
+                a,
+                l.parse::<u16>()
+                    .map_err(|_| anyhow!("bad local port {l:?}"))?,
+            ),
+            None => (addr, 0),
+        };
         let remote = addr
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| anyhow!("cannot resolve {addr}"))?;
         let bind: SocketAddr = if remote.is_ipv4() {
-            "0.0.0.0:0".parse()?
+            format!("0.0.0.0:{local}").parse()?
         } else {
-            "[::]:0".parse()?
+            format!("[::]:{local}").parse()?
         };
-        let sock = UdpSocket::bind(bind)?;
+        let sock = UdpSocket::bind(bind).map_err(|e| {
+            anyhow!("udpout {addr}: cannot bind local port {local}: {e} (another GCS running?)")
+        })?;
         Ok(Self {
             sock,
             remote: Some(remote),
@@ -388,5 +417,37 @@ mod tests {
         let n = client.recv(&mut buf, Duration::from_millis(500)).unwrap();
         assert_eq!(&buf[..n], b"back");
         assert_eq!(client.recv(&mut buf, Duration::from_millis(10)).unwrap(), 0);
+    }
+
+    #[test]
+    fn udp_out_fixed_local_port() {
+        assert_eq!(
+            Endpoint::parse("udpout:127.0.0.1:18572@24572").unwrap(),
+            Endpoint::UdpOut("127.0.0.1:18572@24572".into())
+        );
+        assert_eq!(
+            Endpoint::parse("udpout:127.0.0.1:18572@24572")
+                .unwrap()
+                .to_string(),
+            "udpout:127.0.0.1:18572@24572"
+        );
+        assert!(Endpoint::parse("udpout:127.0.0.1:18572@x").is_err());
+        let mut server = Udp::bind_in("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        // pick a free local port, then reconnect twice from it (like CLI runs one after another)
+        let free = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut buf = [0u8; 64];
+        for _ in 0..2 {
+            let mut client = Udp::out(&format!("127.0.0.1:{port}@{free}")).unwrap();
+            assert_eq!(client.local_addr().unwrap().port(), free);
+            client.send(b"hi").unwrap();
+            server.recv(&mut buf, Duration::from_millis(500)).unwrap();
+            // a second client on the same local port at the same time is refused
+            assert!(Udp::out(&format!("127.0.0.1:{port}@{free}")).is_err());
+        }
     }
 }
