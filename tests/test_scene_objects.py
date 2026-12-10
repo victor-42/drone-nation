@@ -67,10 +67,10 @@ def check_scene_objects(sc: Scene):
 def test_seed3_train_bears(scenes):
     sc = scenes[3]
     assert sc.split == "train"
-    assert [o.id for o in sc.objects] == [0, 1, 2, 3, 4]
-    assert [o.room for o in sc.objects] == [0, 2, 0, 2, 1]
-    assert [o.placement for o in sc.objects] == ["beside_furniture", "open_floor", "on_furniture",
-                                                 "open_floor", "beside_furniture"]
+    # pinned to the AOS 7 scene generator (doors 0.8-1.0 m, furniture gaps 0.7-0.9 m, ADR 0008/0010)
+    assert [o.id for o in sc.objects] == [0, 1, 2]
+    assert [o.room for o in sc.objects] == [1, 1, 2]
+    assert [o.placement for o in sc.objects] == ["beside_furniture", "beside_furniture", "open_floor"]
     check_scene_objects(sc)
 
 
@@ -81,9 +81,9 @@ def test_scene_objects_valid(scenes, seed):
 
 def test_scene_dict_has_objects(scenes):
     d = scene_to_dict(scenes[3])
-    assert len(d["objects"]) == 5
+    assert len(d["objects"]) == 3
     o = d["objects"][2]
-    assert o["class"] == "teddy_bear" and o["placement"] == "on_furniture" and len(o["position"]) == 3
+    assert o["class"] == "teddy_bear" and o["placement"] == "open_floor" and len(o["position"]) == 3
 
 
 def test_gcs_scene_fixture_in_sync(scenes):
@@ -131,7 +131,7 @@ def test_usd_bears_survive_reference(scenes, tmp_path):
     UsdGeom.Xform.Define(host, "/World")
     host.DefinePrim("/World/DNScene").GetReferences().AddReference(str(path))
     kids = host.GetPrimAtPath("/World/DNScene/Objects").GetChildren()
-    assert [k.GetName() for k in kids] == [f"teddy_bear_{i:02d}" for i in range(5)]
+    assert [k.GetName() for k in kids] == [f"teddy_bear_{i:02d}" for i in range(len(sc.objects))]
     problems, _ = check_usd_bears(sc, host, root="/World/DNScene/Objects")
     assert not problems
 
@@ -149,9 +149,9 @@ def test_usd_check_catches_bad_stage(scenes, tmp_path):
     st = Usd.Stage.Open(str(path))
     UsdGeom.Imageable(st.GetPrimAtPath("/World/Objects/teddy_bear_01")).MakeInvisible()
     UsdGeom.XformCommonAPI(st.GetPrimAtPath("/World/Objects/teddy_bear_02")).SetTranslate(Gf.Vec3d(9.189, 5.223, 0.5))
-    st.RemovePrim("/World/Objects/teddy_bear_04")
+    st.RemovePrim("/World/Objects/teddy_bear_00")
     problems, _ = check_usd_bears(sc, st)
     text = "\n".join(problems)
     assert "bear 1" in text and "invisible" in text
     assert "bear 2" in text and "bottom" in text
-    assert "[0, 1, 2, 3]" in text
+    assert "[1, 2]" in text and "!= scene [0, 1, 2]" in text

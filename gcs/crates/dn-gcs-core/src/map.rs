@@ -395,18 +395,19 @@ mod tests {
             serde_json::from_str(include_str!("../tests/fixtures/scene_seed3_train.json")).unwrap();
         let fp = FloorPlan::from_scene_json(&v).unwrap();
         assert_eq!(fp.name, "scene seed 3 (train)");
-        assert_eq!(fp.objects.len(), 5);
+        assert_eq!(fp.objects.len(), 3);
         assert!(fp.objects.iter().all(|o| o.label == "teddy_bear"));
         let src = v["objects"].as_array().unwrap();
         for (m, o) in fp.objects.iter().zip(src) {
             assert_eq!(m.x, o["position"][0].as_f64().unwrap());
             assert_eq!(m.y, o["position"][1].as_f64().unwrap());
         }
-        // bear 2 sits on the table: scene (9.189, 5.223); local = scene - spawn
+        // local = scene - spawn (bear 2 of the fixture)
         let s = &v["session"]["spawn"];
+        let (bx, by) = (src[2]["position"][0].as_f64().unwrap(), src[2]["position"][1].as_f64().unwrap());
         let l = fp.to_local.apply([fp.objects[2].x, fp.objects[2].y]);
-        assert!((l[0] - (9.189 - s[0].as_f64().unwrap())).abs() < 1e-3);
-        assert!((l[1] - (5.223 - s[1].as_f64().unwrap())).abs() < 1e-3);
+        assert!((l[0] - (bx - s[0].as_f64().unwrap())).abs() < 1e-3);
+        assert!((l[1] - (by - s[1].as_f64().unwrap())).abs() < 1e-3);
         // objects without a usable position are skipped, a scene without objects has none
         let v2 = json!({"extent": [0.0, 0.0, 1.0, 1.0], "walls": [],
             "objects": [{"id": 0, "class": "teddy_bear", "position": [1.0]}, {"id": 1, "position": [0.5, 0.5, 0.1]}]});
