@@ -97,6 +97,7 @@ class AutonomyConfig:
     plan_margin: float = 4.0          # global path: search window = start/goal bounding box + this (m)
     path_comfort: float = 0.45        # global path: prefer this much more than the inflation radius ...
     path_comfort_cost: float = 4.0    # ... a cell at the inflation boundary costs (1 + this) x its length
+    narrow_speed: float = 0.6         # m/s max closer than inflation + path_comfort to a mapped obstacle
     task: str = "local_nav"
 
 
@@ -162,6 +163,7 @@ class AutonomyCore:
             self.rng = np.random.default_rng(0)
             self.builder.reset()
             self._plan_free = (None, None)       # planner free space of the last plan (sub-goal line of sight)
+            self._plan_clearance = None          # distance to the nearest mapped obstacle (m) of the last plan
 
     def on_state(self, st: StateEstimate):
         with self.lock:
@@ -322,6 +324,13 @@ class AutonomyCore:
                 yaw_sp = math.atan2(self.goal_look_at[1] - pos[1], self.goal_look_at[0] - pos[0])
             if abs(float(angle_diff(yaw_sp, yaw))) > self.cfg.yaw_slow_angle:
                 v[:2] *= 0.3                           # let the camera look where we go first
+            # narrow places (closer to a mapped obstacle than the comfort distance, e.g. doors): slow, so the
+            # drone does not overshoot into the jamb
+            c = self._clearance_at(pos)
+            sp_xy = float(np.linalg.norm(v[:2]))
+            if c is not None and c < self.env.inflation_radius + self.cfg.path_comfort \
+                    and sp_xy > self.cfg.narrow_speed:
+                v[:2] *= self.cfg.narrow_speed / sp_xy
             self.last_v = v
             return VelocitySetpoint(stamp=now, velocity=v, frame=Frame.WORLD, yaw=yaw_sp)
 
@@ -369,6 +378,15 @@ class AutonomyCore:
         self._enter_hold(why)
         self.goal, self.path = None, None
         return self._hold_sp(now, pos)
+
+    def _clearance_at(self, pos: np.ndarray) -> float | None:
+        clr, spec = self._plan_clearance, self._plan_free[1]
+        if clr is None or spec is None:
+            return None
+        ij = spec.world_to_cell(np.asarray(pos, float)[:2])
+        if not spec.in_bounds(ij):
+            return None
+        return float(clr[int(ij[0]), int(ij[1])])
 
     def _current_subgoal(self, pos: np.ndarray) -> np.ndarray:
         z = self.cfg.cruise_z if self.goal is None else float(self.goal[2])
@@ -455,6 +473,7 @@ class AutonomyCore:
             # the sub-goal's line of sight is checked against the comfortable free space (see _global_path)
             comfy = free & (clearance >= self.env.inflation_radius + self.cfg.path_comfort)
             self._plan_free = (comfy, spec)
+            self._plan_clearance = clearance
             self.last_plan_ms = 1000 * (time.perf_counter() - t0)
 
     def _global_path(self, free: np.ndarray, spec, start_xy, goal_xy,
