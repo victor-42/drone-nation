@@ -106,6 +106,7 @@ def main(argv=None):
     ap.add_argument("--instance", type=int, default=0, help="PX4 SITL instance (ports 18570+i, 8888+i)")
     args = ap.parse_args(argv)
 
+    os.environ.setdefault("MAVLINK20", "1")          # ODOMETRY is a MAVLink 2 message
     from pymavlink import mavutil
 
     from dn_sim.scenes.indoor import IndoorSceneGenerator
@@ -132,10 +133,11 @@ def main(argv=None):
     signal.signal(signal.SIGINT, _stop)
 
     # SIH streams the TRUE state as HIL_STATE_QUATERNION to udp 19410+i (px4-rc.mavlink)
-    gt_in = mavutil.mavlink_connection(f"udpin:127.0.0.1:{19410 + args.instance}", source_system=250)
+    gt_in = mavutil.mavlink_connection(f"udpin:127.0.0.1:{19410 + args.instance}", source_system=250,
+                                        dialect="common")
     # vision odometry into PX4's onboard API link (udp 14580+i), as the companion computer would send it
     ev_out = mavutil.mavlink_connection(f"udpout:127.0.0.1:{14580 + args.instance}",
-                                        source_system=args.instance + 1, source_component=197)
+                                        source_system=args.instance + 1, source_component=197, dialect="common")
     rng = np.random.default_rng(args.seed)
     out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     print(f"[sih_app] scene seed={scene.seed} split={scene.split} instance={args.instance} spawn_xy="
