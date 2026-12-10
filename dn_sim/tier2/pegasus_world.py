@@ -1,10 +1,10 @@
-"""Build a Tier 2 world in Isaac Sim + Pegasus: a generated indoor scene, an X500 (or Iris) flown by
+"""Build a Tier 2 world in Isaac Sim + Pegasus: a generated indoor scene, the AOS 7 EVO (or X500 / Iris) flown by
 PX4 SITL, ground-truth state as StateEstimate, and the same depth-camera model as Tier 1 (ray-cast in
 the scene height field at the true pose - the RGB/RTX depth path comes later).
 
 Needs a running SimulationApp (import this module only after `SimulationApp(...)`).
 
-    world, vehicle = make_world(scene, vehicle="x500")
+    world, vehicle = make_world(scene, vehicle="aos7")
     world.reset(); timeline.play()
     st = vehicle_state(vehicle, t)
 """
@@ -30,55 +30,150 @@ from dn_core.config import REPO_ROOT
 from dn_core.interfaces import StateEstimate
 from dn_sim.scenes.export import build_usd_stage, scene_to_dict
 from dn_sim.scenes.spawn import takeoff_position  # noqa: F401  (moved; re-exported for old imports)
-
-# X500 = PX4 Gazebo x500 model.sdf (see dn_sim.vehicle.airframe.pegasus_x500); FLU rotor positions in the
-# PX4 motor order, ESC map omega = 150 + 850 u like SIM_GZ_EC_MIN/MAX of airframe 4001_gz_x500.
-X500 = {"mass": 2.0, "inertia": (0.02167, 0.02167, 0.04), "k": 8.54858e-6, "km": 0.016, "omega_max": 1000.0,
-        "rotor_xy": ((0.174, -0.174), (-0.174, 0.174), (0.174, 0.174), (-0.174, -0.174)),
-        "esc_scale": 850.0, "esc_offset": 150.0}
+from dn_sim.vehicle.airframe import AirframeParams, pegasus_aos7, pegasus_x500
 
 
-class X500Multirotor(Multirotor):
-    """Pegasus' Iris articulation re-parameterised as an X500: body mass/inertia overwritten, rotor thrusts
-    applied on the body at the X500 rotor positions (the Iris rotor links only stay as visuals, their
-    5 g each are subtracted from the body mass)."""
+class PegasusVehicleSpec:
+    """Everything Tier 2 needs to re-parameterise Pegasus' Iris articulation as another quad, derived from a
+    Tier-1 airframe preset (single source of truth): body mass / diagonal inertia, rotor positions (FLU, PX4
+    motor order) and spin directions, thrust k*omega^2 with omega = esc_offset + esc_scale * u (Pegasus
+    input_scaling / zero_position_armed), yaw moment km * thrust, omega_max, first-order motor lag on the
+    rotor thrust, linear + quadratic body drag and angular drag, the PX4 airframe (PX4_SIM_MODEL)."""
+
+    def __init__(self, af: AirframeParams, px4_model: str):
+        self.airframe = af
+        self.px4_model = px4_model
+        self.mass, self.inertia = af.mass, tuple(af.inertia)
+        self.rotor_xy, self.rotor_dir = tuple(af.rotor_xy), tuple(af.rotor_dir)
+        self.k, self.km, self.omega_max = af.motor_constant, af.moment_constant, af.max_rot_velocity
+        self.esc_scale, self.esc_offset = af.esc_omega_scale, af.esc_omega_offset
+        self.motor_tau_up, self.motor_tau_down = af.motor_tau_up, af.motor_tau_down
+        self.drag_linear, self.drag_quadratic = tuple(af.drag_linear), tuple(af.drag_quadratic)
+        self.angular_drag = tuple(af.angular_drag)
+
+    def as_dict(self) -> dict:
+        return {k: v for k, v in self.__dict__.items() if k != "airframe"}
+
+
+# 'x500' = PX4 Gazebo x500 model.sdf on airframe 22001_dn_x500 (ESC map 150 + 850 u like SIM_GZ_EC_MIN/MAX),
+# no motor lag / drag (as validated in ADR 0005); 'aos7' = the AOS 7 EVO (ADR 0009) on airframe 22002_dn_aos7.
+VEHICLES = {"x500": lambda: PegasusVehicleSpec(pegasus_x500(), "dn_x500"),
+            "aos7": lambda: PegasusVehicleSpec(pegasus_aos7(), "dn_aos7")}
+DEFAULT_VEHICLE = "aos7"
+
+
+class ParamMultirotor(Multirotor):
+    """Pegasus' Iris articulation re-parameterised from a PegasusVehicleSpec: body mass/inertia overwritten
+    (set_vehicle_mass), rotor thrusts (with motor lag) applied on the body at the spec's rotor positions, yaw
+    moment and drag computed here (the Iris rotor links only stay as visuals)."""
+
+    def __init__(self, *a, spec: PegasusVehicleSpec, **kw):
+        self.spec = spec
+        self._f = np.zeros(len(spec.rotor_xy))
+        super().__init__(*a, **kw)
 
     def update(self, dt: float):
-        articulation = self.get_dc_interface().get_articulation(self._stage_prefix)
-        if len(self._backends) != 0:
-            ref = self._backends[0].input_reference()
-        else:
-            ref = [0.0] * 4
-        self._thrusters.set_input_reference(ref)
-        forces_z, _, rolling_moment = self._thrusters.update(self._state, dt)
-        rb = self.get_dc_interface().get_rigid_body(self._stage_prefix + "/body")
         import carb
-        for i in range(4):
-            x, y = X500["rotor_xy"][i]
-            self.get_dc_interface().apply_body_force(rb, carb._carb.Float3([0.0, 0.0, float(forces_z[i])]),
+        sp = self.spec
+        articulation = self.get_dc_interface().get_articulation(self._stage_prefix)
+        ref = self._backends[0].input_reference() if len(self._backends) != 0 else [0.0] * 4
+        self._thrusters.set_input_reference(ref)
+        forces_z, _, _ = self._thrusters.update(self._state, dt)       # k * clamp(omega)^2
+        f_cmd = np.asarray(forces_z, dtype=float)
+        tau = np.where(f_cmd > self._f, sp.motor_tau_up, sp.motor_tau_down)
+        self._f = self._f + (f_cmd - self._f) * np.minimum(1.0, dt / np.maximum(tau, 1e-6))
+        rb = self.get_dc_interface().get_rigid_body(self._stage_prefix + "/body")
+        for i, (x, y) in enumerate(sp.rotor_xy):
+            self.get_dc_interface().apply_body_force(rb, carb._carb.Float3([0.0, 0.0, float(self._f[i])]),
                                                      carb._carb.Float3([x, y, 0.0]), False)
-            self.handle_propeller_visual(i, forces_z[i], articulation)
-        self.apply_torque([0.0, 0.0, rolling_moment], "/body")
-        self.apply_force(self._drag.update(self._state, dt), body_part="/body")
+            self.handle_propeller_visual(i, float(self._f[i]), articulation)
+        w = np.asarray(self._state.angular_velocity, dtype=float)
+        yaw = float(-np.dot(np.asarray(sp.rotor_dir), self._f) * sp.km)   # CCW rotor (+1) -> CW reaction
+        self.apply_torque((np.array([0.0, 0.0, yaw]) - np.asarray(sp.angular_drag) * w).tolist(), "/body")
+        v = np.asarray(self._state.linear_body_velocity, dtype=float)
+        drag = -(np.asarray(sp.drag_linear) * v + np.asarray(sp.drag_quadratic) * np.abs(v) * v)
+        self.apply_force(drag.tolist(), body_part="/body")
         for backend in self._backends:
             backend.update(dt)
 
 
-def make_x500_mass(vehicle: Multirotor):
-    from pxr import Gf, Usd, UsdPhysics
+ROTOR_LINK_MASS = 1e-3          # kg: Iris rotor links are visual only (thrust is applied on the body)
+ROTOR_LINK_INERTIA = 1e-7       # kg m^2 (diagonal)
+
+
+def set_vehicle_mass(vehicle: Multirotor, spec: PegasusVehicleSpec) -> dict:
+    """Make the articulation's total mass / inertia equal to the spec. The Iris rotor links are articulation
+    links without a MassAPI, so PhysX gives them a mass from their geometry (~20 g each at ~0.25 m: that
+    doubled the AOS 7's roll/yaw inertia in the first gate run). They get an explicit 1 g mass, and the body
+    mass / inertia are reduced by the rotor links' mass and parallel-axis contribution about the body origin.
+    Returns what was set."""
+    from pxr import Gf, Usd, UsdGeom, UsdPhysics
     stage = omni.usd.get_context().get_stage()
-    rotor_mass = 0.0
-    body = None
+    cache = UsdGeom.XformCache()
+    body, rotors = None, []
     for prim in Usd.PrimRange(stage.GetPrimAtPath(vehicle._stage_prefix)):
-        if prim.HasAPI(UsdPhysics.MassAPI):
+        if prim.HasAPI(UsdPhysics.RigidBodyAPI) or prim.HasAPI(UsdPhysics.MassAPI):
             if str(prim.GetPath()).endswith("/body"):
                 body = prim
             else:
-                rotor_mass += UsdPhysics.MassAPI(prim).GetMassAttr().Get() or 0.0
-    api = UsdPhysics.MassAPI(body)
-    api.GetMassAttr().Set(X500["mass"] - rotor_mass)
-    api.GetDiagonalInertiaAttr().Set(Gf.Vec3f(*X500["inertia"]))
-    return rotor_mass
+                rotors.append(prim)
+    inv = cache.GetLocalToWorldTransform(body).GetInverse()
+    rotor_mass, d_inertia, links = 0.0, np.zeros(3), []
+    for r in rotors:
+        api = UsdPhysics.MassAPI.Apply(r)
+        api.CreateMassAttr().Set(ROTOR_LINK_MASS)
+        api.CreateDiagonalInertiaAttr().Set(Gf.Vec3f(ROTOR_LINK_INERTIA, ROTOR_LINK_INERTIA, ROTOR_LINK_INERTIA))
+        p = np.array(inv.Transform(cache.GetLocalToWorldTransform(r).ExtractTranslation()))
+        rotor_mass += ROTOR_LINK_MASS
+        d_inertia += ROTOR_LINK_MASS * np.array([p[1] ** 2 + p[2] ** 2, p[0] ** 2 + p[2] ** 2, p[0] ** 2 + p[1] ** 2]) \
+            + ROTOR_LINK_INERTIA
+        links.append({"path": str(r.GetPath()), "pos_body": p.tolist()})
+    inertia = np.array(spec.inertia) - d_inertia
+    api = UsdPhysics.MassAPI.Apply(body)
+    api.CreateMassAttr().Set(spec.mass - rotor_mass)
+    api.CreateDiagonalInertiaAttr().Set(Gf.Vec3f(*map(float, inertia)))
+    return {"body_mass": spec.mass - rotor_mass, "body_inertia": inertia.tolist(), "rotor_mass": rotor_mass,
+            "rotor_inertia_contribution": d_inertia.tolist(), "rotor_links": links, "total_mass": spec.mass,
+            "total_inertia": list(spec.inertia)}
+
+
+def physx_mass_report(vehicle: Multirotor) -> list[dict]:
+    """Mass / principal moments of every articulation link as PhysX sees them (call after a few steps)."""
+    dc = vehicle.get_dc_interface()
+    art = dc.get_articulation(vehicle._stage_prefix)
+    out = []
+    for i in range(dc.get_articulation_body_count(art)):
+        b = dc.get_articulation_body(art, i)
+        pr = dc.get_rigid_body_properties(b)
+        out.append({"name": dc.get_rigid_body_name(b), "mass": float(pr.mass),
+                    "moment": [float(pr.moment.x), float(pr.moment.y), float(pr.moment.z)]})
+    return out
+
+
+def spawn_vehicle(name: str, stage_path: str, vehicle_id: int, position, yaw: float, *, px4_dir: str,
+                  px4_autolaunch: bool = True):
+    """Spawn 'iris' (Pegasus as shipped) or a PegasusVehicleSpec preset ('x500', 'aos7') flown by PX4 SITL
+    instance `vehicle_id`. Returns (vehicle, mass_info or None)."""
+    cfg = MultirotorConfig()
+    backend = {"vehicle_id": vehicle_id, "px4_autolaunch": px4_autolaunch, "px4_dir": px4_dir,
+               "px4_vehicle_model": "gazebo-classic_iris"}
+    quat = Rotation.from_euler("XYZ", [0.0, 0.0, yaw]).as_quat()
+    if name == "iris":
+        cfg.backends = [PX4MavlinkBackend(PX4MavlinkBackendConfig(backend))]
+        return Multirotor(stage_path, ROBOTS["Iris"], vehicle_id, list(position), quat, config=cfg), None
+    if name not in VEHICLES:
+        raise ValueError(f"unknown vehicle {name!r}; choose iris or one of {sorted(VEHICLES)}")
+    sp = VEHICLES[name]()
+    n = len(sp.rotor_xy)
+    backend.update({"px4_vehicle_model": sp.px4_model, "input_scaling": [sp.esc_scale] * n,
+                    "zero_position_armed": [sp.esc_offset] * n})
+    cfg.thrust_curve = QuadraticThrustCurve({
+        "rotor_constant": [sp.k] * n, "rolling_moment_coefficient": [sp.k * sp.km] * n,
+        "rot_dir": [-int(d) for d in sp.rotor_dir], "max_rotor_velocity": [sp.omega_max] * n})
+    cfg.drag = LinearDrag([0.0, 0.0, 0.0])                          # drag is applied by ParamMultirotor
+    cfg.backends = [PX4MavlinkBackend(PX4MavlinkBackendConfig(backend))]
+    v = ParamMultirotor(stage_path, ROBOTS["Iris"], vehicle_id, list(position), quat, config=cfg, spec=sp)
+    return v, set_vehicle_mass(v, sp)
 
 
 def scene_usd(scene, out_dir: str | Path | None = None) -> Path:
@@ -111,12 +206,12 @@ def add_scene(scene, prim_path: str = "/World/DNScene"):
     return usd
 
 
-def make_world(scene=None, vehicle: str = "x500", *, px4_dir: str | None = None, vehicle_id: int = 0,
+def make_world(scene=None, vehicle: str = DEFAULT_VEHICLE, *, px4_dir: str | None = None, vehicle_id: int = 0,
                start=None, start_yaw: float | None = None, px4_autolaunch: bool = True):
     """Create the Pegasus world, load `scene` (dn_sim.scenes.indoor.Scene; None = empty ground) and spawn
-    the vehicle at the scene start (or `start`). Returns (world, vehicle). PX4 instance `vehicle_id`
-    listens on the usual SITL ports (MAVLink offboard 14540+id, GCS 14550+id; uXRCE-DDS client to agent
-    udp 8888 if the airframe starts it)."""
+    `vehicle` ('aos7' default, 'x500', 'iris') at the scene start (or `start`). Returns (world, vehicle).
+    PX4 instance `vehicle_id` listens on the usual SITL ports (MAVLink offboard 14540+id, GCS 14550+id;
+    uXRCE-DDS client to agent udp 8888 if the airframe starts it)."""
     pg = PegasusInterface()
     pg._world = World(**pg._world_settings)
     world = pg.world
@@ -133,25 +228,9 @@ def make_world(scene=None, vehicle: str = "x500", *, px4_dir: str | None = None,
     if start_yaw is None:
         start_yaw = float(scene.start_yaw) if scene is not None else 0.0
     px4_dir = px4_dir or os.environ.get("PX4_ROOT", pg.px4_path)
-    cfg = MultirotorConfig()
-    backend = {"vehicle_id": vehicle_id, "px4_autolaunch": px4_autolaunch, "px4_dir": px4_dir,
-               "px4_vehicle_model": "gazebo-classic_iris"}
-    cls = Multirotor
-    if vehicle == "x500":
-        backend.update({"px4_vehicle_model": "dn_x500", "input_scaling": [X500["esc_scale"]] * 4,
-                        "zero_position_armed": [X500["esc_offset"]] * 4})
-        cfg.thrust_curve = QuadraticThrustCurve({
-            "rotor_constant": [X500["k"]] * 4, "rolling_moment_coefficient": [X500["k"] * X500["km"]] * 4,
-            "rot_dir": [-1, -1, 1, 1], "max_rotor_velocity": [X500["omega_max"]] * 4})
-        cfg.drag = LinearDrag([0.0, 0.0, 0.0])
-        cls = X500Multirotor
-    elif vehicle != "iris":
-        raise ValueError(vehicle)
-    cfg.backends = [PX4MavlinkBackend(PX4MavlinkBackendConfig(backend))]
-    v = cls(f"/World/quadrotor{vehicle_id}", ROBOTS["Iris"], vehicle_id, [float(start[0]), float(start[1]), 0.07],
-            Rotation.from_euler("XYZ", [0.0, 0.0, start_yaw]).as_quat(), config=cfg)
-    if vehicle == "x500":
-        make_x500_mass(v)
+    v, _ = spawn_vehicle(vehicle, f"/World/quadrotor{vehicle_id}", vehicle_id,
+                         [float(start[0]), float(start[1]), 0.07], start_yaw, px4_dir=px4_dir,
+                         px4_autolaunch=px4_autolaunch)
     return world, v
 
 

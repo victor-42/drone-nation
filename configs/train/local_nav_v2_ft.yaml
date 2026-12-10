@@ -1,0 +1,18 @@
+# sim-v2 fine-tune (ADR 0014): warm start from the phase3-aos7 policy (AOS 7 + range rig, schema v2, 2.5D scenes)
+# into the 3D v2 task (schema v3: voxel flats, ToF failure modes, VIO drift). Requested by the manager agent instead
+# of the from-scratch run (local_nav_v2.yaml). Run AFTER phase3-aos7's main run has finished:
+#   $ISAACSIM_PYTHON -m dn_learning.train_local_nav --config configs/train/local_nav_v2_ft.yaml --name v2_ft
+#   (init_from=<run id>:best to pick another phase3-aos7 checkpoint)
+_include: local_nav_v2.yaml
+init_from: "20261210-134340_p3a_main_a4139e3b4fa1:best"
+init_from_schema_transfer: true
+stages:
+  - name: v2ft_clutter_reduced
+    iterations: 100
+    env_overrides: {collision_mode: hard, flat.clutter: 1.0}
+  - name: v2ft_px4_static
+    iterations: 250
+    env_overrides: {vehicle_model: px4_like}
+  - name: v2ft_px4_people
+    iterations: 400
+    env_overrides: {flat.num_dynamic_actors: [0, 3]}

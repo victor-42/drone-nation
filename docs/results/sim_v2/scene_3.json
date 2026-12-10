@@ -1,0 +1,117 @@
+{
+ "seed": 3,
+ "split": "train",
+ "size": [
+  0.0,
+  0.0,
+  13.2,
+  10.5
+ ],
+ "rooms": 11,
+ "doors": 11,
+ "furniture": 34,
+ "objects": 3,
+ "placements": [
+  "on_furniture",
+  "on_furniture",
+  "on_furniture"
+ ],
+ "generator": "flat_v2",
+ "room_types": [
+  "bath",
+  "bedroom",
+  "kids_room",
+  "bath",
+  "office",
+  "kitchen",
+  "kids_room",
+  "living",
+  "kids_room",
+  "kids_room",
+  "corridor"
+ ],
+ "floor_area_m2": 127.0,
+ "doors_closed": 1,
+ "doors_half": 5,
+ "door_widths": [
+  0.88,
+  0.87,
+  0.86,
+  0.97,
+  0.83,
+  0.87,
+  0.95,
+  0.96,
+  0.96,
+  0.85,
+  0.93
+ ],
+ "sealed_rooms": [],
+ "distractors": [
+  "cushion",
+  "plush_toy",
+  "plush_toy"
+ ],
+ "parts": 1538,
+ "objects_detail": [
+  {
+   "id": 0,
+   "pos": [
+    4.75,
+    1.59,
+    0.67
+   ],
+   "placement": "on_furniture",
+   "room": 1,
+   "room_type": "bedroom"
+  },
+  {
+   "id": 1,
+   "pos": [
+    9.85,
+    9.24,
+    0.68
+   ],
+   "placement": "on_furniture",
+   "room": 8,
+   "room_type": "kids_room"
+  },
+  {
+   "id": 2,
+   "pos": [
+    9.14,
+    6.61,
+    0.62
+   ],
+   "placement": "on_furniture",
+   "room": 8,
+   "room_type": "kids_room"
+  }
+ ],
+ "distractors_detail": [
+  {
+   "class": "cushion",
+   "pos": [
+    12.09,
+    8.77,
+    0.69
+   ]
+  },
+  {
+   "class": "plush_toy",
+   "pos": [
+    4.63,
+    5.82,
+    1.01
+   ]
+  },
+  {
+   "class": "plush_toy",
+   "pos": [
+    12.91,
+    6.9,
+    0.21
+   ]
+  }
+ ]
+}

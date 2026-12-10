@@ -23,7 +23,11 @@ All processes (Isaac, PX4, agent, nodes) are stopped; logs stay in `$DN_RUNS_DIR
 
 Options (`tools/demo.sh --help`): `--rtf 1` (the sim never runs faster than real time; 0 = unlimited),
 `--render-hz 30` (viewport frames per simulated second), `--camera follow|top|free`, `--headless`,
-`--no-gcs` (leave PX4's GCS link to QGroundControl), `--no-profile`, `--gcs-url`, `--port`.
+`--no-gcs` (leave PX4's GCS link to QGroundControl), `--no-profile`, `--gcs-url`, `--port`,
+`--vehicle aos7|x500|iris` (default aos7, ADR 0009), `--instance i` (PX4 SITL instance i next to another
+demo: XRCE udp 8888+i, topics /px4_i/fmu, GCS udp 18570+i; also set `ROS_DOMAIN_ID`, `--port`, `--demo-dir`).
+Scripted check: `$DN_PY -m tools.demo_check --url http://127.0.0.1:<port> [--timeout-scale N]` (N > 1 when the
+sim runs slower than real time).
 
 Start-up takes ~25-60 s (Isaac + PX4); wait until the header shows `PX4 link ok` and
 `sim: running`, then ~15 s more for the EKF before arming.

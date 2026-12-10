@@ -22,7 +22,10 @@ from dn_sim.sensors.depth import camera_rotation
 
 @dataclass
 class DetectorConfig:
-    hfov_deg: float = 69.0          # RGB camera FOV (D435 colour)
+    # Detection stays EMULATED (noisy ground truth, ADR 0008/0010). On the first AOS 7 flights it runs REMOTELY:
+    # an image is streamed over WiFi and the detector runs off-board on the ground PC. The image source on the
+    # drone is still open, so the frustum stays the previous RGB camera's (assumption, unchanged numbers).
+    hfov_deg: float = 69.0          # RGB camera FOV (D435-colour-like; AOS 7 image source still open)
     vfov_deg: float = 42.0
     mount_pitch_deg: float = -15.0
     max_range: float = 5.0
@@ -34,8 +37,11 @@ class DetectorConfig:
     fp_rate: float = 0.02           # expected false positives per frame
     pos_sigma_base: float = 0.05
     pos_sigma_per_m: float = 0.04
-    latency: float = 0.1            # s
-    calibration_note: str = "uncalibrated defaults; calibrate against YOLO (phase 4)"
+    # ASSUMPTION (ADR 0010): remote detection = capture + encode + WiFi uplink + off-board inference + result
+    # downlink ~0.3 s (was 0.1 s for on-board inference). Replace with the measured end-to-end latency.
+    latency: float = 0.3            # s
+    calibration_note: str = ("uncalibrated defaults; calibrate against YOLO (phase 4); latency 0.3 s = assumed "
+                             "remote (WiFi + off-board) detection path, ADR 0010")
 
 
 class NoisyGTDetector:

@@ -21,10 +21,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from dn_core.grid import GridSpec
+
+if TYPE_CHECKING:
+    from dn_core.voxel_world import VoxelWorld
 
 SPLITS = ("train", "val", "test")
 
@@ -73,6 +77,10 @@ CATALOG: tuple[FurnitureKind, ...] = (
 )
 
 
+def _against_wall(kind_name: str) -> bool:
+    return any(k.against_wall for k in CATALOG if k.name == kind_name)
+
+
 # --------------------------------------------------------------------------- config
 @dataclass
 class SceneConfig:
@@ -83,9 +91,16 @@ class SceneConfig:
     wall_thickness: float = 0.10
     min_room_size: float = 3.0
     max_rooms: int = 6
-    door_width: tuple[float, float] = (1.3, 1.7)   # X500 needs >= 2*(0.38+0.1); see PLAN §8 decision 1
+    door_width: tuple[float, float] = (0.80, 1.00)  # real interior doors; AOS 7 EVO needs >= 2*(0.24+0.10)
     extra_door_prob: float = 0.3
-    door_keepout: float = 1.0
+    door_keepout: float = 1.0         # free floor in front of / behind every door (m)
+    # free space between furniture pieces (ADR 0010, AOS 7 EVO radius 0.24 m, planning inflation 0.34 m):
+    # a gap is drawn per piece from `furniture_gap` = realistic narrow passages (>= 2 x 0.34 m is plannable);
+    # two wall-standing pieces may form a narrower niche (`wall_furniture_gap`, not a passage). Free-standing
+    # pieces keep `furniture_wall_margin` to the walls (also a passage).
+    furniture_gap: tuple[float, float] = (0.70, 0.90)
+    wall_furniture_gap: float = 0.5
+    furniture_wall_margin: tuple[float, float] = (0.70, 0.90)
     furniture_per_room: tuple[int, int] = (2, 5)
     num_objects: tuple[int, int] = (3, 5)
     object_class: str = "teddy_bear"
@@ -209,6 +224,26 @@ class Scene:
     start_position: np.ndarray  # (3,)
     start_yaw: float
     dynamic_actors: list[DynamicActor] = field(default_factory=list)
+    # ---- sim-v2 (ADR 0013), None/empty for 2.5D scenes. `height` stays a valid 2.5D projection.
+    voxels: VoxelWorld | None = None        # true 3D occupancy (5 cm voxels)
+    parts: list = field(default_factory=list)          # 3D boxes (Part) the voxels were built from (render/USD)
+    material: np.ndarray | None = None      # (nx, ny) uint8 surface material: 0 normal, 1 dark, 2 reflective
+    room_types: list[str] = field(default_factory=list)
+    distractors: list[SceneObject] = field(default_factory=list)   # bear look-alikes (cushions, plush toys)
+    generator: str = "indoor_v1"
+
+    @property
+    def is_3d(self) -> bool:
+        return self.voxels is not None
+
+    def world(self) -> VoxelWorld:
+        """VoxelWorld of the scene (built from the height field for 2.5D scenes, cached)."""
+        if self.voxels is not None:
+            return self.voxels
+        if "_world_cache" not in self.__dict__:
+            from dn_core.voxel_world import VoxelWorld
+            self.__dict__["_world_cache"] = VoxelWorld.from_heightfield(self.height, self.spec, self.ceiling)
+        return self.__dict__["_world_cache"]
 
     def obstacle_mask(self, z_lo: float) -> np.ndarray:
         """Cells with something rising above z_lo (i.e. relevant at flight height >= z_lo)."""
@@ -435,20 +470,21 @@ class IndoorSceneGenerator:
                 if placed >= n:
                     break
                 kind = kinds[int(rng.choice(len(kinds), p=weights))]
-                box = self._sample_box(rng, kind, room)
+                box = self._sample_box(rng, kind, room, float(rng.uniform(*c.furniture_wall_margin)))
                 if box is None:
                     continue
                 if any(box.overlaps(o, gap=0.05) for o in keepouts):
                     continue
-                gap = 0.5 if kind.against_wall else 0.8   # leave walkable gaps between pieces
-                if any(box.overlaps(o, gap=gap) for o in boxes):
+                gap = float(rng.uniform(*c.furniture_gap))      # leave flyable / walkable gaps between pieces
+                if any(box.overlaps(o, gap=c.wall_furniture_gap if (kind.against_wall and _against_wall(o.kind))
+                                    else gap) for o in boxes):
                     continue
                 boxes.append(box)
                 placed += 1
         return boxes
 
     @staticmethod
-    def _sample_box(rng, kind: FurnitureKind, room: Room) -> Box | None:
+    def _sample_box(rng, kind: FurnitureKind, room: Room, wall_margin: float = 0.6) -> Box | None:
         lx = float(rng.uniform(*kind.size_x))
         ly = float(rng.uniform(*kind.size_y))
         h = float(rng.uniform(*kind.height))
@@ -468,7 +504,7 @@ class IndoorSceneGenerator:
             return Box(x0, y0, x0 + lx, y0 + ly, h, kind.name, room.id)
         if rng.random() < 0.5:
             lx, ly = ly, lx
-        m = 0.6
+        m = wall_margin
         if room.x1 - room.x0 < lx + 2 * m or room.y1 - room.y0 < ly + 2 * m:
             return None
         x0 = float(rng.uniform(room.x0 + m, room.x1 - m - lx))

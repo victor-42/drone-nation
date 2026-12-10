@@ -97,7 +97,8 @@ class Launcher:
             return ProcSpec("zenoh", cmd, env=env, stop_signal=signal.SIGTERM, stop_timeout=3)
         if name == "sim":
             cmd = [self.isaac_py, "-m", "dn_demo.sim_app", "--seed", str(seed), "--camera", self.args.camera,
-                   "--rtf", str(self.args.rtf), "--render-hz", str(self.args.render_hz)]
+                   "--rtf", str(self.args.rtf), "--render-hz", str(self.args.render_hz),
+                   "--vehicle", getattr(self.args, "vehicle", "aos7"), "--instance", str(inst)]
             if split:
                 cmd += ["--split", split]
             if self.args.headless:
@@ -233,6 +234,8 @@ def main(argv=None):
     ap.add_argument("--sim", choices=["isaac", "sih"], default="isaac",
                     help="simulator backend: isaac (Isaac Sim + Pegasus, GPU) | sih (PX4's built-in SIH physics, "
                          "no GPU, no rendering, no scene collisions - for GCS/link work)")
+    ap.add_argument("--vehicle", choices=["aos7", "x500", "iris"], default="aos7",
+                    help="Pegasus vehicle preset (aos7 = AOS 7 EVO on airframe 22002_dn_aos7, ADR 0009)")
     ap.add_argument("--instance", type=int, default=0,
                     help="PX4 SITL instance i (MAVLink GCS udp 18570+i, XRCE udp 8888+i, topics /px4_i/fmu); "
                          "i > 0 runs next to another demo - also set ROS_DOMAIN_ID and --demo-dir/--port")
@@ -243,6 +246,7 @@ def main(argv=None):
         os.environ["DN_DEMO_DIR"] = str(Path(args.demo_dir).expanduser())
     if args.instance > 0:
         os.environ.setdefault("DN_GT_PORTS", f"{14660 + 10 * args.instance},{14661 + 10 * args.instance}")
+        os.environ.setdefault("PX4_UXRCE_DDS_PORT", str(8888 + args.instance))   # PX4 client -> our agent
         if args.gcs_url == "udpout:127.0.0.1:18570":
             args.gcs_url = f"udpout:127.0.0.1:{18570 + args.instance}"
     seed, split = choose_scene(None if args.random else (3 if args.seed is None else args.seed), args.split)

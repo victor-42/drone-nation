@@ -15,7 +15,7 @@ from dn_core.planning.distance import clearance_map
 @dataclass
 class FlightEnvelope:
     cruise_z: float = 1.3            # m above floor
-    robot_radius: float = 0.38       # horizontal radius incl. props (X500 v2: 0.25 m arm + 5" prop)
+    robot_radius: float = 0.24       # horizontal radius incl. props (AOS 7 EVO: 146.5 mm + 3.5" prop; ADR 0008)
     safety_margin: float = 0.10      # extra horizontal margin for planning
     vertical_clearance: float = 0.35  # obstacles whose top is within this below cruise_z still count
 

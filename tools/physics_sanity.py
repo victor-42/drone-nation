@@ -3,8 +3,9 @@
 Scripted, non-learned checks on the Tier-1 vehicle model. Run before every
 training job and in CI:
 
-    python -m tools.physics_sanity            # nominal airframe
+    python -m tools.physics_sanity                       # default vehicle (AOS 7 EVO + its PX4 tune)
     python -m tools.physics_sanity --randomized --n 16
+    python -m tools.physics_sanity --airframe x500       # Tier-2 X500 + PX4 v1.14 default gains
 
 Exit code 0 only if every check passes. Thresholds are deliberately loose
 "is this physically plausible" bounds, not tuning targets; the tight
@@ -21,7 +22,7 @@ from dataclasses import asdict, dataclass
 import numpy as np
 import torch
 
-from dn_sim.vehicle.airframe import VehicleConfig
+from dn_sim.vehicle.airframe import VehicleConfig, vehicle_aos7, vehicle_x500
 from dn_sim.vehicle.px4_like import G, PX4LikeQuad
 from dn_sim.vehicle.sysid import fit_fopdt, record_step_response, step_metrics
 from dn_sim.vehicle.torch_math import tilt_of, wrap_to_pi
@@ -41,7 +42,9 @@ def run_checks(cfg: VehicleConfig, n: int = 4, seed: int = 0) -> list[Check]:
     # 1) parameter plausibility (the 47-tonne bug)
     checks.append(Check("mass_plausible", 0.1 <= af.mass <= 25.0, af.mass, "0.1..25 kg"))
     tw = af.thrust_to_weight
-    checks.append(Check("thrust_to_weight", 1.4 <= tw <= 6.0, round(tw, 3), "1.4..6"))
+    # upper bound 8: a light 7" quad on 6S (AOS 7 EVO, ADR 0009) has T/W ~6; racing-class quads reach ~8.
+    # (Was 1.4..6, sized around the X500's 1.74 - the AOS 7's 6.1 is real, not a unit error.)
+    checks.append(Check("thrust_to_weight", 1.4 <= tw <= 8.0, round(tw, 3), "1.4..8"))
     checks.append(Check("hover_thrust", 0.15 <= af.hover_thrust <= 0.75, round(af.hover_thrust, 3), "0.15..0.75"))
     inertia_ratio = af.inertia[0] / (af.mass * max(abs(af.rotor_xy[0][0]), 1e-3) ** 2)
     checks.append(Check("inertia_vs_mass_arm", 0.05 <= inertia_ratio <= 2.0, round(inertia_ratio, 3),
@@ -54,8 +57,11 @@ def run_checks(cfg: VehicleConfig, n: int = 4, seed: int = 0) -> list[Check]:
     model.reset(ids, pos=torch.tensor([[0.0, 0.0, 50.0]] * n), resample=False)
     model.motor_f[:] = 0
     v0 = model.vel[:, 2].clone()
+    # motors stopped: with an ESC map (armed idle omega = offset > 0) a zero command still spins the rotors,
+    # so command the u that gives omega = 0
+    f_off = -af.esc_omega_offset / af.esc_omega_scale * model.f_max if af.esc_omega_scale > 0 else 0.0
     for _ in range(50):
-        model._plant(torch.zeros(n, 4))
+        model._plant(torch.full((n, 4), f_off))
     a = float(((model.vel[:, 2] - v0) / (50 * model.dt)).mean())
     checks.append(Check("free_fall_accel", abs(a + G) < 0.3, round(a, 3), "-9.81 +- 0.3 (small drag)"))
 
@@ -135,8 +141,9 @@ def main(argv=None) -> int:
     ap.add_argument("--randomized", action="store_true")
     ap.add_argument("--n", type=int, default=4)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--airframe", choices=["aos7", "x500"], default="aos7")
     args = ap.parse_args(argv)
-    cfg = VehicleConfig()
+    cfg = {"aos7": vehicle_aos7, "x500": vehicle_x500}[args.airframe]()
     cfg.randomization.enabled = args.randomized
     checks = run_checks(cfg, n=args.n)
     if args.json:
@@ -145,7 +152,8 @@ def main(argv=None) -> int:
         for c in checks:
             print(f"[{'PASS' if c.ok else 'FAIL'}] {c.name:28s} {c.value!s:40.40s} expected {c.expected}")
     failed = [c for c in checks if not c.ok]
-    print(f"{len(checks) - len(failed)}/{len(checks)} checks passed")
+    print(f"{args.airframe}{' randomized' if args.randomized else ''}: "
+          f"{len(checks) - len(failed)}/{len(checks)} checks passed")
     return 0 if not failed else 1
 
 

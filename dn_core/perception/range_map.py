@@ -3,7 +3,7 @@
 `LocalObstacleMemory` keeps recent depth returns (world frame, voxel-downsampled,
 time-limited) and re-bins them around the *current* pose every step. That gives
 the 360 deg, ego-motion-compensated "sector memory" of v0 (which carried over,
-lessons §10) from a forward-facing camera. Points that a newer frame sees
+lessons §10) from the range sensors (AOS 7 rig: front ToF + 3 multizone ToF, ADR 0008/0010). Points that a newer frame sees
 through are removed (dynamic obstacles leave the memory).
 """
 from __future__ import annotations
@@ -45,23 +45,54 @@ def to_heading_frame(points_world: np.ndarray, position: np.ndarray, yaw: float)
 
 
 class LocalObstacleMemory:
-    def __init__(self, spec: RangeMapSpec, voxel: float = 0.1, max_points: int = 20000):
+    """Recent depth returns (world frame) re-binned around the current pose.
+
+    Two clearing modes for points a newer frame sees through:
+      * zone mode (multizone range rig, ADR 0010): frames carry `sensor`, `rotation` and `zone`
+        (dn_core.sensor_rig.zones_to_depth_points); a memory point is dropped if it lies inside a zone of a
+        sensor in this frame whose measured range is > its distance + tol (same rule as the Tier-1 env,
+        per sensor with its own origin and zone widths);
+      * cone mode (dense depth images, legacy): nearest ray within `cone_deg` measured beyond the point.
+    `for_rig()` builds the memory exactly like the Tier-1 env keeps it (no voxel downsampling), so the
+    deployable range map equals the training one (tests/test_policy_io.py)."""
+
+    def __init__(self, spec: RangeMapSpec, voxel: float | None = 0.1, max_points: int = 20000,
+                 sensors: list | None = None, tol: float = 0.2, cone_deg: float = 2.5):
         self.spec = spec
         self.voxel = voxel
         self.max_points = max_points
+        self.sensors = {s.name: s for s in (sensors or [])}
+        self.tol = tol
+        self.cone_deg = cone_deg
         self.points = np.zeros((0, 3))
         self.stamps = np.zeros(0)
 
-    def insert(self, depth: DepthPoints, clear_through: bool = True):
-        pts = depth.points[depth.hit]
+    @classmethod
+    def for_rig(cls, spec: RangeMapSpec, sensors: list, max_points: int = 20000) -> LocalObstacleMemory:
+        return cls(spec, voxel=None, max_points=max_points, sensors=sensors)
+
+    def insert(self, depth: DepthPoints | list[DepthPoints], clear_through: bool = True):
+        self.insert_frame(depth if isinstance(depth, (list, tuple)) else [depth], clear_through)
+
+    def insert_frame(self, frames: list[DepthPoints], clear_through: bool = True):
+        """One sensing step (all sensors at the same time): clear with every frame first, then add all
+        returns, so one sensor never clears another sensor's simultaneous returns."""
+        if not frames:
+            return
         if clear_through and len(self.points):
-            self._clear(depth)
-        if len(pts):
-            self.points = np.concatenate([self.points, pts])
-            self.stamps = np.concatenate([self.stamps, np.full(len(pts), depth.stamp)])
-        keep = self.stamps >= depth.stamp - self.spec.memory_s
+            see = np.zeros(len(self.points), dtype=bool)
+            for d in frames:
+                see |= self._see_through(d)
+            self.points, self.stamps = self.points[~see], self.stamps[~see]
+        for d in frames:
+            pts = np.asarray(d.points, dtype=float).reshape(-1, 3)[np.asarray(d.hit, dtype=bool)]
+            if len(pts):
+                self.points = np.concatenate([self.points, pts])
+                self.stamps = np.concatenate([self.stamps, np.full(len(pts), d.stamp)])
+        now = max(d.stamp for d in frames)
+        keep = self.stamps >= now - self.spec.memory_s - 1e-6
         self.points, self.stamps = self.points[keep], self.stamps[keep]
-        if len(self.points):
+        if self.voxel and len(self.points):
             key = np.floor(self.points / self.voxel).astype(np.int64)
             # keep the newest point per voxel
             order = np.argsort(-self.stamps, kind="stable")
@@ -69,16 +100,35 @@ class LocalObstacleMemory:
             sel = order[first]
             self.points, self.stamps = self.points[sel], self.stamps[sel]
         if len(self.points) > self.max_points:
-            newest = np.argsort(-self.stamps)[:self.max_points]
+            newest = np.argsort(-self.stamps, kind="stable")[:self.max_points]
             self.points, self.stamps = self.points[newest], self.stamps[newest]
 
-    def _clear(self, depth: DepthPoints, tol: float = 0.2, cone_deg: float = 2.5):
+    def _see_through(self, depth: DepthPoints) -> np.ndarray:
+        if len(self.points) == 0:
+            return np.zeros(0, dtype=bool)
+        spec = self.sensors.get(depth.sensor) if depth.sensor is not None else None
+        if spec is not None and depth.rotation is not None and depth.zone is not None:
+            return self._see_through_zones(depth, spec)
+        return self._see_through_cone(depth)
+
+    def _see_through_zones(self, depth: DepthPoints, s) -> np.ndarray:
+        from dn_core.sensor_rig import zone_index
+        origin = np.asarray(depth.origin, dtype=float)
+        zr = np.full(s.n_zones, -np.inf)
+        if len(depth.points):
+            zr[np.asarray(depth.zone, dtype=np.int64)] = np.linalg.norm(np.asarray(depth.points) - origin, axis=1)
+        ps = (self.points - origin) @ np.asarray(depth.rotation, dtype=float)       # world -> sensor frame
+        z, inside = zone_index(s, ps)
+        return inside & (zr[z] > np.linalg.norm(ps, axis=1) + self.tol)
+
+    def _see_through_cone(self, depth: DepthPoints) -> np.ndarray:
         """Drop memory points that the new frame sees through (a ray passes beyond them)."""
-        vec = depth.points - depth.origin
+        out = np.zeros(len(self.points), dtype=bool)
+        vec = np.asarray(depth.points, dtype=float).reshape(-1, 3) - depth.origin
         rng = np.linalg.norm(vec, axis=1)
         ok = rng > 1e-6
         if not ok.any():
-            return
+            return out
         dirs = vec[ok] / rng[ok, None]
         rng = rng[ok]
         mv = self.points - depth.origin
@@ -86,9 +136,8 @@ class LocalObstacleMemory:
         md = mv / np.maximum(mr[:, None], 1e-9)
         cosang = md @ dirs.T                               # (M, R)
         k = np.argmax(cosang, axis=1)
-        close = cosang[np.arange(len(k)), k] >= math.cos(math.radians(cone_deg))
-        seen_through = close & (rng[k] > mr + tol)
-        self.points, self.stamps = self.points[~seen_through], self.stamps[~seen_through]
+        close = cosang[np.arange(len(k)), k] >= math.cos(math.radians(self.cone_deg))
+        return close & (rng[k] > mr + self.tol)
 
     def range_map(self, position: np.ndarray, yaw: float, stamp: float) -> RangeMap:
         rel = to_heading_frame(self.points, position, yaw) if len(self.points) else np.zeros((0, 3))

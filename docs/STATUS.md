@@ -1,6 +1,7 @@
 # Status of the v1 draft
 
-*Last updated 2026-12-09. Branch `phase3` (phase-3 section below; the rest as on `main`).*
+*Last updated 2026-12-10 (branch `sim-v2` = `hw-sensors` + `hw-vehicle` (main); sections "Sensor rig" (ADR 0010),
+AOS 7 vehicle model (ADR 0009), "Sim v2" (ADR 0013/0014)). Phase-3 numbers below were measured with the old camera and are kept for reference.*
 
 ## What exists and is verified (CPU, no Isaac / ROS / PX4)
 
@@ -14,7 +15,7 @@
 | Slab occupancy (2.5D free-space evidence), RGB coverage, object belief | `dn_core/mapping/` | wall/free accuracy vs ground truth, mid-height furniture not erased, belief confirms only close repeated detections, false positives are pruned |
 | Candidates (frontier / NBV / verify), classical / random / oracle planners, TSP | `dn_core/planning/` | reachability of every candidate, dead-frontier feedback, verify views inside the 3D confirm range |
 | Abstract search env + baseline harness with CIs | `dn_sim/tasks/search_abstract.py`, `tools/run_baselines.py` | oracle finds 100 % (env is solvable), results below |
-| PX4-like vehicle (velocity→attitude→rate cascade, CA-normalised allocation, motor lag, delay, DR) | `dn_sim/vehicle/` | `tools/physics_sanity.py`: 25/25 checks, nominal and randomised |
+| PX4-like vehicle (velocity→attitude→rate cascade, CA-normalised allocation, motor lag, delay, DR) | `dn_sim/vehicle/` | `tools/physics_sanity.py`: 25/25 checks, nominal and randomised (AOS 7 default; `--airframe x500` also 25/25, 2026-12-10) |
 | SysID helpers (FOPDT fit, step metrics, Tier1-vs-Tier2 comparison) | `dn_sim/vehicle/sysid.py` | fit recovers known time constant and delay |
 | CBF velocity shield (fails closed), VFH+ and straight+shield baselines | `dn_core/planning/shield.py`, `local_baselines.py` | QP vs brute force, narrow gap → stop, floor returns ignored |
 | 360° ego-motion-compensated range memory (numpy, deployable) | `dn_core/perception/range_map.py` | ego-motion, forgetting, see-through clearing; torch binning matches numpy exactly |
@@ -74,6 +75,14 @@ Setup: `tools/setup_workstation.sh` (user space, pinned versions). Details and n
 - **sysID gate Tier 1 vs Tier 2: PASS on all four axes for the Iris and the X500** (Pegasus X500 +
   PX4 airframe 22001_dn_x500), after fixing the yaw loop, the yaw desaturation and adding a 20 ms
   PX4-internal latency. Not yet: repeated / multi-amplitude sysID.
+- **AOS 7 EVO (default vehicle since 2026-12-10, branch `hw-vehicle`, ADR 0009): sysID gate PASS on all
+  four axes** - Pegasus AOS 7 + PX4 airframe 22002_dn_aos7 vs Tier 1 (tau error <= 11 %, dead time
+  <= 12 ms; vx/vy tau 0.23-0.25 s, vz 0.10 s, yaw 0.22 s in PX4) and Isaac Lab PhysX == CPU to 3
+  decimals. `actuator_delay_s` 0.02 kept (0.00-0.03 pass). Gains tuned model-based
+  (`tools/tune_px4_gains.py`), identical in `aos7_gains()` and the PX4 airframe (test-enforced).
+  Physics sanity 25/25 nominal and randomised (vx rise 0.40 s, overshoot 1.9 %). Vehicle env 49.7k env-steps/s at 4096 envs (GPU shared). Tier 2 smoke
+  seed 3 (VFH + shield): goal reached in 4.1 s, min clearance 0.35 m. All AOS 7 physics are estimates
+  until the build is measured (ADR 0008).
 
 ## Phase 2 (started)
 - Scene gate: `python -m tools.scene_gate --n 1000` -> **1000/1000 solvable** (974 on the first draw,
@@ -167,6 +176,72 @@ evaluation (`tools/tier2_eval_local_nav.py` + `tools/tier2_local_nav_worker.py`)
 Throughput (4096 envs, `profile_*.json`): reduced 48.4k, px4_like 41.7k env-steps/s (23.9k without the
 CUDA graph); env init 15-17 s.
 
+## Sensor rig (ADR 0010, branch `hw-sensors`, 2026-12-10)
+
+All range sensing now comes from the AOS 7 rig (front Arducam ToF + left/right/back VL53L5CX, policy;
+up TF-Luna / down MTF-01 exposed as `aux_ranges`, not in the policy). LocalNavSchema v2 (old local-nav
+checkpoints are refused - **the phase-3 policy must be retrained**). Old camera = `rig_preset=x500_d435`.
+Detection stays the emulated noisy-GT detector, latency 0.3 s (assumed remote inference). Result files:
+`docs/results/hw_sensors/` (code commit eb21ac1, before = 3d56753).
+
+- **Throughput** (RTX 3090, 4096 envs, median of 3): reduced 44.6k -> **109k** env-steps/s, px4_like
+  38.2k -> **74.8k** (sensing `torch.compile`d; eager rig 16.1k); peak VRAM 1.4 GB. Phase-0 gate 10k: passed.
+- **Scene gate** (`tools/scene_gate --n 1000`, doors 0.8-1.0 m, furniture gaps 0.7-0.9 m, radius 0.24 m):
+  **1000/1000 solvable**; 981 on the first draw, 17 on the 2nd, 2 on the 3rd; the 21 rejected draws: 11
+  "objects never confirmable", 10 "objects never visible" (none for narrow passages); 6.4 s on 8 workers.
+  Rendered scene seeds 0 and 7 (`scene_0.png`, `scene_7.png`; classical planner finds 4/4 bears in 56 s / 132 s).
+- **Abstract search baselines** (val, 20 episodes, same seeds as the table above, `val20_rig.json`):
+  oracle 1.000 / T_all 24 s [22, 27]; classical found 0.988 [0.96, 1.00], all 0.95 [0.85, 1.00], T_all
+  121 s [91, 156], T_first 21.7 s [16.3, 27.0]; random found 0.963 [0.93, 1.00], all 0.85 [0.70, 1.00],
+  T_all 173 s [144, 205]. Paired vs the v5 numbers above: classical T_all -39 s [-86, +10] (not resolved),
+  random T_all -46 s [-81, -10], random found +0.07 [+0.03, +0.11] (scenes changed too: furniture gaps,
+  doors - pairing by seed only). Rig vs camera ablation on the new code (`sensing=camera`, latency 0.1):
+  classical T_all -16 s [-63, +34], not resolved. Classical - random with the rig: T_all -53 s [-84, -22].
+- **Local-nav baselines** (test split, 32 scenes, 256 planned episodes per condition, sysID'd **X500
+  PX4-like model** - the AOS 7 gains are on `hw-vehicle`, not merged; AOS 7 envelope, hard collisions):
+  - static, yaw to goal: VFH+ **0.836** [0.785, 0.879], straight+shield 0.781 [0.730, 0.832]
+  - dynamic, yaw to goal: VFH+ 0.742 [0.688, 0.793], straight+shield 0.680 [0.621, 0.734]
+  - static, yaw mix: VFH+ 0.832 [0.785, 0.875], straight+shield 0.773 [0.723, 0.824]
+  - dynamic, yaw mix: VFH+ 0.734 [0.680, 0.789], straight+shield 0.684 [0.625, 0.738]
+  - rig - old camera (same episodes), VFH+: +0.062 [0.020, 0.105], +0.043 [0.000, 0.086], +0.086
+    [0.047, 0.125], +0.074 [0.031, 0.117]; on door routes +0.16..+0.24.
+  - (phase-3 table, old camera/scenes: VFH+ 0.789 / 0.668 / 0.773 / 0.656 - not paired, different scenes.)
+  - **Doors dominate the failures**: 81/256 episodes cross a door; VFH+ 0.47-0.52 success there (failures
+    ~0.45 collisions), routes without a passage < 1.0 m: 0.99 (static). The retrained policy must be
+    judged on door routes (`subsets` in the eval report).
+  - **VFH+ clearance sweep** (manager's hypothesis that 1.5 m is too conservative): 0.8 / 0.7 / 0.6 m are
+    worse or equal on all, door and narrow routes (e.g. 0.6 m door routes -0.123 [-0.235, 0.000] static,
+    -0.136 [-0.247, -0.012] dynamic) -> **default kept at 1.5 m** (ADR 0010).
+- Tools: `eval_local_nav --vfh_variants`, per-episode `door` / `width_m` / `narrow` tags + subset reports,
+  `tools/compare_baselines.py`, `tools/analyze_hw_sensors_eval.py`.
+
+## Sim v2: true 3D world (ADR 0013/0014, branch `sim-v2`, 2026-12-10)
+
+Base: `hw-sensors` + `main` (AOS 7 vehicle). Result files: `docs/results/sim_v2/`.
+
+- **World**: 5 cm voxel columns (`dn_core/voxel_world.py`, numpy + torch); local-nav `world: voxel` casts the rig
+  rays and tests the drone cylinder against voxels (fly under tables, thin legs, shelf gaps, lamps, door leaves
+  and lintels). Legacy `world: 2p5d` path unchanged (old tests / checkpoints).
+- **Scenes v2** (`dn_sim/scenes/flat_v2.py`, generated only): corridor flats with 6-12 rooms (living, kitchen,
+  bedroom, kids room, office, bath), 80-200 m^2, doors 0.8-1.0 m open / half-open / closed (sealed rooms),
+  3D furniture parts, bears per the search-v2 prior contract (+ under furniture / in shelves), cushions and
+  plush toys as look-alikes; clutter / door / lamp / area knobs for curricula.
+- **Scene gate** (`tools/scene_gate.py --generator flat_v2 --n 1000`, 3D line of sight, radius 0.24 m):
+  **1000/1000 solvable**, 817 on the first draw; rejected draws: 162 bear never visible, 49 never
+  confirmable, 12 unreachable room. Renders of seeds 3, 7, 11 (top-down + 3D) looked at.
+- **Sensor realism v2**: ToF dropouts on dark surfaces, specular dropouts + ghost returns, corner multipath,
+  VIO drift on everything the actor sees; 80 x 60 rendered detector frames -> `visible_fraction`,
+  `VisibilityDetectionModel` (search-v2 DetectionModel), look-alike false positives, frame dropouts, 0.3 s
+  latency. All rates are assumptions (ADR 0013 §5). LocalNavSchema v3 (v1/v2 checkpoints refused).
+- **Throughput** (RTX 3090, 4096 envs, median of 3, GPU shared with other agents): before px4_like 32.8k /
+  reduced 22.9k; sim-v2 px4_like **21.6k** / reduced **27.1k** env-steps/s, 1.39 GB VRAM. Gate >= 10k: passed.
+- **Avoidance on v2** (ADR 0014; 32 test flats, AOS 7 PX4-like, realism + drift, 256 paired episodes):
+  VFH+ static **0.855** [0.809, 0.895], with people 0.758 [0.699, 0.809] at ~1.0 m/s; straight+shield 0.727 /
+  0.633; VFH - straight +0.129 [0.082, 0.180] / +0.125 [0.078, 0.176]. Door routes (109/256): VFH+ 0.688 /
+  0.642. Phase-3 and AOS 7 smoke checkpoints are refused (schema). **No v2 policy yet**: the from-scratch run
+  was paused by the manager agent; fine-tune from phase3-aos7 prepared (`configs/train/local_nav_v2_ft.yaml`).
+  Phase-3 gate on v2: not evaluated for a policy; VFH+ is below all targets.
+
 ## Demo stack
 
 `tools/demo.sh` on the workstation: Isaac Sim GUI + Pegasus X500 + PX4 SITL + XRCE-DDS agent + ROS 2
@@ -188,7 +263,8 @@ list and known issues: [DEMO.md](DEMO.md), [ADR 0007](adr/0007-demo-stack.md).
 
 - Local-nav training on CPU is slow (~500–900 env-steps/s); real training belongs on the GPU (Isaac).
   The CPU env proves the pipeline, not policy quality.
-- 2.5D world: no overhangs, bears never occlude, doors floor-to-ceiling (ADR 0002).
+- 2.5D world: no overhangs, bears never occlude, doors floor-to-ceiling (ADR 0002) - lifted on `sim-v2` for local
+  nav and the detector (ADR 0013); the abstract search env, Tier 2 / USD export and demo still use 2.5D.
 - Fixed cruise height; bears only on supports ≤ 1.4 m (ADR 0003).
 - Drag / angular-drag / yaw normalisation of the PX4-like model are placeholders until the sysID gate.
 - Resume restores optimiser, LR, all RNGs, stage and iteration, but episodes in flight restart (not
