@@ -84,7 +84,7 @@ def make_x500_mass(vehicle: Multirotor):
 def scene_usd(scene, out_dir: str | Path | None = None) -> Path:
     out = Path(out_dir or Path(os.environ.get("DN_RUNS_DIR", REPO_ROOT / "runs")) / "scenes" / "usd")
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"scene_{scene.seed}_{scene.split}_v2.usda"      # v2: default prim /World
+    path = out / f"scene_{scene.seed}_{scene.split}_v3.usda"  # v2: default prim /World; v3: bear prims + semantics
     if not path.exists():
         build_usd_stage(scene_to_dict(scene), path)
     return path

@@ -277,9 +277,9 @@ impl FakePx4 {
                 }
             }
         }
-        for i in 0..3 {
-            self.vel_ned[i] = v[i];
-            self.pos_ned[i] += v[i] * dt;
+        self.vel_ned = v;
+        for (p, vi) in self.pos_ned.iter_mut().zip(v) {
+            *p += vi * dt;
         }
         if self.pos_ned[2] > 0.0 {
             self.pos_ned[2] = 0.0;

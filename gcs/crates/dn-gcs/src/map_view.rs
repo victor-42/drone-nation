@@ -15,6 +15,10 @@ pub enum ClickMode {
     None,
 }
 
+/// Map layer of the simulator's true bear positions (scene file). Operator display only.
+pub const GT_BEARS_LABEL: &str = "bears: SIM GROUND TRUTH (not known to the drone)";
+const GT_BEAR_COLOR: Color32 = Color32::from_rgb(230, 80, 200);
+
 pub struct Layers {
     pub floorplan: bool,
     pub gt_objects: bool,
@@ -77,7 +81,9 @@ impl MapView {
             trail: Trail::new(20000),
             layers: Layers {
                 floorplan: true,
-                gt_objects: true,
+                // simulator ground truth: off by default, the operator must opt in (never fed to the
+                // autonomy; the drone only knows the "bear hypotheses" from /dn/autonomy/objects)
+                gt_objects: false,
                 occupancy: true,
                 coverage: false,
                 hypotheses: true,
@@ -132,10 +138,19 @@ impl MapView {
             );
             let l = &mut self.layers;
             ui.checkbox(&mut l.floorplan, "floor plan");
-            ui.checkbox(&mut l.gt_objects, "bears (sim truth)");
+            ui.checkbox(&mut l.gt_objects, GT_BEARS_LABEL)
+                .on_hover_text(
+                "Teddy-bear positions from the simulator scene file (/simctl/v1/scene). SIM ONLY, \
+                     operator display: the drone does not know them and they are never sent to the \
+                     autonomy. What the drone believes is the 'bear hypotheses' layer.",
+            );
             ui.checkbox(&mut l.occupancy, "occupancy");
             ui.checkbox(&mut l.coverage, "coverage");
-            ui.checkbox(&mut l.hypotheses, "bear hypotheses");
+            ui.checkbox(&mut l.hypotheses, "bear hypotheses")
+                .on_hover_text(
+                "Object belief of the autonomy (/dn/autonomy/objects): orange ring = hypothesis \
+                     (radius ~ confidence), green = confirmed.",
+            );
             ui.checkbox(&mut l.trail, "trajectory");
             ui.checkbox(&mut l.plan, "path/goal");
             ui.checkbox(&mut l.candidates, "candidates");
@@ -290,13 +305,41 @@ impl MapView {
                 Stroke::new(2.0, Color32::from_rgb(80, 200, 80)),
             );
         }
-        // sim ground-truth bears
-        if let (Some(fp), true, true) = (&floorplan, self.layers.floorplan, self.layers.gt_objects)
-        {
+        // sim ground-truth bears (operator display only, drawn as magenta diamonds tagged "GT" so they
+        // cannot be confused with the autonomy's hypotheses)
+        if let (Some(fp), true) = (&floorplan, self.layers.gt_objects) {
             for o in &fp.objects {
                 let p = to(fp.to_local.apply([o.x, o.y]));
-                painter.circle_filled(p, 5.0, Color32::from_rgb(227, 161, 79));
-                painter.circle_stroke(p, 7.0, Stroke::new(1.0, Color32::from_rgb(227, 161, 79)));
+                let d = 6.0;
+                painter.add(Shape::convex_polygon(
+                    vec![
+                        p + vec2(0.0, -d),
+                        p + vec2(d, 0.0),
+                        p + vec2(0.0, d),
+                        p + vec2(-d, 0.0),
+                    ],
+                    GT_BEAR_COLOR,
+                    Stroke::new(1.0, Color32::WHITE),
+                ));
+                painter.text(
+                    p + vec2(8.0, 8.0),
+                    Align2::LEFT_TOP,
+                    "GT",
+                    FontId::proportional(10.0),
+                    GT_BEAR_COLOR,
+                );
+            }
+            if !fp.objects.is_empty() {
+                painter.text(
+                    rect.center_bottom() + vec2(0.0, -26.0),
+                    Align2::CENTER_BOTTOM,
+                    format!(
+                        "GT: {} bears = SIM GROUND TRUTH, not known to the drone",
+                        fp.objects.len()
+                    ),
+                    FontId::proportional(12.0),
+                    GT_BEAR_COLOR,
+                );
             }
         }
         // trajectory
@@ -478,7 +521,7 @@ impl MapView {
             FontId::monospace(12.0),
             Color32::from_rgb(200, 205, 212),
         );
-        let legend = "▲ vehicle (blue pilot / purple autonomy)  ○ white: sim truth  ✕ goal  - - path  ○ yellow: candidates  ● orange: bears (truth)";
+        let legend = "▲ vehicle (blue pilot / purple autonomy)  ○ white: sim truth  ✕ goal  - - path  ○ yellow: candidates  ○ orange/green: bear hypotheses (drone)  ● magenta GT: bears SIM GROUND TRUTH (not known to the drone)";
         painter.text(
             rect.left_top() + vec2(8.0, 6.0),
             Align2::LEFT_TOP,

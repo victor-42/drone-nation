@@ -96,7 +96,9 @@ row-major with x fastest.
  "objects": [{"id": 3, "class": "teddy_bear", "position": [2.1, 0.4, 0.3], "confidence": 0.82,
               "confirmed": false, "n_detections": 4}]}
 ```
-Object belief hypotheses (`dn_core.mapping.belief`). Empty in the current demo (no detector yet).
+Object belief hypotheses (`dn_core.mapping.belief`). Always empty in the current demo: no detector is wired
+(`dn_demo.autonomy` calls `WorldModel.integrate(depth, rot, [], None)`, so the belief never gets a detection;
+the simulated detector `dn_sim.sensors.detector` is only used by the training environments).
 
 ### `/dn/gcs/pong`
 `{"iface": 1, "id": 17, "t": 1796856047.1, "node": "dn_autonomy"}` – echo of a `ping` command. The GCS
@@ -137,7 +139,10 @@ Served by the demo supervisor (`dn_demo/web/server.py`, same port as the web das
 | GET | `/simctl/v1/runs`, `/simctl/v1/runs/{task}/{id}`, `/simctl/v1/reports` | training progress (`dn_demo.progress`) |
 
 Ground truth (`gt`) and the scene (incl. bear positions) are operator information from the simulator; they are
-never sent to the autonomy (privileged-information rule).
+never sent to the autonomy (privileged-information rule). The scene's `objects` (id, class, position = centre,
+size, placement, room) are the true bear positions; the native GCS shows them only in the map layer
+"bears: SIM GROUND TRUTH (not known to the drone)", which is off by default and drawn differently (magenta
+"GT" diamonds) from the autonomy's "bear hypotheses" (orange / green rings from `/dn/autonomy/objects`).
 
 ## Changelog
 * **v1** (2026-12): first versioned interface. Added `iface`, `node`, `stamp`, `*_since`, `behaviours`,

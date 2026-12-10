@@ -84,6 +84,10 @@ def test_simctl_api_v1(tmp_path, monkeypatch):
     assert st["launcher"]["state"] == "running" and st["session"]["spawn"] == [1.0, 2.0, 0.06] and st["gt"] is None
     sc = client.get("/simctl/v1/scene").json()
     assert sc["seed"] == 3 and sc["walls"] and sc["session"]["seed"] == 3
+    # the true bears ride along (operator display in the GCS; never sent to the autonomy)
+    assert [o["id"] for o in sc["objects"]] == [0, 1, 2, 3, 4]
+    assert [o["room"] for o in sc["objects"]] == [0, 2, 0, 2, 1]
+    assert all(o["class"] == "teddy_bear" and len(o["position"]) == 3 and o["size"] > 0 for o in sc["objects"])
     assert client.post("/simctl/v1/scene", json={"seed": "random", "split": "val"}).json()["ok"]
     assert client.post("/simctl/v1/scene", json={"seed": 7}).json()["seed"] == 7
     assert lc.requests == [(None, "val"), (7, None)]

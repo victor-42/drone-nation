@@ -1285,7 +1285,7 @@ fn help(ui: &mut Ui) {
         ui.label(RichText::new("Hand control to the autonomy.").strong());
         ui.label("Engage in the autonomy panel (the bridge streams hold setpoints), then select Offboard: the autonomy flies its behaviour (hold / go-to / search) with the selected avoidance layer. Take back at any time by selecting another mode (e.g. Position). The IN CONTROL badge shows who flies.");
         ui.label(RichText::new("Map.").strong());
-        ui.label("Drag = pan, wheel = zoom, click = autonomy go-to (it flies only in Offboard). Layers: floor plan (sim scene / floor-plan file), occupancy, coverage (blue = seen by the camera), bear hypotheses, trajectory, path/goal, search candidates, simulator true pose.");
+        ui.label("Drag = pan, wheel = zoom, click = autonomy go-to (it flies only in Offboard). Layers: floor plan (sim scene / floor-plan file), occupancy, coverage (blue = seen by the camera), bear hypotheses (what the autonomy believes), trajectory, path/goal, search candidates, simulator true pose; \"bears: SIM GROUND TRUTH\" (off by default) shows the true bear positions from the sim scene, which the drone does not know.");
         ui.label(RichText::new("Same GCS for the real drone:").strong());
         ui.label("dn-gcs --profile real (telemetry endpoint and Zenoh address in ~/.config/dn-gcs/gcs.toml). Sim panels appear only when the sim control API answers.");
     });
