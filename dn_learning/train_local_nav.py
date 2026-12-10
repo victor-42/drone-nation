@@ -159,6 +159,9 @@ class Validator:
         base = _with_overrides(target_env, v.env_overrides)
         base.split, base.num_envs, base.n_scenes, base.collision_mode = v.split, v.num_envs, v.n_scenes, "hard"
         base.seed = v.plan_seed
+        # small batches: eager sensing is cheap, and fewer torch.compile'd env instances per process
+        # (phase3-aos7 GPU faults, ADR 0016)
+        base.compile_sensing = False
         for cond in v.conditions:
             ecfg = _with_overrides(base, cond.env_overrides)
             env = LocalNavEnv(ecfg)
