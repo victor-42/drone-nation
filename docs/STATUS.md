@@ -1,6 +1,6 @@
 # Status of the v1 draft
 
-*Last updated 2026-12-09. Branch `phase3` (phase-3 section below; the rest as on `main`).*
+*Last updated 2026-12-10 (branch `hw-vehicle`: AOS 7 vehicle model, ADR 0009). Phase-3 section as of 2026-12-09.*
 
 ## What exists and is verified (CPU, no Isaac / ROS / PX4)
 
@@ -14,7 +14,7 @@
 | Slab occupancy (2.5D free-space evidence), RGB coverage, object belief | `dn_core/mapping/` | wall/free accuracy vs ground truth, mid-height furniture not erased, belief confirms only close repeated detections, false positives are pruned |
 | Candidates (frontier / NBV / verify), classical / random / oracle planners, TSP | `dn_core/planning/` | reachability of every candidate, dead-frontier feedback, verify views inside the 3D confirm range |
 | Abstract search env + baseline harness with CIs | `dn_sim/tasks/search_abstract.py`, `tools/run_baselines.py` | oracle finds 100 % (env is solvable), results below |
-| PX4-like vehicle (velocity→attitude→rate cascade, CA-normalised allocation, motor lag, delay, DR) | `dn_sim/vehicle/` | `tools/physics_sanity.py`: 25/25 checks, nominal and randomised |
+| PX4-like vehicle (velocity→attitude→rate cascade, CA-normalised allocation, motor lag, delay, DR) | `dn_sim/vehicle/` | `tools/physics_sanity.py`: 25/25 checks, nominal and randomised (AOS 7 default; `--airframe x500` also 25/25, 2026-12-10) |
 | SysID helpers (FOPDT fit, step metrics, Tier1-vs-Tier2 comparison) | `dn_sim/vehicle/sysid.py` | fit recovers known time constant and delay |
 | CBF velocity shield (fails closed), VFH+ and straight+shield baselines | `dn_core/planning/shield.py`, `local_baselines.py` | QP vs brute force, narrow gap → stop, floor returns ignored |
 | 360° ego-motion-compensated range memory (numpy, deployable) | `dn_core/perception/range_map.py` | ego-motion, forgetting, see-through clearing; torch binning matches numpy exactly |
@@ -74,6 +74,14 @@ Setup: `tools/setup_workstation.sh` (user space, pinned versions). Details and n
 - **sysID gate Tier 1 vs Tier 2: PASS on all four axes for the Iris and the X500** (Pegasus X500 +
   PX4 airframe 22001_dn_x500), after fixing the yaw loop, the yaw desaturation and adding a 20 ms
   PX4-internal latency. Not yet: repeated / multi-amplitude sysID.
+- **AOS 7 EVO (default vehicle since 2026-12-10, branch `hw-vehicle`, ADR 0009): sysID gate PASS on all
+  four axes** - Pegasus AOS 7 + PX4 airframe 22002_dn_aos7 vs Tier 1 (tau error <= 11 %, dead time
+  <= 12 ms; vx/vy tau 0.23-0.25 s, vz 0.10 s, yaw 0.22 s in PX4) and Isaac Lab PhysX == CPU to 3
+  decimals. `actuator_delay_s` 0.02 kept (0.00-0.03 pass). Gains tuned model-based
+  (`tools/tune_px4_gains.py`), identical in `aos7_gains()` and the PX4 airframe (test-enforced).
+  Physics sanity 25/25 nominal and randomised (vx rise 0.40 s, overshoot 1.9 %). Vehicle env 49.7k env-steps/s at 4096 envs (GPU shared). Tier 2 smoke
+  seed 3 (VFH + shield): goal reached in 4.1 s, min clearance 0.35 m. All AOS 7 physics are estimates
+  until the build is measured (ADR 0008).
 
 ## Phase 2 (started)
 - Scene gate: `python -m tools.scene_gate --n 1000` -> **1000/1000 solvable** (974 on the first draw,

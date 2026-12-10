@@ -82,7 +82,7 @@ class LocalNavConfig:
     camera: LocalNavCameraConfig = field(default_factory=LocalNavCameraConfig)
     reward: LocalNavRewardConfig = field(default_factory=LocalNavRewardConfig)
     vehicle_model: str = "reduced"        # reduced | px4_like
-    vehicle: VehicleConfig = field(default_factory=VehicleConfig)
+    vehicle: VehicleConfig = field(default_factory=VehicleConfig)   # AOS 7 EVO + aos7_gains (ADR 0009)
     map_resolution: float = 0.1
     control_dt: float = 0.05              # 20 Hz policy
     episode_s: float = 20.0

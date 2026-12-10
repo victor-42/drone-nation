@@ -29,8 +29,9 @@ from dn_sim.vehicle.airframe import VehicleConfig
 from dn_sim.vehicle.px4_like import PX4LikeQuad
 
 _AF = VehicleConfig().airframe
-# visual/collision box roughly the X500 footprint (0.5 m motor-to-motor diagonal incl. props)
-_BODY_SIZE = (0.45, 0.45, 0.12)
+# visual/collision box roughly the default vehicle's footprint (AOS 7 EVO: 293 mm motor diagonal + 7" props
+# -> radius 0.24 m; the square inscribed in that circle is ~0.34 m)
+_BODY_SIZE = (round(2 * _AF.radius / 2 ** 0.5, 3), round(2 * _AF.radius / 2 ** 0.5, 3), 0.10)
 
 
 @configclass

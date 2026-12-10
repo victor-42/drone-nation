@@ -22,6 +22,7 @@ import math
 import os
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -31,6 +32,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--url", default="http://127.0.0.1:8080")
 ap.add_argument("--steps", default="takeoff,manual,offboard,goto,switch,takeover,search,land")
 ap.add_argument("--goal", default=None, help="x,y in the PX4 local frame for the goto step (default: auto)")
+ap.add_argument("--timeout-scale", type=float, default=1.0,
+                help="multiply every wait timeout (sim slower than real time, e.g. a CPU-starved PC)")
 args, _unknown = ap.parse_known_args()
 URL = args.url
 T0 = time.time()
@@ -65,7 +68,7 @@ def state():
 
 
 def wait_for(cond, timeout, period=0.3):
-    t_end = time.time() + timeout
+    t_end = time.time() + timeout * args.timeout_scale
     while time.time() < t_end:
         s, row = state()
         if cond(s, row):
@@ -165,12 +168,18 @@ def clearance_by_mode(session) -> dict:
 def main():
     steps = args.steps.split(",")
     sticks = Sticks()
-    s, row = state()
-    record("connected", bool(s["gcs"] and s["gcs"]["connected"]), mode=row["mode"], exec=row["exec"])
+    ok, row = wait_for(lambda s, r: bool(s["gcs"] and s["gcs"]["connected"]), 15)   # first heartbeat may lag
+    record("connected", ok, mode=row["mode"], exec=row["exec"])
     if "takeoff" in steps:
         post("/api/gcs/mode", {"mode": "Position"})
         time.sleep(1)
-        post("/api/gcs/arm_takeoff", {"alt": 1.3})
+        # PX4 answers TEMPORARILY_REJECTED until its estimator is ready (late on a slow sim): retry like a pilot
+        t_arm = time.time() + 60 * args.timeout_scale
+        while True:
+            post("/api/gcs/arm_takeoff", {"alt": 1.3})
+            armed, row = wait_for(lambda s, r: r["armed"], 8)
+            if armed or time.time() > t_arm:
+                break
         ok, row = wait_for(lambda s, r: r["armed"] and r["pos"] and r["pos"][2] > 1.1, 90)
         time.sleep(3)
         record("takeoff", ok, z=row["pos"] and row["pos"][2], mode=row["mode"])
@@ -259,9 +268,13 @@ def main():
         record("land_px4_autodisarm", ok, landed=row["landed"], z=row["pos"] and row["pos"][2])
         if not ok:              # known sim issue: PX4's land detector stays in LANDING (docs/DEMO.md)
             ok, row = wait_for(lambda s, r: r["pos"] and r["pos"][2] < 0.15 and math.hypot(*r["vel"]) < 0.15, 30)
-            post("/api/gcs/touchdown_disarm")
+            try:
+                post("/api/gcs/touchdown_disarm")
+            except urllib.error.HTTPError as err:   # 409 = not resting on the ground: record, do not crash
+                print(f"[demo_check] touchdown_disarm refused: {err}", flush=True)
             ok, row = wait_for(lambda s, r: not r["armed"], 15)
-            record("land_touchdown_disarm", ok, landed=row["landed"], z=row["pos"] and row["pos"][2])
+            record("land_touchdown_disarm", ok, landed=row["landed"], z=row["pos"] and row["pos"][2],
+                   vel=row["vel"], mode=row["mode"])
     sticks.stop.set()
     clearance = clearance_by_mode(get("/api/state")["session"])
     for k, v in clearance.items():

@@ -26,6 +26,9 @@ the local-nav policy target this vehicle from now on. The X500 presets stay avai
   inertia from a point-mass model, ~15 N max thrust per motor → **T/W ≈ 6**. The X500's PX4 gains are
   far too aggressive for it (physics sanity: vx overshoot 33–37 %, tilt 51°); PX4 parameters for the
   AOS 7 are part of this change (airframe file + `PX4Gains` preset) and get re-validated by the sysID gate.
+  **Done (ADR 0009):** airframe `22002_dn_aos7` + `aos7_gains()`, ESC map ω = 200 + 2400 u (hover
+  u = 0.355, `MPC_THR_HOVER 0.35`), physics sanity passes, sysID gate Tier 1 vs Tier 2 passes on all four
+  axes. The physical estimates above are unchanged.
 - **Range sensing changes from one forward camera to a 4-sensor rig** (`dn_core/sensor_rig.py`): the
   local policy's 360° range map is now filled by measurements on all four sides, not only by the forward
   camera's memory. The observation meaning changes → `LocalNavSchema.version` bump, policies are retrained.
