@@ -101,13 +101,21 @@ class LocalNavConfig:
     goals_per_scene: int = 32
     start_candidates: int = 256
     pool_max_dist: float = 8.0
+    # curriculum weight for hard routes (phase3-aos7, ADR 0016): this fraction of sampled episodes must start
+    # in another room than its goal (route through a 0.8-1.0 m door) or on a route whose widest option is
+    # narrower than HARD_ROUTE_WIDTH (door or furniture gap). 0 = uniform (no extra RNG draws: plans unchanged).
+    hard_route_prob: float = 0.0
     cuda_graph: bool = True               # px4_like on cuda: replay the physics sub-steps as a CUDA graph
 
 
 # Config fields that may change while the env is running (curriculum stages). Everything else is
 # baked into buffers at construction time and must not be overridden per stage.
 RUNTIME_MUTABLE = ("collision_mode", "reward", "yaw_mode_probs", "yaw_face_velocity_prob", "subgoal_dist", "reset_noise_vel", "episode_s",
-                   "reach_radius", "risk_dist")
+                   "reach_radius", "risk_dist", "hard_route_prob")
+
+# a route is 'narrow' if start and goal are not connected through cells with clearance >= HARD_ROUTE_WIDTH / 2
+# (same definition as the evaluation tag dn_learning.eval_local_nav.NARROW_WIDTH)
+HARD_ROUTE_WIDTH = 1.0
 
 
 class LocalNavEnv:
@@ -322,9 +330,13 @@ class LocalNavEnv:
         goal_cells = np.zeros((S * K, 2), dtype=np.int64)
         start_cells = np.zeros((S * K, M, 2), dtype=np.int64)
         start_dist = np.full((S * K, M), np.inf, dtype=np.float32)
+        start_hard = np.zeros((S * K, M), dtype=bool)
         count = np.zeros(S * K, dtype=np.int64)
+        clear_np = self.clear2d.cpu().numpy()
         for s in range(S):
             free, nav = self.free_np[s], self.nav_np[s]
+            room = self._room_grid(s)
+            wide_lab = ndimage.label(clear_np[s] >= HARD_ROUTE_WIDTH / 2 - 1e-6)[0]
             cells = np.argwhere(free)
             goals = cells[rng.integers(len(cells), size=K)]
             g_free = grid_graph(free, self.res)
@@ -342,11 +354,29 @@ class LocalNavEnv:
                 count[p] = len(cand)
                 start_cells[p, :len(cand)] = cand
                 start_dist[p, :len(cand)] = d_free[k][cand[:, 0], cand[:, 1]]
+                g = goals[k]
+                rs, rg = room[cand[:, 0], cand[:, 1]], room[g[0], g[1]]
+                door = (rs >= 0) & (rg >= 0) & (rs != rg)
+                lg = wide_lab[g[0], g[1]]
+                narrow = (lg == 0) | (wide_lab[cand[:, 0], cand[:, 1]] != lg)
+                start_hard[p, :len(cand)] = door | narrow
         self.ctg_pool = torch.tensor(ctg, **self.kw)
         self.pool_goal = goal_cells
         self.pool_start = start_cells
         self.pool_start_dist = start_dist
+        self.pool_start_hard = start_hard
         self.pool_count = count
+
+    def _room_grid(self, s: int) -> np.ndarray:
+        """Room id (-1 = wall/outside) of every env-grid cell centre of scene s."""
+        sc = self.scenes[s]
+        nx, ny = self.grid_shape
+        ii, jj = np.meshgrid(np.arange(nx), np.arange(ny), indexing="ij")
+        xy = np.stack([(ii + 0.5) * self.res, (jj + 0.5) * self.res], -1)
+        ij = sc.spec.world_to_cell(xy)
+        ok = sc.spec.in_bounds(ij)
+        ijc = sc.spec.clip(ij)
+        return np.where(ok, sc.room_id[ijc[..., 0], ijc[..., 1]], -1).astype(np.int64)
 
     def _fill_unreachable(self, d: np.ndarray) -> np.ndarray:
         """Dijkstra cost-to-go over the *collision-free* mask (not the inflated one), so there is no
@@ -368,14 +398,20 @@ class LocalNavEnv:
         pool = np.zeros(k, dtype=np.int64)
         start = np.zeros((k, 2), dtype=np.int64)
         todo = np.arange(k)
-        for _ in range(200):
+        # hard-route focus (no extra draws when off, so existing episode plans stay identical)
+        want_hard = rng.random(k) < c.hard_route_prob if c.hard_route_prob > 0 else np.zeros(k, dtype=bool)
+        for it in range(200):
             if len(todo) == 0:
                 break
+            if it == 100:             # fallback: a scene/split without such routes in range -> uniform
+                want_hard[:] = False
             p = rng.integers(S, size=len(todo)) * K + rng.integers(K, size=len(todo))
             cnt = self.pool_count[p]
             j = rng.integers(0, 1 << 30, size=(len(todo), 16)) % np.maximum(cnt, 1)[:, None]
             dist = self.pool_start_dist[p[:, None], j]
             ok = (dist >= d0) & (dist <= d1) & (cnt[:, None] > 0)
+            if want_hard.any():
+                ok &= ~want_hard[todo][:, None] | self.pool_start_hard[p[:, None], j]
             has = ok.any(1)
             first = ok.argmax(1)
             sel = todo[has]
