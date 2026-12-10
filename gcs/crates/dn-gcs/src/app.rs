@@ -145,7 +145,18 @@ impl GcsApp {
         let v = self.s.mav.snapshot();
         let now = self.s.mav.now();
         let ros_now = self.s.ros_now();
-        let (ros_open, ros_err, ros_up, ros_rtt, ros_compat, ros_topics, ros_log, autonomy, exec, objects) = {
+        let (
+            ros_open,
+            ros_err,
+            ros_up,
+            ros_rtt,
+            ros_compat,
+            ros_topics,
+            ros_log,
+            autonomy,
+            exec,
+            objects,
+        ) = {
             let r = self.s.ros_state.lock().unwrap();
             (
                 r.session_open,
@@ -187,10 +198,16 @@ impl GcsApp {
     fn compute_alerts(&mut self, sn: &Snap) {
         let mut a: Vec<(Level, String)> = Vec::new();
         if sn.auth.level >= Level::Warn && sn.auth.who == Who::Autonomy {
-            a.push((sn.auth.level, format!("{} - {}", sn.auth.label, sn.auth.detail)));
+            a.push((
+                sn.auth.level,
+                format!("{} - {}", sn.auth.label, sn.auth.detail),
+            ));
         }
         if !sn.v.connected {
-            a.push((Level::Error, format!("No MAVLink link to PX4 ({})", sn.v.link.endpoint)));
+            a.push((
+                Level::Error,
+                format!("No MAVLink link to PX4 ({})", sn.v.link.endpoint),
+            ));
         }
         for c in &sn.checks {
             if c.level >= Level::Warn && c.name != "MAVLink link" {
@@ -198,7 +215,11 @@ impl GcsApp {
             }
         }
         if sn.ros_configured && !sn.ros_up && !sn.replay {
-            a.push((Level::Warn, "ROS link down: autonomy info unavailable (flight control via MAVLink unaffected)".into()));
+            a.push((
+                Level::Warn,
+                "ROS link down: autonomy info unavailable (flight control via MAVLink unaffected)"
+                    .into(),
+            ));
         }
         if let Some(w) = &sn.ros_compat {
             a.push((Level::Warn, w.clone()));
@@ -220,18 +241,40 @@ impl GcsApp {
         a.sort_by(|x, y| y.0.cmp(&x.0));
         // sound on new error-level PX4 messages, link loss, authority changes to autonomy/unknown
         let mut beep = false;
-        let new_texts = sn.v.status_text_total.saturating_sub(self.last_status_total);
-        if new_texts > 0 && sn.v.status_text.iter().rev().take(new_texts as usize).any(|t| t.severity <= 3) {
+        let new_texts =
+            sn.v.status_text_total
+                .saturating_sub(self.last_status_total);
+        if new_texts > 0
+            && sn
+                .v
+                .status_text
+                .iter()
+                .rev()
+                .take(new_texts as usize)
+                .any(|t| t.severity <= 3)
+        {
             beep = true;
         }
         self.last_status_total = sn.v.status_text_total;
         let new_ev = sn.v.events.total.saturating_sub(self.last_events_total);
-        if new_ev > 0 && sn.v.events.lines.iter().rev().take(new_ev as usize).any(|l| l.level == Level::Error) {
+        if new_ev > 0
+            && sn
+                .v
+                .events
+                .lines
+                .iter()
+                .rev()
+                .take(new_ev as usize)
+                .any(|l| l.level == Level::Error)
+        {
             beep = true;
         }
         self.last_events_total = sn.v.events.total;
         if self.last_who.is_some() && self.last_who != Some(sn.auth.who) {
-            self.s.mav.event(Level::Info, &format!("control: {} ({})", sn.auth.label, sn.auth.detail));
+            self.s.mav.event(
+                Level::Info,
+                &format!("control: {} ({})", sn.auth.label, sn.auth.detail),
+            );
             if matches!(sn.auth.who, Who::Autonomy | Who::NoLink) {
                 beep = true;
             }
@@ -249,14 +292,18 @@ impl GcsApp {
         match a {
             Action::Mav(c) => {
                 if replay {
-                    self.s.mav.event(Level::Warn, "replay: commands are disabled");
+                    self.s
+                        .mav
+                        .event(Level::Warn, "replay: commands are disabled");
                 } else {
                     self.s.mav.send(c);
                 }
             }
             Action::Ros(j) => {
                 if replay || !self.s.ros_command(&j) {
-                    self.s.mav.event(Level::Warn, "autonomy command not sent (no ROS link)");
+                    self.s
+                        .mav
+                        .event(Level::Warn, "autonomy command not sent (no ROS link)");
                 }
             }
             Action::Sim(sa) => {
@@ -280,84 +327,132 @@ impl GcsApp {
     }
 
     fn top_bar(&mut self, ctx: &egui::Context, sn: &Snap) {
-        egui::TopBottomPanel::top("top").exact_height(44.0).show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.label(RichText::new("DroneNation").size(18.0).strong());
-                ui.label(RichText::new(&self.s.profile_name).color(style::MUTED));
-                ui.separator();
-                // who is in control (prominent)
-                let c = who_color(sn.auth.who);
-                egui::Frame::new()
-                    .fill(c.gamma_multiply(0.35))
-                    .stroke(egui::Stroke::new(2.0, c))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(12, 4))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(format!("IN CONTROL: {}", sn.auth.label)).size(17.0).strong().color(Color32::WHITE))
+        egui::TopBottomPanel::top("top")
+            .exact_height(44.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(RichText::new("DroneNation").size(18.0).strong());
+                    ui.label(RichText::new(&self.s.profile_name).color(style::MUTED));
+                    ui.separator();
+                    // who is in control (prominent)
+                    let c = who_color(sn.auth.who);
+                    egui::Frame::new()
+                        .fill(c.gamma_multiply(0.35))
+                        .stroke(egui::Stroke::new(2.0, c))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(12, 4))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("IN CONTROL: {}", sn.auth.label))
+                                    .size(17.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
                             .on_hover_text(&sn.auth.detail);
-                    });
-                ui.separator();
-                let v = &sn.v;
-                let l = &v.link;
-                let mav_col = if !v.connected { style::ERR } else if l.loss_pct > 10.0 { style::WARN } else { style::OK };
-                let mav_txt = if v.connected {
-                    format!(
-                        "MAVLink {:.0} Hz · RTT {} ms · loss {:.0}%",
-                        l.rate_hz,
-                        style::fmt_opt(l.rtt_ms, 0),
-                        l.loss_pct
-                    )
-                } else {
-                    "MAVLink: no link".into()
-                };
-                pill(ui, mav_txt, mav_col).on_hover_text(&l.endpoint);
-                if sn.ros_configured {
-                    let (t, c) = if sn.ros_up {
-                        (format!("ROS/Zenoh · RTT {} ms", style::fmt_opt(sn.ros_rtt, 0)), style::OK)
-                    } else if sn.ros_open {
-                        ("ROS/Zenoh: no data".to_string(), style::WARN)
+                        });
+                    ui.separator();
+                    let v = &sn.v;
+                    let l = &v.link;
+                    let mav_col = if !v.connected {
+                        style::ERR
+                    } else if l.loss_pct > 10.0 {
+                        style::WARN
                     } else {
-                        ("ROS/Zenoh: connecting".to_string(), style::WARN)
+                        style::OK
                     };
-                    pill(ui, t, c).on_hover_text(self.s.profile.zenoh.join(", "));
-                } else {
-                    pill(ui, "ROS link off", style::MUTED);
-                }
-                pill(ui, if v.armed { "ARMED" } else { "disarmed" }, if v.armed { style::WARN } else { style::INFO });
-                pill(ui, &v.mode, if v.mode == "Offboard" { style::AUTO } else { style::INFO });
-                if !v.landed_state.is_empty() {
-                    pill(ui, &v.landed_state, style::INFO);
-                }
-                let bc = match v.battery_pct {
-                    Some(p) if p < 20.0 => style::ERR,
-                    Some(p) if p < 35.0 => style::WARN,
-                    Some(_) => style::OK,
-                    None => style::INFO,
-                };
-                pill(ui, format!("bat {}%", style::fmt_opt(v.battery_pct.map(|x| x as f64), 0)), bc);
-                if let Some(sim) = &sn.sim {
-                    if sim.available {
-                        let st = sim.launcher_state().unwrap_or("?").to_string();
-                        let name = sim.scene.as_ref().map(|f| f.name.clone()).unwrap_or_default();
-                        pill(ui, format!("SIM {st} · {name}"), if st == "running" { style::OK } else { style::WARN });
+                    let mav_txt = if v.connected {
+                        format!(
+                            "MAVLink {:.0} Hz · RTT {} ms · loss {:.0}%",
+                            l.rate_hz,
+                            style::fmt_opt(l.rtt_ms, 0),
+                            l.loss_pct
+                        )
                     } else {
-                        pill(ui, "SIM control: unreachable", style::MUTED);
+                        "MAVLink: no link".into()
+                    };
+                    pill(ui, mav_txt, mav_col).on_hover_text(&l.endpoint);
+                    if sn.ros_configured {
+                        let (t, c) = if sn.ros_up {
+                            (
+                                format!("ROS/Zenoh · RTT {} ms", style::fmt_opt(sn.ros_rtt, 0)),
+                                style::OK,
+                            )
+                        } else if sn.ros_open {
+                            ("ROS/Zenoh: no data".to_string(), style::WARN)
+                        } else {
+                            ("ROS/Zenoh: connecting".to_string(), style::WARN)
+                        };
+                        pill(ui, t, c).on_hover_text(self.s.profile.zenoh.join(", "));
+                    } else {
+                        pill(ui, "ROS link off", style::MUTED);
                     }
-                }
-                if sn.replay {
-                    pill(ui, "REPLAY", style::AUTO);
-                } else if let Some(r) = &self.s.recorder {
-                    pill(ui, "● REC", style::ERR).on_hover_text(r.dir.display().to_string());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.checkbox(&mut self.ui.sound_enabled, "sound").on_hover_text(if self.sound.available() {
-                        "beep on new errors (PX4 errors, link loss, autonomy takes control)"
-                    } else {
-                        "no paplay/aplay + sound file found"
+                    pill(
+                        ui,
+                        if v.armed { "ARMED" } else { "disarmed" },
+                        if v.armed { style::WARN } else { style::INFO },
+                    );
+                    pill(
+                        ui,
+                        &v.mode,
+                        if v.mode == "Offboard" {
+                            style::AUTO
+                        } else {
+                            style::INFO
+                        },
+                    );
+                    if !v.landed_state.is_empty() {
+                        pill(ui, &v.landed_state, style::INFO);
+                    }
+                    let bc = match v.battery_pct {
+                        Some(p) if p < 20.0 => style::ERR,
+                        Some(p) if p < 35.0 => style::WARN,
+                        Some(_) => style::OK,
+                        None => style::INFO,
+                    };
+                    pill(
+                        ui,
+                        format!(
+                            "bat {}%",
+                            style::fmt_opt(v.battery_pct.map(|x| x as f64), 0)
+                        ),
+                        bc,
+                    );
+                    if let Some(sim) = &sn.sim {
+                        if sim.available {
+                            let st = sim.launcher_state().unwrap_or("?").to_string();
+                            let name = sim
+                                .scene
+                                .as_ref()
+                                .map(|f| f.name.clone())
+                                .unwrap_or_default();
+                            pill(
+                                ui,
+                                format!("SIM {st} · {name}"),
+                                if st == "running" {
+                                    style::OK
+                                } else {
+                                    style::WARN
+                                },
+                            );
+                        } else {
+                            pill(ui, "SIM control: unreachable", style::MUTED);
+                        }
+                    }
+                    if sn.replay {
+                        pill(ui, "REPLAY", style::AUTO);
+                    } else if let Some(r) = &self.s.recorder {
+                        pill(ui, "● REC", style::ERR).on_hover_text(r.dir.display().to_string());
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.checkbox(&mut self.ui.sound_enabled, "sound")
+                            .on_hover_text(if self.sound.available() {
+                                "beep on new errors (PX4 errors, link loss, autonomy takes control)"
+                            } else {
+                                "no paplay/aplay + sound file found"
+                            });
                     });
                 });
             });
-        });
     }
 
     fn alert_strip(&self, ctx: &egui::Context) {
@@ -372,7 +467,14 @@ impl GcsApp {
                 });
             }
             if self.alerts.len() > 3 {
-                ui.label(RichText::new(format!("+{} more (pre-flight panel)", self.alerts.len() - 3)).color(style::MUTED).small());
+                ui.label(
+                    RichText::new(format!(
+                        "+{} more (pre-flight panel)",
+                        self.alerts.len() - 3
+                    ))
+                    .color(style::MUTED)
+                    .small(),
+                );
             }
         });
     }
@@ -394,37 +496,50 @@ impl eframe::App for GcsApp {
         self.top_bar(ctx, &sn);
         self.alert_strip(ctx);
         let mut actions = std::mem::take(&mut self.actions);
-        egui::SidePanel::left("pilot").resizable(true).default_width(330.0).show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                crate::panels::pilot(ui, &sn, &mut self.ui, &mut self.input, &mut actions);
+        egui::SidePanel::left("pilot")
+            .resizable(true)
+            .default_width(330.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    crate::panels::pilot(ui, &sn, &mut self.ui, &mut self.input, &mut actions);
+                });
             });
-        });
-        egui::SidePanel::right("autonomy").resizable(true).default_width(370.0).show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                crate::panels::autonomy(ui, &sn, &mut self.ui, &mut actions);
+        egui::SidePanel::right("autonomy")
+            .resizable(true)
+            .default_width(370.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    crate::panels::autonomy(ui, &sn, &mut self.ui, &mut actions);
+                });
             });
-        });
-        egui::TopBottomPanel::bottom("tabs").resizable(true).default_height(290.0).show(ctx, |ui| {
-            crate::panels::tabs(ui, &sn, &mut self.ui, &self.s, &self.cfg_src, &mut actions);
-        });
+        egui::TopBottomPanel::bottom("tabs")
+            .resizable(true)
+            .default_height(290.0)
+            .show(ctx, |ui| {
+                crate::panels::tabs(ui, &sn, &mut self.ui, &self.s, &self.cfg_src, &mut actions);
+            });
         egui::CentralPanel::default().show(ctx, |ui| {
             self.map.show(ui, &sn, &self.s, &mut actions);
         });
         // confirmation dialog
         if let Some((text, act)) = self.ui.confirm.clone() {
             let mut close = false;
-            egui::Window::new("Confirm").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label(RichText::new(text).size(16.0));
-                ui.horizontal(|ui| {
-                    if ui.button(RichText::new("Yes").strong()).clicked() {
-                        actions.push(act.clone());
-                        close = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close = true;
-                    }
+            egui::Window::new("Confirm")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(text).size(16.0));
+                    ui.horizontal(|ui| {
+                        if ui.button(RichText::new("Yes").strong()).clicked() {
+                            actions.push(act.clone());
+                            close = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
                 });
-            });
             if close {
                 self.ui.confirm = None;
             }

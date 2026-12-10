@@ -16,7 +16,11 @@ pub struct TlogWriter {
 
 impl TlogWriter {
     pub fn create(path: &Path) -> io::Result<Self> {
-        Ok(Self { w: BufWriter::new(File::create(path)?), frames: 0, last_flush: std::time::Instant::now() })
+        Ok(Self {
+            w: BufWriter::new(File::create(path)?),
+            frames: 0,
+            last_flush: std::time::Instant::now(),
+        })
     }
 
     pub fn write(&mut self, t_us: u64, raw: &[u8]) -> io::Result<()> {
@@ -62,7 +66,9 @@ pub fn parse_tlog(data: &[u8]) -> Vec<(u64, Frame)> {
         i += 8;
         let magic = data[i];
         let total = match magic {
-            0xFD if i + 3 <= data.len() => 12 + data[i + 1] as usize + if data[i + 2] & 1 != 0 { 13 } else { 0 },
+            0xFD if i + 3 <= data.len() => {
+                12 + data[i + 1] as usize + if data[i + 2] & 1 != 0 { 13 } else { 0 }
+            }
             0xFE if i + 2 <= data.len() => 8 + data[i + 1] as usize,
             _ => break, // corrupt: stop (records are not self-synchronising)
         };
@@ -93,9 +99,22 @@ mod tests {
         {
             let mut w = TlogWriter::create(&p).unwrap();
             for i in 0..5u8 {
-                let m = MavMessage::ATTITUDE(ATTITUDE_DATA { roll: i as f32, ..Default::default() });
-                w.write(1_000_000 + i as u64, &serialize(MavHeader { system_id: 1, component_id: 1, sequence: i }, &m))
-                    .unwrap();
+                let m = MavMessage::ATTITUDE(ATTITUDE_DATA {
+                    roll: i as f32,
+                    ..Default::default()
+                });
+                w.write(
+                    1_000_000 + i as u64,
+                    &serialize(
+                        MavHeader {
+                            system_id: 1,
+                            component_id: 1,
+                            sequence: i,
+                        },
+                        &m,
+                    ),
+                )
+                .unwrap();
             }
         }
         let recs = read_tlog(&p).unwrap();

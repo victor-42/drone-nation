@@ -124,7 +124,8 @@ impl Config {
     pub fn load(explicit: Option<&Path>) -> Result<(Self, String)> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Some(p) = explicit {
-            let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            let text =
+                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
             return Ok((Self::parse(&text)?, p.display().to_string()));
         }
         if let Ok(p) = std::env::var("DN_GCS_CONFIG") {
@@ -133,7 +134,8 @@ impl Config {
         candidates.push(crate::util::expand_home("~/.config/dn-gcs/gcs.toml"));
         for p in candidates {
             if p.exists() {
-                let text = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
+                let text = std::fs::read_to_string(&p)
+                    .with_context(|| format!("reading {}", p.display()))?;
                 return Ok((Self::parse(&text)?, p.display().to_string()));
             }
         }
@@ -142,13 +144,21 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         if !self.profiles.contains_key(&self.default_profile) {
-            return Err(anyhow!("default_profile {:?} is not defined", self.default_profile));
+            return Err(anyhow!(
+                "default_profile {:?} is not defined",
+                self.default_profile
+            ));
         }
         for (name, p) in &self.profiles {
             crate::mav::transport::Endpoint::parse(&p.mavlink)
                 .with_context(|| format!("profile {name}: mavlink endpoint"))?;
-            if !p.params_on_connect.is_empty() && !self.param_profiles.contains_key(&p.params_on_connect) {
-                return Err(anyhow!("profile {name}: unknown param profile {:?}", p.params_on_connect));
+            if !p.params_on_connect.is_empty()
+                && !self.param_profiles.contains_key(&p.params_on_connect)
+            {
+                return Err(anyhow!(
+                    "profile {name}: unknown param profile {:?}",
+                    p.params_on_connect
+                ));
             }
         }
         Ok(())
@@ -157,7 +167,10 @@ impl Config {
     pub fn profile(&self, name: Option<&str>) -> Result<(String, Profile)> {
         let n = name.unwrap_or(&self.default_profile).to_string();
         let p = self.profiles.get(&n).cloned().ok_or_else(|| {
-            anyhow!("unknown profile {n:?}; known: {:?}", self.profiles.keys().collect::<Vec<_>>())
+            anyhow!(
+                "unknown profile {n:?}; known: {:?}",
+                self.profiles.keys().collect::<Vec<_>>()
+            )
         })?;
         Ok((n, p))
     }

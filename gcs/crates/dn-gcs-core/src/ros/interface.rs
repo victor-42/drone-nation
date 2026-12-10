@@ -222,7 +222,10 @@ mod tests {
     #[test]
     fn keys_and_commands() {
         assert_eq!(zenoh_key("", topics::AUTONOMY_STATUS), "dn/autonomy/status");
-        assert_eq!(zenoh_key("/drone1/", topics::COMMAND), "drone1/dn/autonomy/command");
+        assert_eq!(
+            zenoh_key("/drone1/", topics::COMMAND),
+            "drone1/dn/autonomy/command"
+        );
         let c: Value = serde_json::from_str(&cmd::goto(2.0, -1.0, None)).unwrap();
         assert_eq!(c["op"], "goto");
         assert_eq!(c["x"], 2.0);

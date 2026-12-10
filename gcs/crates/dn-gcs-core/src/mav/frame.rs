@@ -37,7 +37,11 @@ impl Deframer {
         self.buf.extend_from_slice(data);
         let mut out = Vec::new();
         loop {
-            let Some(start) = self.buf.iter().position(|b| *b == MAGIC_V1 || *b == MAGIC_V2) else {
+            let Some(start) = self
+                .buf
+                .iter()
+                .position(|b| *b == MAGIC_V1 || *b == MAGIC_V2)
+            else {
                 self.buf.clear();
                 break;
             };
@@ -51,14 +55,23 @@ impl Deframer {
                     }
                     let len = self.buf[1] as usize;
                     let signed = self.buf[2] & 0x01 != 0;
-                    let id = self.buf[7] as u32 | (self.buf[8] as u32) << 8 | (self.buf[9] as u32) << 16;
-                    (12 + len + if signed { 13 } else { 0 }, id, MavlinkVersion::V2)
+                    let id =
+                        self.buf[7] as u32 | (self.buf[8] as u32) << 8 | (self.buf[9] as u32) << 16;
+                    (
+                        12 + len + if signed { 13 } else { 0 },
+                        id,
+                        MavlinkVersion::V2,
+                    )
                 }
                 _ => {
                     if self.buf.len() < 6 {
                         break;
                     }
-                    (8 + self.buf[1] as usize, self.buf[5] as u32, MavlinkVersion::V1)
+                    (
+                        8 + self.buf[1] as usize,
+                        self.buf[5] as u32,
+                        MavlinkVersion::V1,
+                    )
                 }
             };
             if self.buf.len() < total {
@@ -81,7 +94,13 @@ impl Deframer {
                         sequence: raw.sequence(),
                     };
                     let msg = MavMessage::parse(version, msg_id, raw.payload()).ok();
-                    out.push(Frame { version, header, msg_id, msg, raw: candidate.to_vec() });
+                    out.push(Frame {
+                        version,
+                        header,
+                        msg_id,
+                        msg,
+                        raw: candidate.to_vec(),
+                    });
                     self.buf.drain(..total);
                 }
                 _ => {
@@ -119,9 +138,19 @@ mod tests {
 
     #[test]
     fn frames_split_across_chunks_with_garbage() {
-        let h = MavHeader { system_id: 1, component_id: 1, sequence: 7 };
+        let h = MavHeader {
+            system_id: 1,
+            component_id: 1,
+            sequence: 7,
+        };
         let a = serialize(h, &hb());
-        let b = serialize(MavHeader { sequence: 8, ..h }, &MavMessage::ATTITUDE(ATTITUDE_DATA { roll: 0.1, ..Default::default() }));
+        let b = serialize(
+            MavHeader { sequence: 8, ..h },
+            &MavMessage::ATTITUDE(ATTITUDE_DATA {
+                roll: 0.1,
+                ..Default::default()
+            }),
+        );
         let mut stream = vec![0x00, 0xFD, 0x01]; // garbage incl. a fake magic
         stream.extend(&a);
         stream.extend(&b);
@@ -133,18 +162,34 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].raw, a);
         assert_eq!(frames[0].header.sequence, 7);
-        assert!(matches!(frames[1].msg, Some(MavMessage::ATTITUDE(ref x)) if (x.roll - 0.1).abs() < 1e-6));
+        assert!(
+            matches!(frames[1].msg, Some(MavMessage::ATTITUDE(ref x)) if (x.roll - 0.1).abs() < 1e-6)
+        );
     }
 
     #[test]
     fn corrupted_frame_is_dropped() {
-        let mut a = serialize(MavHeader { system_id: 1, component_id: 1, sequence: 0 }, &hb());
+        let mut a = serialize(
+            MavHeader {
+                system_id: 1,
+                component_id: 1,
+                sequence: 0,
+            },
+            &hb(),
+        );
         let n = a.len();
         a[n - 1] ^= 0xFF;
         let mut d = Deframer::new();
         assert!(d.push(&a).is_empty());
         assert!(d.crc_errors >= 1);
-        let ok = serialize(MavHeader { system_id: 1, component_id: 1, sequence: 1 }, &hb());
+        let ok = serialize(
+            MavHeader {
+                system_id: 1,
+                component_id: 1,
+                sequence: 1,
+            },
+            &hb(),
+        );
         assert_eq!(d.push(&ok).len(), 1);
     }
 }

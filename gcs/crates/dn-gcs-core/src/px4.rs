@@ -26,13 +26,25 @@ pub const MODES: &[(&str, u8, u8)] = &[
 ];
 
 /// Modes offered as pilot buttons (in this order).
-pub const PILOT_MODES: &[&str] = &["Position", "Altitude", "Stabilized", "Manual", "Hold", "Land", "Return", "Offboard"];
+pub const PILOT_MODES: &[&str] = &[
+    "Position",
+    "Altitude",
+    "Stabilized",
+    "Manual",
+    "Hold",
+    "Land",
+    "Return",
+    "Offboard",
+];
 
 pub const MAV_MODE_FLAG_CUSTOM_MODE_ENABLED: u8 = 1;
 pub const MAV_MODE_FLAG_SAFETY_ARMED: u8 = 128;
 
 pub fn decode(custom_mode: u32) -> (u8, u8) {
-    (((custom_mode >> 16) & 0xFF) as u8, ((custom_mode >> 24) & 0xFF) as u8)
+    (
+        ((custom_mode >> 16) & 0xFF) as u8,
+        ((custom_mode >> 24) & 0xFF) as u8,
+    )
 }
 
 pub fn encode(main: u8, sub: u8) -> u32 {
@@ -56,7 +68,13 @@ pub fn set_mode_params(name: &str) -> Option<(f32, f32, f32)> {
     MODES
         .iter()
         .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
-        .map(|(_, m, s)| (MAV_MODE_FLAG_CUSTOM_MODE_ENABLED as f32, *m as f32, *s as f32))
+        .map(|(_, m, s)| {
+            (
+                MAV_MODE_FLAG_CUSTOM_MODE_ENABLED as f32,
+                *m as f32,
+                *s as f32,
+            )
+        })
 }
 
 pub fn is_offboard(custom_mode: u32) -> bool {
@@ -100,7 +118,16 @@ pub const INDOOR_PROFILE: &[(&str, f32)] = &[
 ];
 
 /// MAVLink STATUSTEXT severities.
-pub const SEVERITY: [&str; 8] = ["EMERGENCY", "ALERT", "CRITICAL", "ERROR", "WARNING", "NOTICE", "INFO", "DEBUG"];
+pub const SEVERITY: [&str; 8] = [
+    "EMERGENCY",
+    "ALERT",
+    "CRITICAL",
+    "ERROR",
+    "WARNING",
+    "NOTICE",
+    "INFO",
+    "DEBUG",
+];
 
 /// Force-disarm magic number (param2 of MAV_CMD_COMPONENT_ARM_DISARM).
 pub const FORCE_DISARM_MAGIC: f32 = 21196.0;

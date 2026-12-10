@@ -81,7 +81,15 @@ enum Cmd {
 }
 
 fn opts(cli: &Cli) -> SessionOptions {
-    let none_or = |s: &Option<String>| s.as_ref().map(|v| if v == "none" { String::new() } else { v.clone() });
+    let none_or = |s: &Option<String>| {
+        s.as_ref().map(|v| {
+            if v == "none" {
+                String::new()
+            } else {
+                v.clone()
+            }
+        })
+    };
     SessionOptions {
         record: if cli.no_record { Some(false) } else { None },
         replay: None,
@@ -97,7 +105,10 @@ fn main() -> Result<()> {
     match &cli.cmd {
         Cmd::FakePx4 { listen, offboard } => {
             let sock = Udp::bind_in(listen)?;
-            eprintln!("fake PX4 on udp {listen} (offboard {}) - Ctrl-C to stop", if *offboard { "accepted" } else { "refused" });
+            eprintln!(
+                "fake PX4 on udp {listen} (offboard {}) - Ctrl-C to stop",
+                if *offboard { "accepted" } else { "refused" }
+            );
             let mut px4 = FakePx4::default();
             px4.offboard_available = *offboard;
             px4.serve(Box::new(sock), Arc::new(AtomicBool::new(false)));
@@ -107,14 +118,25 @@ fn main() -> Result<()> {
             let recs = dn_gcs_core::mav::tlog::read_tlog(file)?;
             let mut counts: BTreeMap<String, u64> = BTreeMap::new();
             for (_, f) in &recs {
-                let name = f.msg.as_ref().map(|m| mavlink::Message::message_name(m).to_string()).unwrap_or(format!("id{}", f.msg_id));
-                *counts.entry(format!("{}:{}", f.header.system_id, name)).or_default() += 1;
+                let name = f
+                    .msg
+                    .as_ref()
+                    .map(|m| mavlink::Message::message_name(m).to_string())
+                    .unwrap_or(format!("id{}", f.msg_id));
+                *counts
+                    .entry(format!("{}:{}", f.header.system_id, name))
+                    .or_default() += 1;
             }
             let dur = match (recs.first(), recs.last()) {
                 (Some(a), Some(b)) => (b.0 - a.0) as f64 * 1e-6,
                 _ => 0.0,
             };
-            println!("{}", serde_json::to_string_pretty(&json!({"file": file, "frames": recs.len(), "duration_s": dur, "counts": counts}))?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &json!({"file": file, "frames": recs.len(), "duration_s": dur, "counts": counts})
+                )?
+            );
             Ok(())
         }
         Cmd::Probe { secs } => {
@@ -135,7 +157,11 @@ fn main() -> Result<()> {
                                 "steps": f.results, "timeline": f.timeline,
                                 "recording": s.recorder.as_ref().map(|r| r.dir.display().to_string())});
             let text = serde_json::to_string_pretty(&report)?;
-            let path = out.clone().or_else(|| s.recorder.as_ref().map(|r| r.dir.join("flight_report.json")));
+            let path = out.clone().or_else(|| {
+                s.recorder
+                    .as_ref()
+                    .map(|r| r.dir.join("flight_report.json"))
+            });
             if let Some(p) = &path {
                 std::fs::write(p, &text)?;
                 eprintln!("report: {}", p.display());
@@ -191,7 +217,13 @@ struct Flight<'a> {
 
 impl<'a> Flight<'a> {
     fn new(s: &'a Session, alt: f32) -> Self {
-        Self { s, alt, t0: Instant::now(), results: vec![], timeline: vec![] }
+        Self {
+            s,
+            alt,
+            t0: Instant::now(),
+            results: vec![],
+            timeline: vec![],
+        }
     }
 
     fn t(&self) -> f64 {
@@ -205,7 +237,14 @@ impl<'a> Flight<'a> {
     fn log(&mut self, what: &str) {
         let v = self.v();
         let p = v.position_enu.unwrap_or([f32::NAN; 3]);
-        eprintln!("[{:6.1}] {what} | {} {} z={:.2} hdg={:.0}", self.t(), v.mode, if v.armed { "ARMED" } else { "disarmed" }, p[2], v.heading_deg);
+        eprintln!(
+            "[{:6.1}] {what} | {} {} z={:.2} hdg={:.0}",
+            self.t(),
+            v.mode,
+            if v.armed { "ARMED" } else { "disarmed" },
+            p[2],
+            v.heading_deg
+        );
         self.timeline.push(json!({"t": self.t(), "event": what, "mode": v.mode, "armed": v.armed, "pos": v.position_enu, "heading": v.heading_deg}));
     }
 
@@ -231,7 +270,8 @@ impl<'a> Flight<'a> {
 
     fn result(&mut self, step: &str, ok: bool, detail: Value) -> bool {
         eprintln!("==> {step}: {}  {detail}", if ok { "PASS" } else { "FAIL" });
-        self.results.push(json!({"step": step, "ok": ok, "t": self.t(), "detail": detail}));
+        self.results
+            .push(json!({"step": step, "ok": ok, "t": self.t(), "detail": detail}));
         ok
     }
 
@@ -261,7 +301,10 @@ impl<'a> Flight<'a> {
             .map(|i| {
                 let h = i as f64 * std::f64::consts::PI / 8.0;
                 // clearance of the whole body: also check +-20 deg
-                let c = [-0.35, 0.0, 0.35].iter().map(|d| fp.clearance_along([p[0], p[1]], h + d, 1.0, 6.0)).fold(f64::INFINITY, f64::min);
+                let c = [-0.35, 0.0, 0.35]
+                    .iter()
+                    .map(|d| fp.clearance_along([p[0], p[1]], h + d, 1.0, 6.0))
+                    .fold(f64::INFINITY, f64::min);
                 (h, c)
             })
             .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
@@ -269,7 +312,12 @@ impl<'a> Flight<'a> {
 
     fn exec(&self) -> Option<ExecutiveStatus> {
         let now = self.s.ros_now();
-        self.s.ros_state.lock().unwrap().executive_fresh(now).cloned()
+        self.s
+            .ros_state
+            .lock()
+            .unwrap()
+            .executive_fresh(now)
+            .cloned()
     }
 
     fn run(&mut self, steps: &[String]) -> bool {
@@ -281,7 +329,8 @@ impl<'a> Flight<'a> {
             return false;
         }
         let ok = self.wait(90.0, |v| {
-            v.position_enu.is_some() && v.sensors_health & dn_gcs_core::mav::state::MAV_SYS_STATUS_PREARM_CHECK != 0
+            v.position_enu.is_some()
+                && v.sensors_health & dn_gcs_core::mav::state::MAV_SYS_STATUS_PREARM_CHECK != 0
         });
         let v = self.v();
         let checks = health::preflight(&v, self.s.mav.now(), unix_now());
@@ -295,11 +344,17 @@ impl<'a> Flight<'a> {
             self.log("arm + takeoff");
             self.s.mav.send(LinkCmd::ArmTakeoff(Some(self.alt)));
             let alt = self.alt;
-            let ok = self.wait(45.0, |v| v.armed && v.height().map(|h| h > alt - 0.2).unwrap_or(false));
+            let ok = self.wait(45.0, |v| {
+                v.armed && v.height().map(|h| h > alt - 0.2).unwrap_or(false)
+            });
             std::thread::sleep(Duration::from_secs(3));
             let z = self.h();
             let ok = ok && (z - alt as f64).abs() < 0.3;
-            all &= self.result("takeoff", ok, json!({"z": z, "target": alt, "mode": self.v().mode}));
+            all &= self.result(
+                "takeoff",
+                ok,
+                json!({"z": z, "target": alt, "mode": self.v().mode}),
+            );
             if !ok {
                 self.land();
                 return false;
@@ -342,7 +397,10 @@ impl<'a> Flight<'a> {
         let h0 = self.v().yaw_enu as f64;
         let mut yaw_turned = 0.0;
         if let Some((h, clear)) = target {
-            self.log(&format!("open direction {:.0} deg ENU, {clear:.1} m free", h.to_degrees()));
+            self.log(&format!(
+                "open direction {:.0} deg ENU, {clear:.1} m free",
+                h.to_degrees()
+            ));
             let t = Instant::now();
             while t.elapsed().as_secs_f64() < 15.0 {
                 let e = dn_gcs_core::util::wrap_pi(h - self.v().yaw_enu as f64);
@@ -350,15 +408,22 @@ impl<'a> Flight<'a> {
                     break;
                 }
                 // ENU yaw is CCW; stick r is yaw right (CW)
-                self.s.mav.set_sticks(0.0, 0.0, 0.5, if e > 0.0 { -0.5 } else { 0.5 });
+                self.s
+                    .mav
+                    .set_sticks(0.0, 0.0, 0.5, if e > 0.0 { -0.5 } else { 0.5 });
                 std::thread::sleep(Duration::from_millis(50));
             }
             self.sticks_for(1.5, [0.0, 0.0, 0.5, 0.0]);
-            yaw_turned = dn_gcs_core::util::wrap_pi(self.v().yaw_enu as f64 - h0).abs().to_degrees();
+            yaw_turned = dn_gcs_core::util::wrap_pi(self.v().yaw_enu as f64 - h0)
+                .abs()
+                .to_degrees();
         } else {
             self.sticks_for(2.0, [0.0, 0.0, 0.5, 0.5]);
             self.sticks_for(1.5, [0.0, 0.0, 0.5, 0.0]);
-            yaw_turned = dn_gcs_core::util::wrap_pi(self.v().yaw_enu as f64 - h0).abs().to_degrees().max(yaw_turned);
+            yaw_turned = dn_gcs_core::util::wrap_pi(self.v().yaw_enu as f64 - h0)
+                .abs()
+                .to_degrees()
+                .max(yaw_turned);
         }
         let clear = target.map(|t| t.1).unwrap_or(1.5);
         let secs = ((clear - 1.0) / 0.9).clamp(0.5, 2.5);
@@ -370,20 +435,30 @@ impl<'a> Flight<'a> {
         let moved = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2)).sqrt();
         let fwd_dir = self.v().yaw_enu as f64;
         let along = (p1[0] - p0[0]) * fwd_dir.cos() + (p1[1] - p0[1]) * fwd_dir.sin();
-        let ok = moved > 0.3 && along > 0.2 && (self.h() - self.alt as f64).abs() < 0.4 && (target.is_none() || yaw_turned >= 0.0);
+        let ok = moved > 0.3
+            && along > 0.2
+            && (self.h() - self.alt as f64).abs() < 0.4
+            && (target.is_none() || yaw_turned >= 0.0);
         self.result("manual", ok, json!({"moved_m": moved, "along_heading_m": along, "yaw_turned_deg": yaw_turned, "height": self.h(), "stick_secs": secs}))
     }
 
     fn ros(&mut self) -> bool {
         if self.s.profile.zenoh.is_empty() {
-            return self.result("ros", false, json!({"error": "no zenoh endpoint in this profile"}));
+            return self.result(
+                "ros",
+                false,
+                json!({"error": "no zenoh endpoint in this profile"}),
+            );
         }
         let t = Instant::now();
         let mut up = false;
         while t.elapsed().as_secs_f64() < 20.0 {
             let now = self.s.ros_now();
             let st = self.s.ros_state.lock().unwrap();
-            if st.autonomy_fresh(now).is_some() && st.executive_fresh(now).is_some() && st.map.is_some() {
+            if st.autonomy_fresh(now).is_some()
+                && st.executive_fresh(now).is_some()
+                && st.map.is_some()
+            {
                 up = true;
                 break;
             }
@@ -395,10 +470,19 @@ impl<'a> Flight<'a> {
             let now = self.s.ros_now();
             let st = self.s.ros_state.lock().unwrap();
             let a = st.autonomy_fresh(now);
-            (a.and_then(|a| a.iface), a.map(|a| a.modules.len()).unwrap_or(0), st.rtt_ms, st.map.as_ref().map(|m| (m.value.width, m.value.height)))
+            (
+                a.and_then(|a| a.iface),
+                a.map(|a| a.modules.len()).unwrap_or(0),
+                st.rtt_ms,
+                st.map.as_ref().map(|m| (m.value.width, m.value.height)),
+            )
         };
         if !up {
-            return self.result("ros", false, json!({"error": "no autonomy/executive status or map via Zenoh"}));
+            return self.result(
+                "ros",
+                false,
+                json!({"error": "no autonomy/executive status or map via Zenoh"}),
+            );
         }
         // switch the avoidance layer and back
         let mut switched = vec![];
@@ -408,7 +492,15 @@ impl<'a> Flight<'a> {
             let mut ok = false;
             while t.elapsed().as_secs_f64() < 20.0 {
                 let now = self.s.ros_now();
-                if self.s.ros_state.lock().unwrap().autonomy_fresh(now).map(|a| a.avoidance == id).unwrap_or(false) {
+                if self
+                    .s
+                    .ros_state
+                    .lock()
+                    .unwrap()
+                    .autonomy_fresh(now)
+                    .map(|a| a.avoidance == id)
+                    .unwrap_or(false)
+                {
                     ok = true;
                     break;
                 }
@@ -441,14 +533,22 @@ impl<'a> Flight<'a> {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        self.log(&format!("offboard: mode ok {ok_mode}, executive {exec_mode}"));
+        self.log(&format!(
+            "offboard: mode ok {ok_mode}, executive {exec_mode}"
+        ));
         if !ok_mode || exec_mode != "mission" {
             self.mode("Position", 5.0);
-            return self.result("offboard", false, json!({"mode_ok": ok_mode, "executive": exec_mode}));
+            return self.result(
+                "offboard",
+                false,
+                json!({"mode_ok": ok_mode, "executive": exec_mode}),
+            );
         }
         // go-to 2 m towards open space (or straight ahead)
         let p0 = self.pos();
-        let (h, clear) = self.open_direction().unwrap_or((self.v().yaw_enu as f64, 3.0));
+        let (h, clear) = self
+            .open_direction()
+            .unwrap_or((self.v().yaw_enu as f64, 3.0));
         let d = (clear - 1.0).clamp(0.8, 2.5);
         let goal = [p0[0] + d * h.cos(), p0[1] + d * h.sin()];
         self.s.ros_command(&cmd::goto(goal[0], goal[1], None));
@@ -491,12 +591,18 @@ impl<'a> Flight<'a> {
         let landed = self.wait(60.0, |v| v.resting());
         std::thread::sleep(Duration::from_secs(2));
         let mut disarmed = self.wait(3.0, |v| !v.armed);
-        if !disarmed {
+        let t = Instant::now();
+        while !disarmed && t.elapsed().as_secs_f64() < 10.0 {
+            // PX4's land detector can stay in LANDING in the sim: force-disarm once resting (GCS-side check)
             self.s.mav.send(LinkCmd::TouchdownDisarm);
-            disarmed = self.wait(8.0, |v| !v.armed);
+            disarmed = self.wait(1.0, |v| !v.armed);
         }
         self.log("landed");
         let z = self.h();
-        self.result("land", landed && disarmed, json!({"landed": landed, "disarmed": disarmed, "z": z}))
+        self.result(
+            "land",
+            landed && disarmed,
+            json!({"landed": landed, "disarmed": disarmed, "z": z}),
+        )
     }
 }

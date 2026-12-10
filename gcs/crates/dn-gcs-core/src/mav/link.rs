@@ -76,13 +76,21 @@ pub struct LinkOptions {
 
 impl Default for LinkOptions {
     fn default() -> Self {
-        Self { system_id: 255, component_id: 190, auto_params: Vec::new() }
+        Self {
+            system_id: 255,
+            component_id: 190,
+            auto_params: Vec::new(),
+        }
     }
 }
 
 impl MavLink {
     /// Open the endpoint and start the link thread.
-    pub fn start(endpoint: &str, opts: LinkOptions, sink: Option<Box<dyn FrameSink>>) -> Result<(Self, LinkThread)> {
+    pub fn start(
+        endpoint: &str,
+        opts: LinkOptions,
+        sink: Option<Box<dyn FrameSink>>,
+    ) -> Result<(Self, LinkThread)> {
         let ep = Endpoint::parse(endpoint)?;
         let tr = transport::open(&ep)?;
         Ok(Self::start_with(tr, endpoint, opts, sink))
@@ -106,8 +114,16 @@ impl MavLink {
             .spawn(move || run(sh, tr, rx, t0, opts, sink))
             .expect("spawn mavlink thread");
         (
-            Self { shared: shared.clone(), tx, t0, endpoint: endpoint.to_string() },
-            LinkThread { handle: Some(handle), shared },
+            Self {
+                shared: shared.clone(),
+                tx,
+                t0,
+                endpoint: endpoint.to_string(),
+            },
+            LinkThread {
+                handle: Some(handle),
+                shared,
+            },
         )
     }
 
@@ -155,7 +171,11 @@ fn run(
     let mut de = Deframer::new();
     let mut buf = vec![0u8; 65536];
     let mut seq: u8 = 0;
-    let header = |seq: u8| MavHeader { system_id: opts.system_id, component_id: opts.component_id, sequence: seq };
+    let header = |seq: u8| MavHeader {
+        system_id: opts.system_id,
+        component_id: opts.component_id,
+        sequence: seq,
+    };
     let mut last_err: Option<String> = None;
     {
         let mut c = shared.core.lock().unwrap();
@@ -168,7 +188,11 @@ fn run(
             Err(e) => {
                 let s = e.to_string();
                 if last_err.as_deref() != Some(&s) {
-                    shared.core.lock().unwrap().event(Level::Error, format!("transport error: {s}"));
+                    shared
+                        .core
+                        .lock()
+                        .unwrap()
+                        .event(Level::Error, format!("transport error: {s}"));
                     last_err = Some(s);
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -176,7 +200,11 @@ fn run(
             }
         };
         let now = t0.elapsed().as_secs_f64();
-        let frames = if n > 0 { de.push(&buf[..n]) } else { Vec::new() };
+        let frames = if n > 0 {
+            de.push(&buf[..n])
+        } else {
+            Vec::new()
+        };
         let mut outgoing: Vec<MavMessage> = Vec::new();
         {
             let mut c = shared.core.lock().unwrap();
@@ -205,7 +233,11 @@ fn run(
             if let Err(e) = tr.send(&raw) {
                 let s = e.to_string();
                 if last_err.as_deref() != Some(&s) {
-                    shared.core.lock().unwrap().event(Level::Error, format!("send error: {s}"));
+                    shared
+                        .core
+                        .lock()
+                        .unwrap()
+                        .event(Level::Error, format!("send error: {s}"));
                     last_err = Some(s);
                 }
             }

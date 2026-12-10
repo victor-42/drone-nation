@@ -75,7 +75,11 @@ impl FloorPlan {
         let rects = |key: &str| -> Vec<Rect> {
             v[key]
                 .as_array()
-                .map(|a| a.iter().filter_map(|r| serde_json::from_value::<Rect>(r.clone()).ok()).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|r| serde_json::from_value::<Rect>(r.clone()).ok())
+                        .collect()
+                })
                 .unwrap_or_default()
         };
         let extent = v["extent"].as_array().and_then(|e| {
@@ -99,29 +103,45 @@ impl FloorPlan {
             .unwrap_or_default();
         let spawn = v["session"]["spawn"].as_array();
         let to_local = match spawn {
-            Some(s) if s.len() >= 2 => {
-                Pose2 { x: -s[0].as_f64().unwrap_or(0.0), y: -s[1].as_f64().unwrap_or(0.0), yaw: 0.0 }
-            }
+            Some(s) if s.len() >= 2 => Pose2 {
+                x: -s[0].as_f64().unwrap_or(0.0),
+                y: -s[1].as_f64().unwrap_or(0.0),
+                yaw: 0.0,
+            },
             _ => Pose2::default(),
         };
         let name = format!(
             "scene seed {} ({})",
-            v["seed"].as_i64().map(|s| s.to_string()).unwrap_or("?".into()),
+            v["seed"]
+                .as_i64()
+                .map(|s| s.to_string())
+                .unwrap_or("?".into()),
             v["split"].as_str().unwrap_or("?")
         );
         if extent.is_none() && v["walls"].as_array().is_none() {
             return None;
         }
-        Some(Self { name, extent, walls: rects("walls"), furniture: rects("furniture"), objects, to_local })
+        Some(Self {
+            name,
+            extent,
+            walls: rects("walls"),
+            furniture: rects("furniture"),
+            objects,
+            to_local,
+        })
     }
 
     /// Floor-plan file (same JSON layout as a scene: extent, walls, furniture, optional objects),
     /// placed with an explicit pose (config `floorplan_origin`).
     pub fn from_file(path: &std::path::Path, origin: Pose2) -> anyhow::Result<Self> {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
-        let mut fp = Self::from_scene_json(&v).ok_or_else(|| anyhow::anyhow!("{}: no walls/extent", path.display()))?;
+        let mut fp = Self::from_scene_json(&v)
+            .ok_or_else(|| anyhow::anyhow!("{}: no walls/extent", path.display()))?;
         fp.to_local = origin;
-        fp.name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        fp.name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         Ok(fp)
     }
 
@@ -133,12 +153,19 @@ impl FloorPlan {
         let h = heading - self.to_local.yaw;
         let d = [h.cos(), h.sin()];
         let mut best = max;
-        let blocks = self.walls.iter().chain(self.furniture.iter().filter(|r| r.z1.unwrap_or(10.0) >= min_top));
+        let blocks = self.walls.iter().chain(
+            self.furniture
+                .iter()
+                .filter(|r| r.z1.unwrap_or(10.0) >= min_top),
+        );
         for r in blocks {
             // slab method
             let (mut t0, mut t1) = (0.0f64, best);
             let mut hit = true;
-            for (a, lo, hi) in [(0usize, r.x0.min(r.x1), r.x0.max(r.x1)), (1, r.y0.min(r.y1), r.y0.max(r.y1))] {
+            for (a, lo, hi) in [
+                (0usize, r.x0.min(r.x1), r.x0.max(r.x1)),
+                (1, r.y0.min(r.y1), r.y0.max(r.y1)),
+            ] {
                 if d[a].abs() < 1e-12 {
                     if o[a] < lo || o[a] > hi {
                         hit = false;
@@ -167,7 +194,8 @@ impl FloorPlan {
     /// Bounding box in the local frame.
     pub fn local_bounds(&self) -> Option<[f64; 4]> {
         let e = self.extent?;
-        let pts = [[e[0], e[1]], [e[2], e[1]], [e[2], e[3]], [e[0], e[3]]].map(|p| self.to_local.apply(p));
+        let pts = [[e[0], e[1]], [e[2], e[1]], [e[2], e[3]], [e[0], e[3]]]
+            .map(|p| self.to_local.apply(p));
         Some([
             pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
             pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
@@ -221,7 +249,10 @@ pub struct View {
 
 impl Default for View {
     fn default() -> Self {
-        Self { center: [0.0, 0.0], scale: 25.0 }
+        Self {
+            center: [0.0, 0.0],
+            scale: 25.0,
+        }
     }
 }
 
@@ -260,7 +291,12 @@ impl View {
     pub fn bounds(&self, size: [f64; 2]) -> [f64; 4] {
         let hw = size[0] / 2.0 / self.scale;
         let hh = size[1] / 2.0 / self.scale;
-        [self.center[0] - hw, self.center[1] - hh, self.center[0] + hw, self.center[1] + hh]
+        [
+            self.center[0] - hw,
+            self.center[1] - hh,
+            self.center[0] + hw,
+            self.center[1] + hh,
+        ]
     }
 }
 
@@ -273,7 +309,10 @@ pub struct Trail {
 
 impl Trail {
     pub fn new(max: usize) -> Self {
-        Self { points: Vec::new(), max }
+        Self {
+            points: Vec::new(),
+            max,
+        }
     }
     pub fn push(&mut self, p: [f64; 3]) {
         if let Some(l) = self.points.last() {
@@ -324,7 +363,11 @@ mod tests {
 
     #[test]
     fn pose_and_view_roundtrip() {
-        let p = Pose2 { x: 1.0, y: -2.0, yaw: 0.7 };
+        let p = Pose2 {
+            x: 1.0,
+            y: -2.0,
+            yaw: 0.7,
+        };
         let q = p.inverse(p.apply([3.0, 4.0]));
         assert!((q[0] - 3.0).abs() < 1e-9 && (q[1] - 4.0).abs() < 1e-9);
         let mut v = View::default();

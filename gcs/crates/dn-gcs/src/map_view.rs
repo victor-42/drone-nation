@@ -117,12 +117,19 @@ impl MapView {
 
     pub fn show(&mut self, ui: &mut egui::Ui, sn: &Snap, s: &Session, actions: &mut Vec<Action>) {
         self.update_textures(ui.ctx(), s);
-        let floorplan: Option<FloorPlan> =
-            sn.sim.as_ref().and_then(|x| x.scene.clone()).or_else(|| s.floorplan.clone());
+        let floorplan: Option<FloorPlan> = sn
+            .sim
+            .as_ref()
+            .and_then(|x| x.scene.clone())
+            .or_else(|| s.floorplan.clone());
         // toolbar
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Map").strong());
-            ui.label(egui::RichText::new("PX4 local frame (ENU, origin = take-off)").color(style::MUTED).small());
+            ui.label(
+                egui::RichText::new("PX4 local frame (ENU, origin = take-off)")
+                    .color(style::MUTED)
+                    .small(),
+            );
             let l = &mut self.layers;
             ui.checkbox(&mut l.floorplan, "floor plan");
             ui.checkbox(&mut l.gt_objects, "bears (sim truth)");
@@ -153,13 +160,19 @@ impl MapView {
         let origin = [rect.min.x as f64, rect.min.y as f64];
         painter.rect_filled(rect, 0.0, Color32::from_rgb(14, 16, 20));
         // fit on new scene
-        let key = floorplan.as_ref().map(|f| f.name.clone()).unwrap_or_default();
+        let key = floorplan
+            .as_ref()
+            .map(|f| f.name.clone())
+            .unwrap_or_default();
         if key != self.scene_key {
             self.scene_key = key;
             self.fit_pending = true;
         }
         if self.fit_pending && size[0] > 50.0 {
-            let b = floorplan.as_ref().and_then(|f| f.local_bounds()).unwrap_or([-8.0, -8.0, 8.0, 8.0]);
+            let b = floorplan
+                .as_ref()
+                .and_then(|f| f.local_bounds())
+                .unwrap_or([-8.0, -8.0, 8.0, 8.0]);
             self.view.fit(b, size, 1.0);
             self.fit_pending = false;
         }
@@ -173,7 +186,12 @@ impl MapView {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.0 {
                 if let Some(hp) = resp.hover_pos() {
-                    self.view.zoom_at((scroll as f64 / 200.0).exp(), [hp.x as f64, hp.y as f64], size, origin);
+                    self.view.zoom_at(
+                        (scroll as f64 / 200.0).exp(),
+                        [hp.x as f64, hp.y as f64],
+                        size,
+                        origin,
+                    );
                 }
             }
         }
@@ -192,19 +210,41 @@ impl MapView {
         if let (Some(fp), true) = (&floorplan, self.layers.floorplan) {
             let tl = fp.to_local;
             let poly = |r: &dn_gcs_core::map::Rect| -> Vec<Pos2> {
-                [[r.x0, r.y0], [r.x1, r.y0], [r.x1, r.y1], [r.x0, r.y1]].iter().map(|p| to(tl.apply(*p))).collect()
+                [[r.x0, r.y0], [r.x1, r.y0], [r.x1, r.y1], [r.x0, r.y1]]
+                    .iter()
+                    .map(|p| to(tl.apply(*p)))
+                    .collect()
             };
             if let Some(e) = fp.extent {
-                let r = dn_gcs_core::map::Rect { x0: e[0], y0: e[1], x1: e[2], y1: e[3], z1: None, kind: None };
-                painter.add(Shape::convex_polygon(poly(&r), Color32::from_rgb(27, 31, 38), Stroke::NONE));
+                let r = dn_gcs_core::map::Rect {
+                    x0: e[0],
+                    y0: e[1],
+                    x1: e[2],
+                    y1: e[3],
+                    z1: None,
+                    kind: None,
+                };
+                painter.add(Shape::convex_polygon(
+                    poly(&r),
+                    Color32::from_rgb(27, 31, 38),
+                    Stroke::NONE,
+                ));
             }
             for f in &fp.furniture {
                 let low = f.z1.unwrap_or(2.0) < 0.95;
-                let c = if low { Color32::from_rgba_unmultiplied(120, 140, 170, 70) } else { Color32::from_rgba_unmultiplied(150, 160, 190, 170) };
+                let c = if low {
+                    Color32::from_rgba_unmultiplied(120, 140, 170, 70)
+                } else {
+                    Color32::from_rgba_unmultiplied(150, 160, 190, 170)
+                };
                 painter.add(Shape::convex_polygon(poly(f), c, Stroke::NONE));
             }
             for w in &fp.walls {
-                painter.add(Shape::convex_polygon(poly(w), Color32::from_rgb(98, 106, 120), Stroke::new(1.0, Color32::from_rgb(98, 106, 120))));
+                painter.add(Shape::convex_polygon(
+                    poly(w),
+                    Color32::from_rgb(98, 106, 120),
+                    Stroke::new(1.0, Color32::from_rgb(98, 106, 120)),
+                ));
             }
         }
         // ------------------------------------------------ grids
@@ -215,7 +255,12 @@ impl MapView {
                 let w = g.width as f64 * g.resolution as f64;
                 let h = g.height as f64 * g.resolution as f64;
                 let r = Rect::from_two_pos(to([x0, y0 + h]), to([x0 + w, y0]));
-                painter.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                painter.image(
+                    t.id(),
+                    r,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
             }
         };
         if self.layers.coverage {
@@ -236,11 +281,18 @@ impl MapView {
                 }
             }
             // axes at the local origin
-            painter.line_segment([to([0.0, 0.0]), to([1.0, 0.0])], Stroke::new(2.0, Color32::from_rgb(200, 80, 80)));
-            painter.line_segment([to([0.0, 0.0]), to([0.0, 1.0])], Stroke::new(2.0, Color32::from_rgb(80, 200, 80)));
+            painter.line_segment(
+                [to([0.0, 0.0]), to([1.0, 0.0])],
+                Stroke::new(2.0, Color32::from_rgb(200, 80, 80)),
+            );
+            painter.line_segment(
+                [to([0.0, 0.0]), to([0.0, 1.0])],
+                Stroke::new(2.0, Color32::from_rgb(80, 200, 80)),
+            );
         }
         // sim ground-truth bears
-        if let (Some(fp), true, true) = (&floorplan, self.layers.floorplan, self.layers.gt_objects) {
+        if let (Some(fp), true, true) = (&floorplan, self.layers.floorplan, self.layers.gt_objects)
+        {
             for o in &fp.objects {
                 let p = to(fp.to_local.apply([o.x, o.y]));
                 painter.circle_filled(p, 5.0, Color32::from_rgb(227, 161, 79));
@@ -250,20 +302,37 @@ impl MapView {
         // trajectory
         if self.layers.trail && self.trail.points.len() > 1 {
             let pts: Vec<Pos2> = self.trail.points.iter().map(|p| to([p[0], p[1]])).collect();
-            painter.add(Shape::line(pts, Stroke::new(1.5, Color32::from_rgba_unmultiplied(78, 161, 255, 150))));
+            painter.add(Shape::line(
+                pts,
+                Stroke::new(1.5, Color32::from_rgba_unmultiplied(78, 161, 255, 150)),
+            ));
         }
         // home
         if let Some(h) = sn.v.home_enu {
             let p = to([h[0] as f64, h[1] as f64]);
-            painter.text(p, Align2::CENTER_CENTER, "H", FontId::proportional(14.0), Color32::from_rgb(120, 220, 120));
+            painter.text(
+                p,
+                Align2::CENTER_CENTER,
+                "H",
+                FontId::proportional(14.0),
+                Color32::from_rgb(120, 220, 120),
+            );
         }
         // autonomy overlays (already in the local frame)
         if let Some(au) = &sn.autonomy {
             if self.layers.candidates {
                 for c in &au.candidates {
                     let p = to([c.x, c.y]);
-                    let col = if c.selected { Color32::from_rgb(255, 230, 90) } else { Color32::from_rgba_unmultiplied(255, 230, 90, 110) };
-                    painter.circle_stroke(p, if c.selected { 6.0 } else { 3.5 }, Stroke::new(1.5, col));
+                    let col = if c.selected {
+                        Color32::from_rgb(255, 230, 90)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 230, 90, 110)
+                    };
+                    painter.circle_stroke(
+                        p,
+                        if c.selected { 6.0 } else { 3.5 },
+                        Stroke::new(1.5, col),
+                    );
                     if let Some(y) = c.yaw {
                         let q = to([c.x + 0.35 * y.cos(), c.y + 0.35 * y.sin()]);
                         painter.line_segment([p, q], Stroke::new(1.0, col));
@@ -272,13 +341,26 @@ impl MapView {
             }
             if self.layers.plan {
                 if let Some(path) = &au.path {
-                    let pts: Vec<Pos2> = path.iter().filter(|p| p.len() >= 2).map(|p| to([p[0], p[1]])).collect();
+                    let pts: Vec<Pos2> = path
+                        .iter()
+                        .filter(|p| p.len() >= 2)
+                        .map(|p| to([p[0], p[1]]))
+                        .collect();
                     if pts.len() > 1 {
-                        painter.extend(Shape::dashed_line(&pts, Stroke::new(2.0, style::AUTO), 6.0, 4.0));
+                        painter.extend(Shape::dashed_line(
+                            &pts,
+                            Stroke::new(2.0, style::AUTO),
+                            6.0,
+                            4.0,
+                        ));
                     }
                 }
                 if let Some(sg) = &au.subgoal {
-                    painter.circle_filled(to([sg[0], sg[1]]), 4.0, Color32::from_rgb(126, 224, 255));
+                    painter.circle_filled(
+                        to([sg[0], sg[1]]),
+                        4.0,
+                        Color32::from_rgb(126, 224, 255),
+                    );
                 }
                 if let Some(g) = &au.goal {
                     let p = to([g[0], g[1]]);
@@ -289,7 +371,12 @@ impl MapView {
                 if au.behaviour == "hold" {
                     if let Some(h) = &au.hold_point {
                         let p = to([h[0], h[1]]);
-                        painter.rect_stroke(Rect::from_center_size(p, vec2(10.0, 10.0)), 0.0, Stroke::new(1.5, Color32::from_rgb(126, 224, 255)), egui::StrokeKind::Middle);
+                        painter.rect_stroke(
+                            Rect::from_center_size(p, vec2(10.0, 10.0)),
+                            0.0,
+                            Stroke::new(1.5, Color32::from_rgb(126, 224, 255)),
+                            egui::StrokeKind::Middle,
+                        );
                     }
                 }
             }
@@ -301,14 +388,28 @@ impl MapView {
                         continue;
                     }
                     let p = to([h.position[0], h.position[1]]);
-                    let c = if h.confirmed { style::OK } else { Color32::from_rgb(255, 140, 60) };
+                    let c = if h.confirmed {
+                        style::OK
+                    } else {
+                        Color32::from_rgb(255, 140, 60)
+                    };
                     painter.circle_stroke(p, 5.0 + 10.0 * h.confidence as f32, Stroke::new(2.0, c));
-                    painter.text(p + vec2(10.0, -10.0), Align2::LEFT_BOTTOM, format!("{} {:.0}%", h.class_name, 100.0 * h.confidence), FontId::proportional(11.0), c);
+                    painter.text(
+                        p + vec2(10.0, -10.0),
+                        Align2::LEFT_BOTTOM,
+                        format!("{} {:.0}%", h.class_name, 100.0 * h.confidence),
+                        FontId::proportional(11.0),
+                        c,
+                    );
                 }
             }
         }
         if let Some(c) = self.last_click {
-            painter.circle_stroke(to(c), 9.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 92, 225, 160)));
+            painter.circle_stroke(
+                to(c),
+                9.0,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 92, 225, 160)),
+            );
         }
         // sim ground truth
         if self.layers.true_pose {
@@ -323,17 +424,45 @@ impl MapView {
             let r = 13.0;
             let pt = |a: f32, rr: f32| c + vec2(rr * a.cos(), -rr * a.sin());
             let col = style::who_color(sn.auth.who);
-            let col = if sn.auth.who == dn_gcs_core::health::Who::Disarmed { style::PILOT } else { col };
-            painter.add(Shape::convex_polygon(vec![pt(yaw, r), pt(yaw + 2.5, r), pt(yaw + std::f32::consts::PI, r * 0.35), pt(yaw - 2.5, r)], col, Stroke::new(1.0, Color32::WHITE)));
+            let col = if sn.auth.who == dn_gcs_core::health::Who::Disarmed {
+                style::PILOT
+            } else {
+                col
+            };
+            painter.add(Shape::convex_polygon(
+                vec![
+                    pt(yaw, r),
+                    pt(yaw + 2.5, r),
+                    pt(yaw + std::f32::consts::PI, r * 0.35),
+                    pt(yaw - 2.5, r),
+                ],
+                col,
+                Stroke::new(1.0, Color32::WHITE),
+            ));
         }
         // scale bar + info
-        let bar_m = [0.5, 1.0, 2.0, 5.0, 10.0].into_iter().find(|m| m * v.scale > 60.0).unwrap_or(10.0);
+        let bar_m = [0.5, 1.0, 2.0, 5.0, 10.0]
+            .into_iter()
+            .find(|m| m * v.scale > 60.0)
+            .unwrap_or(10.0);
         let a = rect.left_bottom() + vec2(12.0, -14.0);
-        painter.line_segment([a, a + vec2((bar_m * v.scale) as f32, 0.0)], Stroke::new(2.0, Color32::WHITE));
-        painter.text(a + vec2(0.0, -4.0), Align2::LEFT_BOTTOM, format!("{bar_m} m"), FontId::proportional(12.0), Color32::WHITE);
+        painter.line_segment(
+            [a, a + vec2((bar_m * v.scale) as f32, 0.0)],
+            Stroke::new(2.0, Color32::WHITE),
+        );
+        painter.text(
+            a + vec2(0.0, -4.0),
+            Align2::LEFT_BOTTOM,
+            format!("{bar_m} m"),
+            FontId::proportional(12.0),
+            Color32::WHITE,
+        );
         let mut info = String::new();
         if let Some(p) = sn.v.position_enu {
-            info += &format!("vehicle {:.2}, {:.2}, {:.2} m · hdg {:.0}°", p[0], p[1], p[2], sn.v.heading_deg);
+            info += &format!(
+                "vehicle {:.2}, {:.2}, {:.2} m · hdg {:.0}°",
+                p[0], p[1], p[2], sn.v.heading_deg
+            );
         }
         if let Some(hp) = resp.hover_pos() {
             let w = v.to_world([hp.x as f64, hp.y as f64], size, origin);
@@ -342,9 +471,21 @@ impl MapView {
         if let Some(fp) = &floorplan {
             info += &format!("   · {}", fp.name);
         }
-        painter.text(rect.right_bottom() + vec2(-10.0, -8.0), Align2::RIGHT_BOTTOM, info, FontId::monospace(12.0), Color32::from_rgb(200, 205, 212));
+        painter.text(
+            rect.right_bottom() + vec2(-10.0, -8.0),
+            Align2::RIGHT_BOTTOM,
+            info,
+            FontId::monospace(12.0),
+            Color32::from_rgb(200, 205, 212),
+        );
         let legend = "▲ vehicle (blue pilot / purple autonomy)  ○ white: sim truth  ✕ goal  - - path  ○ yellow: candidates  ● orange: bears (truth)";
-        painter.text(rect.left_top() + vec2(8.0, 6.0), Align2::LEFT_TOP, legend, FontId::proportional(11.0), style::MUTED);
+        painter.text(
+            rect.left_top() + vec2(8.0, 6.0),
+            Align2::LEFT_TOP,
+            legend,
+            FontId::proportional(11.0),
+            style::MUTED,
+        );
         // click -> go-to
         if resp.clicked() && self.click == ClickMode::Goto {
             if let Some(pp) = resp.interact_pointer_pos() {

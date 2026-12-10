@@ -17,7 +17,14 @@ pub struct Keys {
 
 impl Keys {
     pub fn any(&self) -> bool {
-        self.forward || self.back || self.left || self.right || self.yaw_left || self.yaw_right || self.up || self.down
+        self.forward
+            || self.back
+            || self.left
+            || self.right
+            || self.yaw_left
+            || self.yaw_right
+            || self.up
+            || self.down
     }
 }
 
@@ -60,9 +67,20 @@ mod tests {
     #[test]
     fn keyboard_mapping_matches_web_gcs() {
         assert_eq!(from_keys(&Keys::default()), [0.0, 0.0, 0.5, 0.0]);
-        let k = Keys { forward: true, right: true, up: true, ..Default::default() };
+        let k = Keys {
+            forward: true,
+            right: true,
+            up: true,
+            ..Default::default()
+        };
         assert_eq!(from_keys(&k), [0.75, 0.75, 0.85, 0.0]);
-        let k = Keys { back: true, yaw_left: true, down: true, boost: true, ..Default::default() };
+        let k = Keys {
+            back: true,
+            yaw_left: true,
+            down: true,
+            boost: true,
+            ..Default::default()
+        };
         let s = from_keys(&k);
         assert_eq!([s[0], s[3]], [-1.0, -1.0]);
         assert!((s[2] - 0.15).abs() < 1e-6);

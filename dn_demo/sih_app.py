@@ -49,10 +49,12 @@ def geo_to_local_enu(lat, lon, alt, lat0, lon0, alt0) -> np.ndarray:
 
 
 SIH_POST_PARAMS = {
-    # Indoor drone: height from the downward range sensor (SIH simulates it exactly), not from the
-    # simulated baro whose random drift lets EKF2 believe it climbed 1.3 m while it rose 0.75 m.
-    "EKF2_HGT_REF": 2,
-    "EKF2_RNG_CTRL": 2,
+    # Height from the simulated GPS (noisy, no drift) instead of the simulated baro, whose random drift
+    # lets EKF2 believe it climbed 1.3 m while it rose 0.75 m (seen on the PC). The SIH range sensor
+    # reads ~0 on the ground (below its valid range), so EKF2 falls back to baro there - not usable either.
+    "EKF2_HGT_REF": 1,
+    "EKF2_BARO_CTRL": 0,
+    "EKF2_RNG_CTRL": 0,
 }
 
 

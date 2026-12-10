@@ -75,7 +75,10 @@ fn chars(c: &[u8]) -> String {
 }
 
 fn is_int_type(t: MavParamType) -> bool {
-    !matches!(t, MavParamType::MAV_PARAM_TYPE_REAL32 | MavParamType::MAV_PARAM_TYPE_REAL64)
+    !matches!(
+        t,
+        MavParamType::MAV_PARAM_TYPE_REAL32 | MavParamType::MAV_PARAM_TYPE_REAL64
+    )
 }
 
 impl MavCore {
@@ -122,13 +125,16 @@ impl MavCore {
             return;
         };
         let name = mavlink::Message::message_name(msg);
-        let entry = st.inspector.entry(name.to_string()).or_insert(InspectorEntry {
-            t: 0.0,
-            count: 0,
-            sysid: f.header.system_id,
-            compid: f.header.component_id,
-            text: String::new(),
-        });
+        let entry = st
+            .inspector
+            .entry(name.to_string())
+            .or_insert(InspectorEntry {
+                t: 0.0,
+                count: 0,
+                sysid: f.header.system_id,
+                compid: f.header.component_id,
+                text: String::new(),
+            });
         entry.count += 1;
         let wall = unix_now();
         if wall - entry.t > 0.25 || entry.text.is_empty() {
@@ -141,13 +147,18 @@ impl MavCore {
         entry.compid = f.header.component_id;
 
         if let MavMessage::HEARTBEAT(hb) = msg {
-            if hb.mavtype == MavType::MAV_TYPE_GCS || hb.autopilot != MavAutopilot::MAV_AUTOPILOT_PX4 {
+            if hb.mavtype == MavType::MAV_TYPE_GCS
+                || hb.autopilot != MavAutopilot::MAV_AUTOPILOT_PX4
+            {
                 return;
             }
             if st.connected && f.header.system_id != st.system_id {
                 if self.other_systems.insert(f.header.system_id) {
                     let sid = f.header.system_id;
-                    self.event(Level::Warn, format!("ignoring a second vehicle (system {sid}) on this link"));
+                    self.event(
+                        Level::Warn,
+                        format!("ignoring a second vehicle (system {sid}) on this link"),
+                    );
                 }
                 return;
             }
@@ -159,14 +170,19 @@ impl MavCore {
             st.armed = hb.base_mode.bits() & px4::MAV_MODE_FLAG_SAFETY_ARMED != 0;
             st.custom_mode = hb.custom_mode;
             st.mode = px4::mode_name(hb.custom_mode);
-            st.system_status = format!("{:?}", hb.system_status).trim_start_matches("MAV_STATE_").to_string();
+            st.system_status = format!("{:?}", hb.system_status)
+                .trim_start_matches("MAV_STATE_")
+                .to_string();
             if just {
                 let sid = st.system_id;
                 self.event(Level::Ok, format!("connected to PX4 (system {sid})"));
                 self.last_seq = None;
                 if !self.auto_params.is_empty() {
                     let p = self.auto_params.clone();
-                    self.event(Level::Info, format!("writing parameter profile on connect ({} params)", p.len()));
+                    self.event(
+                        Level::Info,
+                        format!("writing parameter profile on connect ({} params)", p.len()),
+                    );
                     for (k, v) in p {
                         self.set_param(now, &k, v as f64);
                     }
@@ -175,7 +191,10 @@ impl MavCore {
         }
         let st = &mut self.state;
         // sequence gaps of the autopilot (loss estimate)
-        if st.connected && f.header.system_id == st.system_id && f.header.component_id == st.component_id {
+        if st.connected
+            && f.header.system_id == st.system_id
+            && f.header.component_id == st.component_id
+        {
             if let Some(prev) = self.last_seq {
                 let gap = f.header.sequence.wrapping_sub(prev).wrapping_sub(1);
                 if gap < 128 {
@@ -225,12 +244,18 @@ impl MavCore {
                 }
             }
             MavMessage::EXTENDED_SYS_STATE(e) => {
-                st.landed_state = format!("{:?}", e.landed_state).trim_start_matches("MAV_LANDED_STATE_").to_string();
+                st.landed_state = format!("{:?}", e.landed_state)
+                    .trim_start_matches("MAV_LANDED_STATE_")
+                    .to_string();
             }
             MavMessage::GPS_RAW_INT(g) => {
                 st.gps_fix = Some(g.fix_type as u8);
                 st.satellites = Some(g.satellites_visible);
-                st.gps_eph = if g.eph == u16::MAX { None } else { Some(g.eph as f32 / 100.0) };
+                st.gps_eph = if g.eph == u16::MAX {
+                    None
+                } else {
+                    Some(g.eph as f32 / 100.0)
+                };
             }
             MavMessage::HOME_POSITION(h) => st.home_enu = Some([h.y, h.x, -h.z]),
             MavMessage::ESTIMATOR_STATUS(e) => {
@@ -262,12 +287,22 @@ impl MavCore {
                 st.status_text_total += 1;
             }
             MavMessage::COMMAND_ACK(a) => {
-                let accepted = matches!(a.result, MavResult::MAV_RESULT_ACCEPTED | MavResult::MAV_RESULT_IN_PROGRESS);
-                let result = format!("{:?}", a.result).trim_start_matches("MAV_RESULT_").to_string();
+                let accepted = matches!(
+                    a.result,
+                    MavResult::MAV_RESULT_ACCEPTED | MavResult::MAV_RESULT_IN_PROGRESS
+                );
+                let result = format!("{:?}", a.result)
+                    .trim_start_matches("MAV_RESULT_")
+                    .to_string();
                 if st.acks.len() >= 50 {
                     st.acks.pop_front();
                 }
-                st.acks.push_back(Ack { t: unix_now(), command: cmd_name(a.command), result: result.clone(), accepted });
+                st.acks.push_back(Ack {
+                    t: unix_now(),
+                    command: cmd_name(a.command),
+                    result: result.clone(),
+                    accepted,
+                });
                 self.pending.retain(|p| p.cmd != a.command);
                 let lvl = if accepted { Level::Ok } else { Level::Error };
                 self.event(lvl, format!("ack {}: {}", cmd_name(a.command), result));
@@ -282,7 +317,12 @@ impl MavCore {
                 st.param_count = Some(p.param_count);
                 st.params.insert(
                     name.clone(),
-                    Param { value, ptype: p.param_type as u8, index: p.param_index, t: unix_now() },
+                    Param {
+                        value,
+                        ptype: p.param_type as u8,
+                        index: p.param_index,
+                        t: unix_now(),
+                    },
                 );
                 if p.param_index != u16::MAX {
                     self.param_seen.insert(p.param_index);
@@ -301,14 +341,20 @@ impl MavCore {
                     if ok {
                         self.event(Level::Ok, format!("param {name} = {value} (confirmed)"));
                     } else {
-                        self.event(Level::Error, format!("param {name}: wanted {want}, vehicle has {value}"));
+                        self.event(
+                            Level::Error,
+                            format!("param {name}: wanted {want}, vehicle has {value}"),
+                        );
                     }
                 }
             }
             MavMessage::TIMESYNC(t) => {
                 if t.tc1 == 0 {
                     // request from the vehicle: answer with our clock
-                    self.out.push_back(MavMessage::TIMESYNC(TIMESYNC_DATA { tc1: (now * 1e9) as i64, ts1: t.ts1 }));
+                    self.out.push_back(MavMessage::TIMESYNC(TIMESYNC_DATA {
+                        tc1: (now * 1e9) as i64,
+                        ts1: t.ts1,
+                    }));
                 } else if let Some(i) = self.timesync_sent.iter().position(|(ts, _)| *ts == t.ts1) {
                     let (_, sent) = self.timesync_sent[i];
                     let rtt = (now - sent) * 1000.0;
@@ -342,7 +388,10 @@ impl MavCore {
             self.state.link.heartbeat_age = Some(now - t);
             if self.state.connected && now - t > LINK_TIMEOUT {
                 self.state.connected = false;
-                self.event(Level::Error, format!("MAVLink link lost (no heartbeat for {LINK_TIMEOUT:.0} s)"));
+                self.event(
+                    Level::Error,
+                    format!("MAVLink link lost (no heartbeat for {LINK_TIMEOUT:.0} s)"),
+                );
             }
         }
         // stats window
@@ -363,17 +412,22 @@ impl MavCore {
         // virtual sticks
         let active = now - self.sticks_t <= STICK_TIMEOUT;
         self.state.sticks_active = active;
-        self.state.sticks = if active { self.sticks } else { [0.0, 0.0, 0.5, 0.0] };
+        self.state.sticks = if active {
+            self.sticks
+        } else {
+            [0.0, 0.0, 0.5, 0.0]
+        };
         if self.state.sticks_enabled && connected && now - self.last_manual >= MANUAL_PERIOD {
             let [x, y, z, r] = self.state.sticks;
-            self.out.push_back(MavMessage::MANUAL_CONTROL(MANUAL_CONTROL_DATA {
-                target: self.state.system_id,
-                x: (x * 1000.0).round() as i16,
-                y: (y * 1000.0).round() as i16,
-                z: (z * 1000.0).round() as i16,
-                r: (r * 1000.0).round() as i16,
-                buttons: 0,
-            }));
+            self.out
+                .push_back(MavMessage::MANUAL_CONTROL(MANUAL_CONTROL_DATA {
+                    target: self.state.system_id,
+                    x: (x * 1000.0).round() as i16,
+                    y: (y * 1000.0).round() as i16,
+                    z: (z * 1000.0).round() as i16,
+                    r: (r * 1000.0).round() as i16,
+                    buttons: 0,
+                }));
             self.last_manual = now;
         }
         if connected && now - self.last_timesync >= TIMESYNC_PERIOD {
@@ -382,7 +436,8 @@ impl MavCore {
             while self.timesync_sent.len() > 10 {
                 self.timesync_sent.pop_front();
             }
-            self.out.push_back(MavMessage::TIMESYNC(TIMESYNC_DATA { tc1: 0, ts1: ts }));
+            self.out
+                .push_back(MavMessage::TIMESYNC(TIMESYNC_DATA { tc1: 0, ts1: ts }));
             self.last_timesync = now;
         }
         // command retries
@@ -399,9 +454,13 @@ impl MavCore {
                 }
             }
         }
-        self.pending.retain(|p| !(now - p.sent_at >= CMD_RETRY && p.tries >= CMD_TRIES));
+        self.pending
+            .retain(|p| !(now - p.sent_at >= CMD_RETRY && p.tries >= CMD_TRIES));
         for n in give_up {
-            self.event(Level::Error, format!("no ack for '{n}' after {CMD_TRIES} tries"));
+            self.event(
+                Level::Error,
+                format!("no ack for '{n}' after {CMD_TRIES} tries"),
+            );
         }
         for (cmd, p, conf) in resend {
             let m = self.command_long_msg(cmd, p, conf as u8);
@@ -422,9 +481,13 @@ impl MavCore {
             .filter(|q| q.tries >= CMD_TRIES && now - q.sent_at >= CMD_RETRY)
             .map(|q| q.name.clone())
             .collect();
-        self.pending_params.retain(|q| !(q.tries >= CMD_TRIES && now - q.sent_at >= CMD_RETRY));
+        self.pending_params
+            .retain(|q| !(q.tries >= CMD_TRIES && now - q.sent_at >= CMD_RETRY));
         for n in failed {
-            self.event(Level::Error, format!("param {n}: no confirmation from the vehicle"));
+            self.event(
+                Level::Error,
+                format!("param {n}: no confirmation from the vehicle"),
+            );
         }
         for (n, v, t) in psend {
             let m = self.param_set_msg(&n, v, t);
@@ -432,9 +495,15 @@ impl MavCore {
         }
         // missing parameters after a full download
         if let (Some(_), Some(count)) = (self.param_list_t, self.state.param_count) {
-            if now - self.param_last_rx > 1.5 && (self.param_seen.len() as u16) < count && self.param_rounds < 3 {
+            if now - self.param_last_rx > 1.5
+                && (self.param_seen.len() as u16) < count
+                && self.param_rounds < 3
+            {
                 self.param_rounds += 1;
-                let missing: Vec<u16> = (0..count).filter(|i| !self.param_seen.contains(i)).take(64).collect();
+                let missing: Vec<u16> = (0..count)
+                    .filter(|i| !self.param_seen.contains(i))
+                    .take(64)
+                    .collect();
                 for i in missing {
                     let m = MavMessage::PARAM_REQUEST_READ(PARAM_REQUEST_READ_DATA {
                         param_index: i as i16,
@@ -481,7 +550,13 @@ impl MavCore {
         let m = self.command_long_msg(cmd, p, 0);
         self.out.push_back(m);
         self.pending.retain(|q| q.cmd != cmd);
-        self.pending.push(PendingCmd { cmd, params: p, note: note.to_string(), sent_at: now, tries: 1 });
+        self.pending.push(PendingCmd {
+            cmd,
+            params: p,
+            note: note.to_string(),
+            sent_at: now,
+            tries: 1,
+        });
         self.event(Level::Info, note.to_string());
     }
 
@@ -491,21 +566,32 @@ impl MavCore {
 
     pub fn disarm(&mut self, now: f64, force: bool) {
         let p2 = if force { px4::FORCE_DISARM_MAGIC } else { 0.0 };
-        self.command(now, MavCmd::MAV_CMD_COMPONENT_ARM_DISARM, &[0.0, p2], if force { "force disarm" } else { "disarm" });
+        self.command(
+            now,
+            MavCmd::MAV_CMD_COMPONENT_ARM_DISARM,
+            &[0.0, p2],
+            if force { "force disarm" } else { "disarm" },
+        );
     }
 
     /// PX4 Takeoff mode; altitude relative to home (None = MIS_TAKEOFF_ALT). Arm first.
     pub fn takeoff(&mut self, now: f64, alt_rel: Option<f32>) {
         let nan = f32::NAN;
         let mut alt = nan;
-        if let (Some(a), Some(amsl), Some(rel)) = (alt_rel, self.state.alt_amsl, self.state.alt_rel) {
+        if let (Some(a), Some(amsl), Some(rel)) = (alt_rel, self.state.alt_amsl, self.state.alt_rel)
+        {
             alt = amsl - rel + a;
         }
         let note = match alt_rel {
             Some(a) => format!("takeoff to {a:.1} m"),
             None => "takeoff to MIS_TAKEOFF_ALT".to_string(),
         };
-        self.command(now, MavCmd::MAV_CMD_NAV_TAKEOFF, &[-1.0, 0.0, 0.0, nan, nan, nan, alt], &note);
+        self.command(
+            now,
+            MavCmd::MAV_CMD_NAV_TAKEOFF,
+            &[-1.0, 0.0, 0.0, nan, nan, nan, alt],
+            &note,
+        );
     }
 
     /// Arm now, take off 0.7 s later (same sequence as the web GCS).
@@ -515,8 +601,14 @@ impl MavCore {
     }
 
     pub fn set_mode(&mut self, now: f64, name: &str) -> Result<(), String> {
-        let (a, b, c) = px4::set_mode_params(name).ok_or_else(|| format!("unknown PX4 mode {name:?}"))?;
-        self.command(now, MavCmd::MAV_CMD_DO_SET_MODE, &[a, b, c], &format!("mode -> {name}"));
+        let (a, b, c) =
+            px4::set_mode_params(name).ok_or_else(|| format!("unknown PX4 mode {name:?}"))?;
+        self.command(
+            now,
+            MavCmd::MAV_CMD_DO_SET_MODE,
+            &[a, b, c],
+            &format!("mode -> {name}"),
+        );
         Ok(())
     }
 
@@ -529,8 +621,13 @@ impl MavCore {
         };
         let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         if !self.state.resting() {
-            self.event(Level::Warn, "touchdown disarm refused: not resting on the ground");
-            return Err(format!("not resting on the ground (height {h:.2} m, |v| {speed:.2} m/s)"));
+            self.event(
+                Level::Warn,
+                "touchdown disarm refused: not resting on the ground",
+            );
+            return Err(format!(
+                "not resting on the ground (height {h:.2} m, |v| {speed:.2} m/s)"
+            ));
         }
         self.disarm(now, true);
         Ok(())
@@ -557,11 +654,21 @@ impl MavCore {
         let ptype = known
             .and_then(|t| num_traits_from_u8(t))
             .unwrap_or(MavParamType::MAV_PARAM_TYPE_REAL32);
-        let v = if is_int_type(ptype) { ParamValue::Int(value.round() as i32) } else { ParamValue::Real(value as f32) };
+        let v = if is_int_type(ptype) {
+            ParamValue::Int(value.round() as i32)
+        } else {
+            ParamValue::Real(value as f32)
+        };
         let m = self.param_set_msg(name, v, ptype);
         self.out.push_back(m);
         self.pending_params.retain(|q| q.name != name);
-        self.pending_params.push(PendingParamSet { name: name.into(), value: v, ptype, sent_at: now, tries: 1 });
+        self.pending_params.push(PendingParamSet {
+            name: name.into(),
+            value: v,
+            ptype,
+            sent_at: now,
+            tries: 1,
+        });
         self.event(Level::Info, format!("param {name} := {v}"));
     }
 
@@ -580,10 +687,11 @@ impl MavCore {
         self.param_last_rx = now;
         self.param_seen.clear();
         self.param_rounds = 0;
-        self.out.push_back(MavMessage::PARAM_REQUEST_LIST(PARAM_REQUEST_LIST_DATA {
-            target_system: self.state.system_id,
-            target_component: self.state.component_id,
-        }));
+        self.out
+            .push_back(MavMessage::PARAM_REQUEST_LIST(PARAM_REQUEST_LIST_DATA {
+                target_system: self.state.system_id,
+                target_component: self.state.component_id,
+            }));
         self.event(Level::Info, "requesting all parameters");
     }
 
@@ -600,15 +708,33 @@ impl MavCore {
     /// x forward, y right, r yaw right in [-1, 1]; z thrust in [0, 1] (0.5 = hold altitude in
     /// Position/Altitude mode). Non-finite input -> neutral.
     pub fn set_sticks(&mut self, now: f64, x: f32, y: f32, z: f32, r: f32) {
-        let c = |v: f32, lo: f32, hi: f32, neutral: f32| if v.is_finite() { v.clamp(lo, hi) } else { neutral };
-        self.sticks = [c(x, -1.0, 1.0, 0.0), c(y, -1.0, 1.0, 0.0), c(z, 0.0, 1.0, 0.5), c(r, -1.0, 1.0, 0.0)];
+        let c = |v: f32, lo: f32, hi: f32, neutral: f32| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                neutral
+            }
+        };
+        self.sticks = [
+            c(x, -1.0, 1.0, 0.0),
+            c(y, -1.0, 1.0, 0.0),
+            c(z, 0.0, 1.0, 0.5),
+            c(r, -1.0, 1.0, 0.0),
+        ];
         self.sticks_t = now;
     }
 
     pub fn set_sticks_enabled(&mut self, on: bool) {
         if self.state.sticks_enabled != on {
             self.state.sticks_enabled = on;
-            self.event(Level::Info, if on { "virtual sticks ON (MANUAL_CONTROL)" } else { "virtual sticks OFF" });
+            self.event(
+                Level::Info,
+                if on {
+                    "virtual sticks ON (MANUAL_CONTROL)"
+                } else {
+                    "virtual sticks OFF"
+                },
+            );
         }
     }
 

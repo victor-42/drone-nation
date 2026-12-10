@@ -58,7 +58,15 @@ impl Session {
             None
         } else {
             let o = profile.floorplan_origin;
-            FloorPlan::from_file(&expand_home(&profile.floorplan), Pose2 { x: o[0], y: o[1], yaw: o[2] }).ok()
+            FloorPlan::from_file(
+                &expand_home(&profile.floorplan),
+                Pose2 {
+                    x: o[0],
+                    y: o[1],
+                    yaw: o[2],
+                },
+            )
+            .ok()
         };
         if let Some(dir) = &opts.replay {
             return Self::open_replay(cfg, profile_name, profile, dir, floorplan);
@@ -78,10 +86,18 @@ impl Session {
             None
         };
         let sink = recorder.as_ref().and_then(|r| r.tlog_sink().ok());
-        let auto = if profile.params_on_connect.is_empty() { Vec::new() } else { cfg.params(&profile.params_on_connect) };
+        let auto = if profile.params_on_connect.is_empty() {
+            Vec::new()
+        } else {
+            cfg.params(&profile.params_on_connect)
+        };
         let (mav, thread) = MavLink::start(
             &profile.mavlink,
-            LinkOptions { system_id: cfg.gcs.system_id, component_id: cfg.gcs.component_id, auto_params: auto },
+            LinkOptions {
+                system_id: cfg.gcs.system_id,
+                component_id: cfg.gcs.component_id,
+                auto_params: auto,
+            },
             sink,
         )?;
         if let Some(r) = &recorder {
@@ -119,18 +135,42 @@ impl Session {
         })
     }
 
-    fn open_replay(cfg: Config, profile_name: String, profile: Profile, dir: &Path, floorplan: Option<FloorPlan>) -> Result<Self> {
+    fn open_replay(
+        cfg: Config,
+        profile_name: String,
+        profile: Profile,
+        dir: &Path,
+        floorplan: Option<FloorPlan>,
+    ) -> Result<Self> {
         let rec = Recording::load(dir)?;
         let (gcs_side, vehicle_side) = mem::pair();
-        let (mav, thread) = MavLink::start_with(Box::new(gcs_side), &format!("replay:{}", dir.display()), LinkOptions::default(), None);
-        mav.event(Level::Info, &format!("REPLAY of {} ({:.0} s, {} records)", dir.display(), rec.duration(), rec.records.len()));
+        let (mav, thread) = MavLink::start_with(
+            Box::new(gcs_side),
+            &format!("replay:{}", dir.display()),
+            LinkOptions::default(),
+            None,
+        );
+        mav.event(
+            Level::Info,
+            &format!(
+                "REPLAY of {} ({:.0} s, {} records)",
+                dir.display(),
+                rec.duration(),
+                rec.records.len()
+            ),
+        );
         mav.send(crate::mav::LinkCmd::SticksEnabled(false));
         let ros_state = Arc::new(Mutex::new(RosState::new(vec![])));
         let tx = vehicle_side.tx.clone();
         let m2 = mav.clone();
-        let player = Player::start(rec, move |b| {
-            let _ = tx.send(b.to_vec());
-        }, ros_state.clone(), move || m2.now());
+        let player = Player::start(
+            rec,
+            move |b| {
+                let _ = tx.send(b.to_vec());
+            },
+            ros_state.clone(),
+            move || m2.now(),
+        );
         Ok(Self {
             cfg,
             profile_name: format!("{profile_name} (replay)"),

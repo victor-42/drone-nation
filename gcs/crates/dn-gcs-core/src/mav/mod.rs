@@ -34,7 +34,11 @@ mod tests {
 
     impl Bench {
         fn new(auto: Vec<(String, f32)>) -> Self {
-            Self { core: MavCore::new("bench", auto), px4: FakePx4::default(), t: 0.0 }
+            Self {
+                core: MavCore::new("bench", auto),
+                px4: FakePx4::default(),
+                t: 0.0,
+            }
         }
         fn run(&mut self, secs: f64) {
             let end = self.t + secs;
@@ -45,7 +49,14 @@ mod tests {
                     self.px4.handle(self.t, &m);
                 }
                 for m in self.px4.step(self.t) {
-                    let raw = serialize(MavHeader { system_id: 1, component_id: 1, sequence: seq }, &m);
+                    let raw = serialize(
+                        MavHeader {
+                            system_id: 1,
+                            component_id: 1,
+                            sequence: seq,
+                        },
+                        &m,
+                    );
                     seq = seq.wrapping_add(1);
                     for f in Deframer::new().push(&raw) {
                         self.core.handle(self.t, &f);
@@ -57,7 +68,10 @@ mod tests {
 
     #[test]
     fn connect_telemetry_arm_takeoff_land_with_fake_px4() {
-        let profile: Vec<(String, f32)> = crate::px4::INDOOR_PROFILE.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        let profile: Vec<(String, f32)> = crate::px4::INDOOR_PROFILE
+            .iter()
+            .map(|(k, v)| (k.to_string(), *v))
+            .collect();
         let mut b = Bench::new(profile);
         b.run(1.5);
         let s = &b.core.state;
@@ -67,7 +81,13 @@ mod tests {
         // auto profile written and confirmed
         assert!((b.px4.params["MIS_TAKEOFF_ALT"] - 1.3).abs() < 1e-6);
         assert!((b.px4.params["NAV_MC_ALT_RAD"] - 0.15).abs() < 1e-6);
-        assert!(b.core.state.events.lines.iter().any(|l| l.text.contains("NAV_MC_ALT_RAD = 0.15 (confirmed)")));
+        assert!(b
+            .core
+            .state
+            .events
+            .lines
+            .iter()
+            .any(|l| l.text.contains("NAV_MC_ALT_RAD = 0.15 (confirmed)")));
         // timesync RTT measured, GCS heartbeats seen by PX4
         assert!(b.core.state.link.rtt_ms.is_some());
         assert!(b.px4.gcs_heartbeats >= 1);
@@ -79,7 +99,10 @@ mod tests {
         assert_eq!(s.mode, "Hold");
         let z = s.position_enu.unwrap()[2];
         assert!((z - 1.3).abs() < 0.1, "z {z}");
-        assert!(s.acks.iter().any(|a| a.command == "NAV_TAKEOFF" && a.accepted));
+        assert!(s
+            .acks
+            .iter()
+            .any(|a| a.command == "NAV_TAKEOFF" && a.accepted));
         // Position mode + forward stick moves the vehicle north (heading 0 = north = +y ENU)
         b.core.set_mode(b.t, "Position").unwrap();
         b.run(0.3);
@@ -98,8 +121,19 @@ mod tests {
         // Offboard refused by PX4 (no setpoints): rejected ack + status text arrive
         b.core.set_mode(b.t, "Offboard").unwrap();
         b.run(0.2);
-        assert!(b.core.state.acks.back().map(|a| !a.accepted).unwrap_or(false));
-        assert!(b.core.state.status_text.iter().any(|t| t.text.contains("OFFBOARD")));
+        assert!(b
+            .core
+            .state
+            .acks
+            .back()
+            .map(|a| !a.accepted)
+            .unwrap_or(false));
+        assert!(b
+            .core
+            .state
+            .status_text
+            .iter()
+            .any(|t| t.text.contains("OFFBOARD")));
         // touchdown disarm refused in the air, land, then allowed
         assert!(b.core.touchdown_disarm(b.t).is_err());
         b.core.set_mode(b.t, "Land").unwrap();
@@ -117,14 +151,25 @@ mod tests {
         let mut t = 0.0;
         // connect
         for m in px4.step(t) {
-            let raw = serialize(MavHeader { system_id: 1, component_id: 1, sequence: 0 }, &m);
+            let raw = serialize(
+                MavHeader {
+                    system_id: 1,
+                    component_id: 1,
+                    sequence: 0,
+                },
+                &m,
+            );
             for f in Deframer::new().push(&raw) {
                 core.handle(t, &f);
             }
         }
         assert!(core.state.connected);
         core.arm(t);
-        let first: Vec<_> = core.tick(t).into_iter().filter(|m| matches!(m, MavMessage::COMMAND_LONG(_))).collect();
+        let first: Vec<_> = core
+            .tick(t)
+            .into_iter()
+            .filter(|m| matches!(m, MavMessage::COMMAND_LONG(_)))
+            .collect();
         assert_eq!(first.len(), 1);
         // no ack: resent twice with confirmation 1, 2, then given up
         let mut confs = vec![];
@@ -137,7 +182,12 @@ mod tests {
             }
         }
         assert_eq!(confs, vec![1, 2]);
-        assert!(core.state.events.lines.iter().any(|l| l.text.contains("no ack for 'arm'")));
+        assert!(core
+            .state
+            .events
+            .lines
+            .iter()
+            .any(|l| l.text.contains("no ack for 'arm'")));
         assert!(!core.state.connected, "no heartbeat for > 3 s");
         assert_eq!(core.pending_commands(), 0);
     }
@@ -146,7 +196,11 @@ mod tests {
     fn int_params_use_px4_bytewise_encoding() {
         let mut core = MavCore::new("x", vec![]);
         let raw = serialize(
-            MavHeader { system_id: 1, component_id: 1, sequence: 0 },
+            MavHeader {
+                system_id: 1,
+                component_id: 1,
+                sequence: 0,
+            },
             &MavMessage::PARAM_VALUE(PARAM_VALUE_DATA {
                 param_value: f32::from_bits(3),
                 param_count: 1,
@@ -161,7 +215,16 @@ mod tests {
         assert_eq!(core.state.param("COM_RC_IN_MODE"), Some(3.0));
         core.set_param(0.0, "COM_RC_IN_MODE", 1.0);
         let out = core.tick(0.0);
-        let ps = out.iter().find_map(|m| if let MavMessage::PARAM_SET(p) = m { Some(p.clone()) } else { None }).unwrap();
+        let ps = out
+            .iter()
+            .find_map(|m| {
+                if let MavMessage::PARAM_SET(p) = m {
+                    Some(p.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
         assert_eq!(ps.param_type, MavParamType::MAV_PARAM_TYPE_INT32);
         assert_eq!(ps.param_value.to_bits(), 1);
     }
@@ -195,12 +258,18 @@ mod tests {
         assert!(link.with_state(|s| s.connected));
         link.send(LinkCmd::ArmTakeoff(Some(1.0)));
         let t0 = Instant::now();
-        while link.with_state(|s| s.position_enu.map(|p| p[2]).unwrap_or(0.0)) < 0.9 && t0.elapsed() < Duration::from_secs(8) {
+        while link.with_state(|s| s.position_enu.map(|p| p[2]).unwrap_or(0.0)) < 0.9
+            && t0.elapsed() < Duration::from_secs(8)
+        {
             link.set_sticks(0.0, 0.0, 0.5, 0.0);
             std::thread::sleep(Duration::from_millis(50));
         }
         let s = link.snapshot();
-        assert!(s.armed && s.position_enu.unwrap()[2] > 0.9, "{:?}", s.position_enu);
+        assert!(
+            s.armed && s.position_enu.unwrap()[2] > 0.9,
+            "{:?}",
+            s.position_enu
+        );
         assert!(s.link.rate_hz > 10.0);
         assert!(s.inspector.contains_key("ATTITUDE"));
         drop(thread);

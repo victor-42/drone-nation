@@ -10,7 +10,10 @@ pub struct Sound {
 }
 
 const CANDIDATES: &[(&str, &str)] = &[
-    ("paplay", "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"),
+    (
+        "paplay",
+        "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga",
+    ),
     ("aplay", "/usr/share/sounds/alsa/Front_Center.wav"),
 ];
 
@@ -18,9 +21,19 @@ impl Sound {
     pub fn new(enabled: bool) -> Self {
         let player = CANDIDATES.iter().copied().find(|(bin, file)| {
             std::path::Path::new(file).exists()
-                && Command::new("sh").arg("-c").arg(format!("command -v {bin}")).stdout(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+                && Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("command -v {bin}"))
+                    .stdout(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
         });
-        Self { enabled, last: None, player }
+        Self {
+            enabled,
+            last: None,
+            player,
+        }
     }
 
     pub fn available(&self) -> bool {
@@ -34,7 +47,11 @@ impl Sound {
         }
         if let Some((bin, file)) = self.player {
             self.last = Some(Instant::now());
-            let _ = Command::new(bin).arg(file).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            let _ = Command::new(bin)
+                .arg(file)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
         }
     }
 }

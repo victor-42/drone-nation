@@ -46,7 +46,12 @@ pub fn fmt_utc(secs: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", sod / 3600, (sod / 60) % 60, sod % 60)
+    format!(
+        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
+        sod / 3600,
+        (sod / 60) % 60,
+        sod % 60
+    )
 }
 
 pub struct Recorder {
@@ -68,7 +73,9 @@ impl Recorder {
     }
 
     pub fn tlog_sink(&self) -> Result<Box<dyn FrameSink>> {
-        Ok(Box::new(TlogWriter::create(&self.dir.join("mavlink.tlog"))?))
+        Ok(Box::new(TlogWriter::create(
+            &self.dir.join("mavlink.tlog"),
+        )?))
     }
 
     pub fn ros_sink(&self) -> Result<RosJsonl> {
@@ -86,7 +93,12 @@ pub struct RosJsonl {
 
 impl RosJsonl {
     pub fn create(path: &Path) -> Result<Self> {
-        Ok(Self { w: BufWriter::new(File::create(path)?), last_map: BTreeMap::new(), lines: 0, last_flush: Instant::now() })
+        Ok(Self {
+            w: BufWriter::new(File::create(path)?),
+            last_map: BTreeMap::new(),
+            lines: 0,
+            last_flush: Instant::now(),
+        })
     }
 
     pub fn write(&mut self, t: f64, topic: &str, payload: &[u8]) {
@@ -99,7 +111,10 @@ impl RosJsonl {
             self.last_map.insert(topic.to_string(), t);
             json!({"t": t, "topic": topic, "cdr_b64": b64_encode(payload)})
         } else {
-            match decode_string(payload).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+            match decode_string(payload)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            {
                 Some(v) => json!({"t": t, "topic": topic, "json": v}),
                 None => json!({"t": t, "topic": topic, "cdr_b64": b64_encode(payload)}),
             }
@@ -171,8 +186,12 @@ impl Recording {
         if rj.exists() {
             for line in BufReader::new(File::open(&rj)?).lines() {
                 let Ok(line) = line else { continue };
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-                let (Some(t), Some(topic)) = (v["t"].as_f64(), v["topic"].as_str()) else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let (Some(t), Some(topic)) = (v["t"].as_f64(), v["topic"].as_str()) else {
+                    continue;
+                };
                 let payload = if let Some(b) = v["cdr_b64"].as_str() {
                     match b64_decode(b) {
                         Some(p) => p,
@@ -185,7 +204,11 @@ impl Recording {
             }
         }
         records.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        Ok(Self { dir: dir.into(), meta, records })
+        Ok(Self {
+            dir: dir.into(),
+            meta,
+            records,
+        })
     }
 
     pub fn duration(&self) -> f64 {
@@ -220,9 +243,16 @@ impl Player {
             pos_ms: Arc::new(AtomicU64::new(0)),
             duration: rec.duration(),
         };
-        let (speed, paused, stop, pos) = (p.speed.clone(), p.paused.clone(), p.stop.clone(), p.pos_ms.clone());
+        let (speed, paused, stop, pos) = (
+            p.speed.clone(),
+            p.paused.clone(),
+            p.stop.clone(),
+            p.pos_ms.clone(),
+        );
         std::thread::spawn(move || {
-            let Some(t_first) = rec.records.first().map(|r| r.0) else { return };
+            let Some(t_first) = rec.records.first().map(|r| r.0) else {
+                return;
+            };
             let mut rec_t = t_first;
             let mut last = Instant::now();
             for (t, r) in rec.records {
@@ -263,8 +293,16 @@ pub fn b64_encode(data: &[u8]) -> String {
         let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
         out.push(B64[(n >> 18) as usize & 63] as char);
         out.push(B64[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if c.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -337,11 +375,42 @@ mod tests {
                 system_status: MavState::MAV_STATE_STANDBY,
                 mavlink_version: 3,
             });
-            tl.frame(&serialize(MavHeader { system_id: 1, component_id: 1, sequence: 0 }, &hb), false);
-            tl.frame(&serialize(MavHeader { system_id: 255, component_id: 190, sequence: 0 }, &hb), true);
+            tl.frame(
+                &serialize(
+                    MavHeader {
+                        system_id: 1,
+                        component_id: 1,
+                        sequence: 0,
+                    },
+                    &hb,
+                ),
+                false,
+            );
+            tl.frame(
+                &serialize(
+                    MavHeader {
+                        system_id: 255,
+                        component_id: 190,
+                        sequence: 0,
+                    },
+                    &hb,
+                ),
+                true,
+            );
             let mut rj = rec.ros_sink().unwrap();
-            rj.message(topics::EXECUTIVE_STATUS, &encode_string(r#"{"iface":1,"mode":"standby","engaged":true}"#));
-            let g = Grid { frame_id: "dn_local".into(), stamp: 0.0, resolution: 0.4, width: 1, height: 1, origin: [0.0; 3], data: vec![100] };
+            rj.message(
+                topics::EXECUTIVE_STATUS,
+                &encode_string(r#"{"iface":1,"mode":"standby","engaged":true}"#),
+            );
+            let g = Grid {
+                frame_id: "dn_local".into(),
+                stamp: 0.0,
+                resolution: 0.4,
+                width: 1,
+                height: 1,
+                origin: [0.0; 3],
+                data: vec![100],
+            };
             rj.message(topics::MAP, &encode_occupancy_grid(&g));
             rj.message(topics::MAP, &encode_occupancy_grid(&g)); // rate limited
             assert_eq!(rj.lines, 2);
@@ -352,7 +421,12 @@ mod tests {
         let ros = Arc::new(Mutex::new(RosState::new(vec![])));
         let mav = Arc::new(Mutex::new(Vec::new()));
         let m2 = mav.clone();
-        let p = Player::start(r, move |b| m2.lock().unwrap().push(b.to_vec()), ros.clone(), || 1.0);
+        let p = Player::start(
+            r,
+            move |b| m2.lock().unwrap().push(b.to_vec()),
+            ros.clone(),
+            || 1.0,
+        );
         *p.speed.lock().unwrap() = 100.0;
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(mav.lock().unwrap().len(), 1);

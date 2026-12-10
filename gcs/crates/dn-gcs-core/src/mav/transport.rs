@@ -14,20 +14,30 @@ pub enum Endpoint {
     /// bind addr:port, reply to the last sender
     UdpIn(String),
     TcpOut(String),
-    Serial { device: String, baud: u32 },
+    Serial {
+        device: String,
+        baud: u32,
+    },
 }
 
 impl Endpoint {
     pub fn parse(s: &str) -> Result<Self> {
         let s = s.trim();
-        let (kind, rest) = s.split_once(':').ok_or_else(|| anyhow!("endpoint {s:?}: expected kind:address"))?;
+        let (kind, rest) = s
+            .split_once(':')
+            .ok_or_else(|| anyhow!("endpoint {s:?}: expected kind:address"))?;
         match kind {
             "udpout" | "udp" => Ok(Self::UdpOut(check_hostport(rest)?)),
             "udpin" => Ok(Self::UdpIn(check_hostport(rest)?)),
             "tcpout" | "tcp" => Ok(Self::TcpOut(check_hostport(rest)?)),
             "serial" => {
-                let (dev, baud) = rest.rsplit_once(':').ok_or_else(|| anyhow!("serial: expected serial:/dev/x:baud"))?;
-                Ok(Self::Serial { device: dev.into(), baud: baud.parse().map_err(|_| anyhow!("bad baud {baud:?}"))? })
+                let (dev, baud) = rest
+                    .rsplit_once(':')
+                    .ok_or_else(|| anyhow!("serial: expected serial:/dev/x:baud"))?;
+                Ok(Self::Serial {
+                    device: dev.into(),
+                    baud: baud.parse().map_err(|_| anyhow!("bad baud {baud:?}"))?,
+                })
             }
             _ => bail!("unknown endpoint kind {kind:?} (udpout, udpin, tcpout, serial)"),
         }
@@ -35,7 +45,9 @@ impl Endpoint {
 }
 
 fn check_hostport(s: &str) -> Result<String> {
-    let (h, p) = s.rsplit_once(':').ok_or_else(|| anyhow!("expected host:port in {s:?}"))?;
+    let (h, p) = s
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("expected host:port in {s:?}"))?;
     if h.is_empty() {
         bail!("empty host in {s:?}");
     }
@@ -84,15 +96,32 @@ pub struct Udp {
 
 impl Udp {
     pub fn out(addr: &str) -> Result<Self> {
-        let remote = addr.to_socket_addrs()?.next().ok_or_else(|| anyhow!("cannot resolve {addr}"))?;
-        let bind: SocketAddr = if remote.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
+        let remote = addr
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| anyhow!("cannot resolve {addr}"))?;
+        let bind: SocketAddr = if remote.is_ipv4() {
+            "0.0.0.0:0".parse()?
+        } else {
+            "[::]:0".parse()?
+        };
         let sock = UdpSocket::bind(bind)?;
-        Ok(Self { sock, remote: Some(remote), fixed: true, desc: format!("udpout:{addr}") })
+        Ok(Self {
+            sock,
+            remote: Some(remote),
+            fixed: true,
+            desc: format!("udpout:{addr}"),
+        })
     }
 
     pub fn bind_in(addr: &str) -> Result<Self> {
         let sock = UdpSocket::bind(addr)?;
-        Ok(Self { sock, remote: None, fixed: false, desc: format!("udpin:{addr}") })
+        Ok(Self {
+            sock,
+            remote: None,
+            fixed: false,
+            desc: format!("udpin:{addr}"),
+        })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -102,7 +131,8 @@ impl Udp {
 
 impl Transport for Udp {
     fn recv(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        self.sock.set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
+        self.sock
+            .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
         match self.sock.recv_from(buf) {
             Ok((n, from)) => {
                 if !self.fixed {
@@ -110,7 +140,14 @@ impl Transport for Udp {
                 }
                 Ok(n)
             }
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => Ok(0),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(0)
+            }
             // ICMP port unreachable (nobody listening yet on udpout) shows up as ConnectionRefused
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(0),
             Err(e) => Err(e),
@@ -146,11 +183,19 @@ pub struct Tcp {
 
 impl Tcp {
     pub fn new(addr: &str) -> Self {
-        Self { addr: addr.into(), stream: None, last_try: None }
+        Self {
+            addr: addr.into(),
+            stream: None,
+            last_try: None,
+        }
     }
 
     fn ensure(&mut self) {
-        if self.stream.is_some() || self.last_try.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+        if self.stream.is_some()
+            || self
+                .last_try
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        {
             return;
         }
         self.last_try = Some(Instant::now());
@@ -179,7 +224,14 @@ impl Transport for Tcp {
                 Ok(0)
             }
             Ok(n) => Ok(n),
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => Ok(0),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(0)
+            }
             Err(_) => {
                 self.stream = None;
                 Ok(0)
@@ -197,7 +249,15 @@ impl Transport for Tcp {
     }
 
     fn describe(&self) -> String {
-        format!("tcpout:{}{}", self.addr, if self.stream.is_some() { "" } else { " (connecting)" })
+        format!(
+            "tcpout:{}{}",
+            self.addr,
+            if self.stream.is_some() {
+                ""
+            } else {
+                " (connecting)"
+            }
+        )
     }
 }
 
@@ -210,8 +270,13 @@ pub struct Serial {
 #[cfg(feature = "serial")]
 impl Serial {
     pub fn open(device: &str, baud: u32) -> Result<Self> {
-        let port = serialport::new(device, baud).timeout(Duration::from_millis(10)).open()?;
-        Ok(Self { port, desc: format!("serial:{device}:{baud}") })
+        let port = serialport::new(device, baud)
+            .timeout(Duration::from_millis(10))
+            .open()?;
+        Ok(Self {
+            port,
+            desc: format!("serial:{device}:{baud}"),
+        })
     }
 }
 
@@ -221,7 +286,14 @@ impl Transport for Serial {
         let _ = self.port.set_timeout(timeout.max(Duration::from_millis(1)));
         match self.port.read(buf) {
             Ok(n) => Ok(n),
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => Ok(0),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(0)
+            }
             Err(e) => Err(e),
         }
     }
@@ -247,7 +319,10 @@ pub mod mem {
     pub fn pair() -> (MemTransport, MemTransport) {
         let (a_tx, a_rx) = unbounded();
         let (b_tx, b_rx) = unbounded();
-        (MemTransport { rx: a_rx, tx: b_tx }, MemTransport { rx: b_rx, tx: a_tx })
+        (
+            MemTransport { rx: a_rx, tx: b_tx },
+            MemTransport { rx: b_rx, tx: a_tx },
+        )
     }
 
     impl Transport for MemTransport {
@@ -277,15 +352,27 @@ mod tests {
 
     #[test]
     fn parse_endpoints() {
-        assert_eq!(Endpoint::parse("udpout:127.0.0.1:18570").unwrap(), Endpoint::UdpOut("127.0.0.1:18570".into()));
-        assert_eq!(Endpoint::parse("udpin:0.0.0.0:14550").unwrap(), Endpoint::UdpIn("0.0.0.0:14550".into()));
+        assert_eq!(
+            Endpoint::parse("udpout:127.0.0.1:18570").unwrap(),
+            Endpoint::UdpOut("127.0.0.1:18570".into())
+        );
+        assert_eq!(
+            Endpoint::parse("udpin:0.0.0.0:14550").unwrap(),
+            Endpoint::UdpIn("0.0.0.0:14550".into())
+        );
         assert_eq!(
             Endpoint::parse("serial:/dev/ttyUSB0:57600").unwrap(),
-            Endpoint::Serial { device: "/dev/ttyUSB0".into(), baud: 57600 }
+            Endpoint::Serial {
+                device: "/dev/ttyUSB0".into(),
+                baud: 57600
+            }
         );
         assert!(Endpoint::parse("udpout:nohost").is_err());
         assert!(Endpoint::parse("bluetooth:x:1").is_err());
-        assert_eq!(Endpoint::parse("tcpout:10.0.0.1:5760").unwrap().to_string(), "tcpout:10.0.0.1:5760");
+        assert_eq!(
+            Endpoint::parse("tcpout:10.0.0.1:5760").unwrap().to_string(),
+            "tcpout:10.0.0.1:5760"
+        );
     }
 
     #[test]

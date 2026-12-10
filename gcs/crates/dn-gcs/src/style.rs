@@ -47,7 +47,9 @@ pub fn pill(ui: &mut Ui, text: impl Into<String>, color: Color32) -> egui::Respo
         .stroke(egui::Stroke::new(1.0, color))
         .corner_radius(4.0)
         .inner_margin(egui::Margin::symmetric(6, 2))
-        .show(ui, |ui| ui.label(RichText::new(text.into()).color(color).strong()))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text.into()).color(color).strong())
+        })
         .response
 }
 
@@ -65,7 +67,11 @@ pub fn fmt_opt(v: Option<f64>, d: usize) -> String {
 
 pub fn fmt_vec(v: &Option<Vec<f64>>, d: usize) -> String {
     match v {
-        Some(x) => x.iter().map(|a| format!("{a:.d$}")).collect::<Vec<_>>().join(", "),
+        Some(x) => x
+            .iter()
+            .map(|a| format!("{a:.d$}"))
+            .collect::<Vec<_>>()
+            .join(", "),
         None => "--".into(),
     }
 }

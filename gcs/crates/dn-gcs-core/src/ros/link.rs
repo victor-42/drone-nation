@@ -70,12 +70,16 @@ impl RosLink {
 
     fn open(&self, endpoints: &[String]) -> Result<Inner> {
         let mut cfg = zenoh::Config::default();
-        let e = |r: Result<(), Box<dyn std::error::Error + Send + Sync>>| r.map_err(|x| anyhow!("zenoh config: {x}"));
+        let e = |r: Result<(), Box<dyn std::error::Error + Send + Sync>>| {
+            r.map_err(|x| anyhow!("zenoh config: {x}"))
+        };
         e(cfg.insert_json5("mode", r#""peer""#))?;
         e(cfg.insert_json5("connect/endpoints", &serde_json::to_string(endpoints)?))?;
         e(cfg.insert_json5("listen/endpoints", "[]"))?;
         e(cfg.insert_json5("scouting/multicast/enabled", "false"))?;
-        let session = zenoh::open(cfg).wait().map_err(|x| anyhow!("zenoh open: {x}"))?;
+        let session = zenoh::open(cfg)
+            .wait()
+            .map_err(|x| anyhow!("zenoh open: {x}"))?;
         let mut subs = Vec::new();
         for topic in SUBSCRIBED {
             let key = zenoh_key(&self.prefix, topic);
@@ -99,7 +103,10 @@ impl RosLink {
                 .map_err(|x| anyhow!("subscribe {key}: {x}"))?;
             subs.push(sub);
         }
-        Ok(Inner { session, _subs: subs })
+        Ok(Inner {
+            session,
+            _subs: subs,
+        })
     }
 
     fn run(&self, endpoints: Vec<String>) {
@@ -113,7 +120,10 @@ impl RosLink {
                     let mut s = self.state.lock().unwrap();
                     s.session_open = true;
                     s.session_error = None;
-                    s.log.push(Level::Info, format!("Zenoh session open, connecting to {endpoints:?}"));
+                    s.log.push(
+                        Level::Info,
+                        format!("Zenoh session open, connecting to {endpoints:?}"),
+                    );
                     break;
                 }
                 Err(e) => {
@@ -135,8 +145,14 @@ impl RosLink {
 
     fn put_raw(&self, topic: &str, json: &str) -> bool {
         let guard = self.inner.lock().unwrap();
-        let Some(inner) = guard.as_ref() else { return false };
-        inner.session.put(zenoh_key(&self.prefix, topic), encode_string(json)).wait().is_ok()
+        let Some(inner) = guard.as_ref() else {
+            return false;
+        };
+        inner
+            .session
+            .put(zenoh_key(&self.prefix, topic), encode_string(json))
+            .wait()
+            .is_ok()
     }
 
     /// Publish a command (JSON, see [`super::interface::cmd`]) on /dn/autonomy/command.
@@ -146,7 +162,8 @@ impl RosLink {
         if ok {
             s.log.push(Level::Info, format!("-> {json}"));
         } else {
-            s.log.push(Level::Error, format!("not sent (no Zenoh session): {json}"));
+            s.log
+                .push(Level::Error, format!("not sent (no Zenoh session): {json}"));
         }
         ok
     }

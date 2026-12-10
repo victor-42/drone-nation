@@ -77,12 +77,19 @@ impl FakePx4 {
     fn ack(&mut self, cmd: MavCmd, ok: bool) {
         self.out.push(MavMessage::COMMAND_ACK(COMMAND_ACK_DATA {
             command: cmd,
-            result: if ok { MavResult::MAV_RESULT_ACCEPTED } else { MavResult::MAV_RESULT_TEMPORARILY_REJECTED },
+            result: if ok {
+                MavResult::MAV_RESULT_ACCEPTED
+            } else {
+                MavResult::MAV_RESULT_TEMPORARILY_REJECTED
+            },
         }));
     }
 
     pub fn text(&mut self, sev: MavSeverity, t: &str) {
-        self.out.push(MavMessage::STATUSTEXT(STATUSTEXT_DATA { severity: sev, text: CharArray::from(t) }));
+        self.out.push(MavMessage::STATUSTEXT(STATUSTEXT_DATA {
+            severity: sev,
+            text: CharArray::from(t),
+        }));
     }
 
     fn param_value(&self, name: &str, index: u16) -> MavMessage {
@@ -116,7 +123,10 @@ impl FakePx4 {
                         let ok = self.landed || force;
                         if ok {
                             self.armed = false;
-                            self.text(MavSeverity::MAV_SEVERITY_INFO, "Disarmed by external command");
+                            self.text(
+                                MavSeverity::MAV_SEVERITY_INFO,
+                                "Disarmed by external command",
+                            );
                         }
                         self.ack(c.command, ok);
                     }
@@ -131,7 +141,10 @@ impl FakePx4 {
                             self.start_takeoff(f32::NAN);
                         }
                     } else {
-                        self.text(MavSeverity::MAV_SEVERITY_CRITICAL, "Switching to OFFBOARD is currently not available");
+                        self.text(
+                            MavSeverity::MAV_SEVERITY_CRITICAL,
+                            "Switching to OFFBOARD is currently not available",
+                        );
                     }
                     self.ack(c.command, ok);
                 }
@@ -141,7 +154,10 @@ impl FakePx4 {
                         self.custom_mode = px4::encode(px4::MAIN_AUTO, 2);
                         self.start_takeoff(c.param7);
                     } else {
-                        self.text(MavSeverity::MAV_SEVERITY_CRITICAL, "Takeoff denied! Please disarm and retry");
+                        self.text(
+                            MavSeverity::MAV_SEVERITY_CRITICAL,
+                            "Takeoff denied! Please disarm and retry",
+                        );
                     }
                     self.ack(c.command, ok);
                 }
@@ -152,7 +168,9 @@ impl FakePx4 {
                 self.manual_count += 1;
             }
             MavMessage::PARAM_SET(p) => {
-                let name = String::from_utf8_lossy(&p.param_id[..]).trim_end_matches('\0').to_string();
+                let name = String::from_utf8_lossy(&p.param_id[..])
+                    .trim_end_matches('\0')
+                    .to_string();
                 self.params.insert(name.clone(), p.param_value);
                 let idx = self.params.keys().position(|k| *k == name).unwrap_or(0) as u16;
                 let m = self.param_value(&name, idx);
@@ -166,9 +184,15 @@ impl FakePx4 {
                 }
             }
             MavMessage::PARAM_REQUEST_READ(p) => {
-                let name = String::from_utf8_lossy(&p.param_id[..]).trim_end_matches('\0').to_string();
+                let name = String::from_utf8_lossy(&p.param_id[..])
+                    .trim_end_matches('\0')
+                    .to_string();
                 let names: Vec<String> = self.params.keys().cloned().collect();
-                let n = if p.param_index >= 0 { names.get(p.param_index as usize).cloned() } else { Some(name) };
+                let n = if p.param_index >= 0 {
+                    names.get(p.param_index as usize).cloned()
+                } else {
+                    Some(name)
+                };
                 if let Some(n) = n {
                     let idx = names.iter().position(|k| *k == n).unwrap_or(0) as u16;
                     let m = self.param_value(&n, idx);
@@ -176,7 +200,10 @@ impl FakePx4 {
                 }
             }
             MavMessage::TIMESYNC(t) if t.tc1 == 0 => {
-                self.out.push(MavMessage::TIMESYNC(TIMESYNC_DATA { tc1: (now * 1e9) as i64 + 1, ts1: t.ts1 }));
+                self.out.push(MavMessage::TIMESYNC(TIMESYNC_DATA {
+                    tc1: (now * 1e9) as i64 + 1,
+                    ts1: t.ts1,
+                }));
             }
             _ => {}
         }
@@ -194,7 +221,11 @@ impl FakePx4 {
 
     /// Advance the kinematics and return telemetry to send.
     pub fn step(&mut self, now: f64) -> Vec<MavMessage> {
-        let dt = self.last_t.map(|t| (now - t) as f32).unwrap_or(0.0).clamp(0.0, 0.2);
+        let dt = self
+            .last_t
+            .map(|t| (now - t) as f32)
+            .unwrap_or(0.0)
+            .clamp(0.0, 0.2);
         self.last_t = Some(now);
         let (main, sub) = px4::decode(self.custom_mode);
         let alt = -self.pos_ned[2];
@@ -218,7 +249,12 @@ impl FakePx4 {
                 if let Some((t, [x, y, z, r])) = self.manual {
                     if now - t < 0.5 {
                         let (fx, fy) = (x as f32 / 1000.0, y as f32 / 1000.0);
-                        let vmax = self.params.get("MPC_VEL_MANUAL").copied().unwrap_or(10.0).min(3.0);
+                        let vmax = self
+                            .params
+                            .get("MPC_VEL_MANUAL")
+                            .copied()
+                            .unwrap_or(10.0)
+                            .min(3.0);
                         let (c, s) = (self.yaw.cos(), self.yaw.sin());
                         v[0] = vmax * (fx * c - fy * s);
                         v[1] = vmax * (fx * s + fy * c);
@@ -254,10 +290,15 @@ impl FakePx4 {
                 mavtype: MavType::MAV_TYPE_QUADROTOR,
                 autopilot: MavAutopilot::MAV_AUTOPILOT_PX4,
                 base_mode: base,
-                system_status: if self.armed { MavState::MAV_STATE_ACTIVE } else { MavState::MAV_STATE_STANDBY },
+                system_status: if self.armed {
+                    MavState::MAV_STATE_ACTIVE
+                } else {
+                    MavState::MAV_STATE_STANDBY
+                },
                 mavlink_version: 3,
             }));
-            let healthy = MavSysStatusSensor::from_bits_truncate(0x1000_0000 | 0x20_0000 | 0x2F | 0x1_0000);
+            let healthy =
+                MavSysStatusSensor::from_bits_truncate(0x1000_0000 | 0x20_0000 | 0x2F | 0x1_0000);
             self.out.push(MavMessage::SYS_STATUS(SYS_STATUS_DATA {
                 onboard_control_sensors_present: healthy,
                 onboard_control_sensors_enabled: healthy,
@@ -267,18 +308,20 @@ impl FakePx4 {
                 battery_remaining: 87,
                 ..Default::default()
             }));
-            self.out.push(MavMessage::EXTENDED_SYS_STATE(EXTENDED_SYS_STATE_DATA {
-                vtol_state: MavVtolState::MAV_VTOL_STATE_UNDEFINED,
-                landed_state: if self.landed {
-                    MavLandedState::MAV_LANDED_STATE_ON_GROUND
-                } else {
-                    MavLandedState::MAV_LANDED_STATE_IN_AIR
-                },
-            }));
-            self.out.push(MavMessage::ESTIMATOR_STATUS(ESTIMATOR_STATUS_DATA {
-                flags: EstimatorStatusFlags::from_bits_truncate(1 | 2 | 4 | 8 | 16 | 32),
-                ..Default::default()
-            }));
+            self.out
+                .push(MavMessage::EXTENDED_SYS_STATE(EXTENDED_SYS_STATE_DATA {
+                    vtol_state: MavVtolState::MAV_VTOL_STATE_UNDEFINED,
+                    landed_state: if self.landed {
+                        MavLandedState::MAV_LANDED_STATE_ON_GROUND
+                    } else {
+                        MavLandedState::MAV_LANDED_STATE_IN_AIR
+                    },
+                }));
+            self.out
+                .push(MavMessage::ESTIMATOR_STATUS(ESTIMATOR_STATUS_DATA {
+                    flags: EstimatorStatusFlags::from_bits_truncate(1 | 2 | 4 | 8 | 16 | 32),
+                    ..Default::default()
+                }));
             self.out.push(MavMessage::GPS_RAW_INT(GPS_RAW_INT_DATA {
                 fix_type: GpsFixType::GPS_FIX_TYPE_3D_FIX,
                 satellites_visible: 12,
@@ -288,23 +331,28 @@ impl FakePx4 {
         }
         if now - self.last_tel >= 0.05 {
             self.last_tel = now;
-            self.out.push(MavMessage::ATTITUDE(ATTITUDE_DATA { yaw: self.yaw, ..Default::default() }));
-            self.out.push(MavMessage::LOCAL_POSITION_NED(LOCAL_POSITION_NED_DATA {
-                x: self.pos_ned[0],
-                y: self.pos_ned[1],
-                z: self.pos_ned[2],
-                vx: self.vel_ned[0],
-                vy: self.vel_ned[1],
-                vz: self.vel_ned[2],
+            self.out.push(MavMessage::ATTITUDE(ATTITUDE_DATA {
+                yaw: self.yaw,
                 ..Default::default()
             }));
-            self.out.push(MavMessage::GLOBAL_POSITION_INT(GLOBAL_POSITION_INT_DATA {
-                lat: 473_977_420,
-                lon: 85_455_940,
-                alt: ((self.home_amsl - self.pos_ned[2]) * 1000.0) as i32,
-                relative_alt: (-self.pos_ned[2] * 1000.0) as i32,
-                ..Default::default()
-            }));
+            self.out
+                .push(MavMessage::LOCAL_POSITION_NED(LOCAL_POSITION_NED_DATA {
+                    x: self.pos_ned[0],
+                    y: self.pos_ned[1],
+                    z: self.pos_ned[2],
+                    vx: self.vel_ned[0],
+                    vy: self.vel_ned[1],
+                    vz: self.vel_ned[2],
+                    ..Default::default()
+                }));
+            self.out
+                .push(MavMessage::GLOBAL_POSITION_INT(GLOBAL_POSITION_INT_DATA {
+                    lat: 473_977_420,
+                    lon: 85_455_940,
+                    alt: ((self.home_amsl - self.pos_ned[2]) * 1000.0) as i32,
+                    relative_alt: (-self.pos_ned[2] * 1000.0) as i32,
+                    ..Default::default()
+                }));
         }
         std::mem::take(&mut self.out)
     }
@@ -324,7 +372,14 @@ impl FakePx4 {
                 }
             }
             for m in self.step(now) {
-                let raw = serialize(MavHeader { system_id: self.system_id, component_id: 1, sequence: seq }, &m);
+                let raw = serialize(
+                    MavHeader {
+                        system_id: self.system_id,
+                        component_id: 1,
+                        sequence: seq,
+                    },
+                    &m,
+                );
                 seq = seq.wrapping_add(1);
                 let _ = tr.send(&raw);
             }

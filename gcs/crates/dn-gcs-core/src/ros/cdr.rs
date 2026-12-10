@@ -23,7 +23,11 @@ impl<'a> CdrReader<'a> {
             (0x00, 0x00) | (0x00, 0x02) => false,
             other => bail!("unsupported CDR encapsulation {other:?}"),
         };
-        Ok(Self { data: &payload[4..], pos: 0, le })
+        Ok(Self {
+            data: &payload[4..],
+            pos: 0,
+            le,
+        })
     }
 
     fn align(&mut self, n: usize) {
@@ -35,7 +39,11 @@ impl<'a> CdrReader<'a> {
 
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if self.pos + n > self.data.len() {
-            bail!("CDR: unexpected end (need {n} at {} of {})", self.pos, self.data.len());
+            bail!(
+                "CDR: unexpected end (need {n} at {} of {})",
+                self.pos,
+                self.data.len()
+            );
         }
         let s = &self.data[self.pos..self.pos + n];
         self.pos += n;
@@ -45,7 +53,11 @@ impl<'a> CdrReader<'a> {
     pub fn u32(&mut self) -> Result<u32> {
         self.align(4);
         let b: [u8; 4] = self.take(4)?.try_into().unwrap();
-        Ok(if self.le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+        Ok(if self.le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
     }
 
     pub fn i32(&mut self) -> Result<i32> {
@@ -59,7 +71,11 @@ impl<'a> CdrReader<'a> {
     pub fn f64(&mut self) -> Result<f64> {
         self.align(8);
         let b: [u8; 8] = self.take(8)?.try_into().unwrap();
-        Ok(f64::from_bits(if self.le { u64::from_le_bytes(b) } else { u64::from_be_bytes(b) }))
+        Ok(f64::from_bits(if self.le {
+            u64::from_le_bytes(b)
+        } else {
+            u64::from_be_bytes(b)
+        }))
     }
 
     pub fn string(&mut self) -> Result<String> {
@@ -82,7 +98,9 @@ pub struct CdrWriter {
 
 impl CdrWriter {
     pub fn new() -> Self {
-        Self { buf: ENCAP_CDR_LE.to_vec() }
+        Self {
+            buf: ENCAP_CDR_LE.to_vec(),
+        }
     }
     fn align(&mut self, n: usize) {
         while (self.buf.len() - 4) % n != 0 {
@@ -169,7 +187,12 @@ pub fn decode_occupancy_grid(payload: &[u8]) -> Result<Grid> {
     let (qx, qy, qz, qw) = (r.f64()?, r.f64()?, r.f64()?, r.f64()?);
     let data = r.bytes_seq()?.iter().map(|b| *b as i8).collect::<Vec<_>>();
     if data.len() != (width as usize) * (height as usize) {
-        bail!("OccupancyGrid: {} cells for {}x{}", data.len(), width, height);
+        bail!(
+            "OccupancyGrid: {} cells for {}x{}",
+            data.len(),
+            width,
+            height
+        );
     }
     let yaw = (2.0 * (qw * qz + qx * qy)).atan2(1.0 - 2.0 * (qy * qy + qz * qz));
     Ok(Grid {

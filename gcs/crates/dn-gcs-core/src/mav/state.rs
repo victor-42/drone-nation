@@ -208,7 +208,9 @@ impl VehicleState {
 
     /// Resting on the ground: PX4 reports ON_GROUND, or within 0.15 m of home height; and |v| < 0.2 m/s.
     pub fn resting(&self) -> bool {
-        let (Some(h), Some(v)) = (self.height(), self.velocity_enu) else { return false };
+        let (Some(h), Some(v)) = (self.height(), self.velocity_enu) else {
+            return false;
+        };
         let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         speed < 0.2 && (self.landed_state == "ON_GROUND" || h < 0.15)
     }

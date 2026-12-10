@@ -48,7 +48,15 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let a = Args::parse();
     let (cfg, cfg_src) = Config::load(a.config.as_deref())?;
-    let none_or = |s: &Option<String>| s.as_ref().map(|v| if v == "none" { String::new() } else { v.clone() });
+    let none_or = |s: &Option<String>| {
+        s.as_ref().map(|v| {
+            if v == "none" {
+                String::new()
+            } else {
+                v.clone()
+            }
+        })
+    };
     let opts = SessionOptions {
         record: if a.no_record { Some(false) } else { None },
         replay: a.replay.clone(),
@@ -64,7 +72,9 @@ fn main() -> Result<()> {
         .unwrap_or((1680.0, 1020.0));
     let title = format!("DroneNation GCS · {}", session.profile_name);
     let native = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([w, h]).with_title(title.clone()),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([w, h])
+            .with_title(title.clone()),
         ..Default::default()
     };
     eframe::run_native(

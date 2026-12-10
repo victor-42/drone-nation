@@ -39,8 +39,16 @@ impl SimState {
         let s = self.state.as_ref()?;
         let p = s["gt"]["p"].as_array()?;
         let sp = s["session"]["spawn"].as_array();
-        let o = |i: usize| sp.and_then(|a| a.get(i)).and_then(|x| x.as_f64()).unwrap_or(0.0);
-        Some([p.first()?.as_f64()? - o(0), p.get(1)?.as_f64()? - o(1), p.get(2)?.as_f64()? - o(2)])
+        let o = |i: usize| {
+            sp.and_then(|a| a.get(i))
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0)
+        };
+        Some([
+            p.first()?.as_f64()? - o(0),
+            p.get(1)?.as_f64()? - o(1),
+            p.get(2)?.as_f64()? - o(2),
+        ])
     }
 }
 
@@ -64,7 +72,10 @@ impl SimCtl {
             .build();
         Self {
             base: base.trim_end_matches('/').to_string(),
-            state: Arc::new(Mutex::new(SimState { log: Log::new(100), ..Default::default() })),
+            state: Arc::new(Mutex::new(SimState {
+                log: Log::new(100),
+                ..Default::default()
+            })),
             agent,
             stop: Arc::new(AtomicBool::new(false)),
         }
@@ -74,7 +85,10 @@ impl SimCtl {
     pub fn start(base: &str) -> Self {
         let s = Self::new(base);
         let c = s.clone();
-        std::thread::Builder::new().name("simctl".into()).spawn(move || c.poll_loop()).expect("spawn simctl");
+        std::thread::Builder::new()
+            .name("simctl".into())
+            .spawn(move || c.poll_loop())
+            .expect("spawn simctl");
         s
     }
 
@@ -121,7 +135,10 @@ impl SimCtl {
                     let ver = i["version"].as_u64().unwrap_or(0);
                     let mut s = self.state.lock().unwrap();
                     if i["api"] == "dn.simctl" && ver == API_VERSION {
-                        s.log.push(Level::Ok, format!("sim control API v{ver} at {}", self.base));
+                        s.log.push(
+                            Level::Ok,
+                            format!("sim control API v{ver} at {}", self.base),
+                        );
                         s.info = Some(i);
                     } else {
                         s.error = Some(format!("unsupported sim control API: {i}"));
@@ -153,7 +170,8 @@ impl SimCtl {
                         let fp = FloorPlan::from_scene_json(&sc);
                         let mut s = self.state.lock().unwrap();
                         if let Some(fp) = &fp {
-                            s.log.push(Level::Info, format!("scene loaded: {}", fp.name));
+                            s.log
+                                .push(Level::Info, format!("scene loaded: {}", fp.name));
                         }
                         s.scene = fp;
                         s.scene_key = key;
@@ -163,7 +181,8 @@ impl SimCtl {
             Err(e) => {
                 let mut s = self.state.lock().unwrap();
                 if s.available {
-                    s.log.push(Level::Warn, format!("sim control unreachable: {e}"));
+                    s.log
+                        .push(Level::Warn, format!("sim control unreachable: {e}"));
                 }
                 s.available = false;
                 s.error = Some(e);
@@ -173,7 +192,11 @@ impl SimCtl {
     }
 
     /// Run an action in the background and log its result.
-    fn spawn_action(&self, what: String, f: impl FnOnce(&SimCtl) -> Result<Value, String> + Send + 'static) {
+    fn spawn_action(
+        &self,
+        what: String,
+        f: impl FnOnce(&SimCtl) -> Result<Value, String> + Send + 'static,
+    ) {
         let c = self.clone();
         self.state.lock().unwrap().busy = true;
         std::thread::spawn(move || {
@@ -192,7 +215,9 @@ impl SimCtl {
 
     pub fn change_scene(&self, seed: Option<i64>, split: Option<String>) {
         let body = json!({"seed": seed, "split": split});
-        self.spawn_action(format!("scene change {body}"), move |c| c.post("scene", body));
+        self.spawn_action(format!("scene change {body}"), move |c| {
+            c.post("scene", body)
+        });
     }
 
     pub fn camera(&self, mode: &str) {
@@ -202,7 +227,9 @@ impl SimCtl {
 
     pub fn restart_proc(&self, name: &str) {
         let n = name.to_string();
-        self.spawn_action(format!("restart {name}"), move |c| c.post(&format!("procs/{n}/restart"), json!({})));
+        self.spawn_action(format!("restart {name}"), move |c| {
+            c.post(&format!("procs/{n}/restart"), json!({}))
+        });
     }
 
     pub fn shutdown(&self) {
@@ -295,7 +322,8 @@ mod tests {
 
     #[test]
     fn polls_state_and_scene_and_actions() {
-        let base = serve(|m, p| match (m, p) {
+        let base = serve(|m, p| {
+            match (m, p) {
             ("GET", "/simctl/v1/info") => (200, r#"{"api":"dn.simctl","version":1}"#.into()),
             ("GET", "/simctl/v1/state") => (
                 200,
@@ -304,6 +332,7 @@ mod tests {
             ("GET", "/simctl/v1/scene") => (200, r#"{"seed":3,"split":"train","extent":[0,0,5,5],"walls":[],"furniture":[],"objects":[],"session":{"spawn":[1.0,2.0,0.0]}}"#.into()),
             ("POST", "/simctl/v1/scene") => (200, r#"{"ok":true,"seed":7,"split":"val"}"#.into()),
             _ => (404, r#"{"detail":"nope"}"#.into()),
+        }
         });
         let c = SimCtl::new(&base);
         c.poll_once();
@@ -316,7 +345,14 @@ mod tests {
         }
         c.change_scene(Some(7), None);
         std::thread::sleep(Duration::from_millis(300));
-        assert!(c.state.lock().unwrap().log.lines.iter().any(|l| l.text.contains("\"seed\":7")));
+        assert!(c
+            .state
+            .lock()
+            .unwrap()
+            .log
+            .lines
+            .iter()
+            .any(|l| l.text.contains("\"seed\":7")));
         assert!(c.post("nothing", json!({})).unwrap_err().contains("404"));
         // unreachable endpoint -> not available
         let d = SimCtl::new("http://127.0.0.1:9");
