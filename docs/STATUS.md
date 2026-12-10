@@ -215,6 +215,33 @@ Detection stays the emulated noisy-GT detector, latency 0.3 s (assumed remote in
 - Tools: `eval_local_nav --vfh_variants`, per-episode `door` / `width_m` / `narrow` tags + subset reports,
   `tools/compare_baselines.py`, `tools/analyze_hw_sensors_eval.py`.
 
+## Sim v2: true 3D world (ADR 0013/0014, branch `sim-v2`, 2026-12-10)
+
+Base: `hw-sensors` + `main` (AOS 7 vehicle). Result files: `docs/results/sim_v2/`.
+
+- **World**: 5 cm voxel columns (`dn_core/voxel_world.py`, numpy + torch); local-nav `world: voxel` casts the rig
+  rays and tests the drone cylinder against voxels (fly under tables, thin legs, shelf gaps, lamps, door leaves
+  and lintels). Legacy `world: 2p5d` path unchanged (old tests / checkpoints).
+- **Scenes v2** (`dn_sim/scenes/flat_v2.py`, generated only): corridor flats with 6-12 rooms (living, kitchen,
+  bedroom, kids room, office, bath), 80-200 m^2, doors 0.8-1.0 m open / half-open / closed (sealed rooms),
+  3D furniture parts, bears per the search-v2 prior contract (+ under furniture / in shelves), cushions and
+  plush toys as look-alikes; clutter / door / lamp / area knobs for curricula.
+- **Scene gate** (`tools/scene_gate.py --generator flat_v2 --n 1000`, 3D line of sight, radius 0.24 m):
+  **1000/1000 solvable**, 817 on the first draw; rejected draws: 162 bear never visible, 49 never
+  confirmable, 12 unreachable room. Renders of seeds 3, 7, 11 (top-down + 3D) looked at.
+- **Sensor realism v2**: ToF dropouts on dark surfaces, specular dropouts + ghost returns, corner multipath,
+  VIO drift on everything the actor sees; 80 x 60 rendered detector frames -> `visible_fraction`,
+  `VisibilityDetectionModel` (search-v2 DetectionModel), look-alike false positives, frame dropouts, 0.3 s
+  latency. All rates are assumptions (ADR 0013 §5). LocalNavSchema v3 (v1/v2 checkpoints refused).
+- **Throughput** (RTX 3090, 4096 envs, median of 3, GPU shared with other agents): before px4_like 32.8k /
+  reduced 22.9k; sim-v2 px4_like **21.6k** / reduced **27.1k** env-steps/s, 1.39 GB VRAM. Gate >= 10k: passed.
+- **Avoidance on v2** (ADR 0014; 32 test flats, AOS 7 PX4-like, realism + drift, 256 paired episodes):
+  VFH+ static **0.855** [0.809, 0.895], with people 0.758 [0.699, 0.809] at ~1.0 m/s; straight+shield 0.727 /
+  0.633; VFH - straight +0.129 [0.082, 0.180] / +0.125 [0.078, 0.176]. Door routes (109/256): VFH+ 0.688 /
+  0.642. Phase-3 and AOS 7 smoke checkpoints are refused (schema). **No v2 policy yet**: the from-scratch run
+  was paused by the manager agent; fine-tune from phase3-aos7 prepared (`configs/train/local_nav_v2_ft.yaml`).
+  Phase-3 gate on v2: not evaluated for a policy; VFH+ is below all targets.
+
 ## Demo stack
 
 `tools/demo.sh` on the workstation: Isaac Sim GUI + Pegasus X500 + PX4 SITL + XRCE-DDS agent + ROS 2
@@ -236,7 +263,8 @@ list and known issues: [DEMO.md](DEMO.md), [ADR 0007](adr/0007-demo-stack.md).
 
 - Local-nav training on CPU is slow (~500–900 env-steps/s); real training belongs on the GPU (Isaac).
   The CPU env proves the pipeline, not policy quality.
-- 2.5D world: no overhangs, bears never occlude, doors floor-to-ceiling (ADR 0002).
+- 2.5D world: no overhangs, bears never occlude, doors floor-to-ceiling (ADR 0002) - lifted on `sim-v2` for local
+  nav and the detector (ADR 0013); the abstract search env, Tier 2 / USD export and demo still use 2.5D.
 - Fixed cruise height; bears only on supports ≤ 1.4 m (ADR 0003).
 - Drag / angular-drag / yaw normalisation of the PX4-like model are placeholders until the sysID gate.
 - Resume restores optimiser, LR, all RNGs, stage and iteration, but episodes in flight restart (not
