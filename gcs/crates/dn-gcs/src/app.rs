@@ -81,6 +81,7 @@ pub struct UiState {
     pub log_name: String,
     pub run_metrics: BTreeSet<String>,
     pub run_key: String,
+    pub run_task_filter: String,
     pub confirm: Option<(String, Action)>,
     pub sound_enabled: bool,
 }
@@ -135,6 +136,7 @@ impl GcsApp {
                 log_name: "sim".into(),
                 run_metrics: BTreeSet::new(),
                 run_key: String::new(),
+                run_task_filter: String::new(),
                 confirm: None,
                 sound_enabled,
             },
@@ -336,24 +338,36 @@ impl GcsApp {
             .exact_height(44.0)
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    style::icon_sized(ui, style::Icon::Drone, style::PILOT, 20.0);
                     ui.label(RichText::new("DroneNation").size(18.0).strong());
                     ui.label(RichText::new(&self.s.profile_name).color(style::MUTED));
                     ui.separator();
                     // who is in control (prominent)
                     let c = who_color(sn.auth.who);
+                    let who_icon = match sn.auth.who {
+                        Who::NoLink => style::Icon::Cross,
+                        Who::Disarmed => style::Icon::Square,
+                        Who::Pilot => style::Icon::Joystick,
+                        Who::Px4Auto => style::Icon::Shield,
+                        Who::Autonomy => style::Icon::Brain,
+                    };
                     egui::Frame::new()
                         .fill(c.gamma_multiply(0.35))
                         .stroke(egui::Stroke::new(2.0, c))
                         .corner_radius(6.0)
                         .inner_margin(egui::Margin::symmetric(12, 4))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("IN CONTROL: {}", sn.auth.label))
-                                    .size(17.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .on_hover_text(&sn.auth.detail);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                style::icon_sized(ui, who_icon, Color32::WHITE, 18.0);
+                                ui.label(
+                                    RichText::new(format!("IN CONTROL: {}", sn.auth.label))
+                                        .size(17.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .on_hover_text(&sn.auth.detail);
+                            });
                         });
                     ui.separator();
                     let v = &sn.v;
@@ -459,7 +473,7 @@ impl GcsApp {
                     if sn.replay {
                         pill(ui, "REPLAY", style::AUTO);
                     } else if let Some(r) = &self.s.recorder {
-                        pill(ui, "● REC", style::ERR).on_hover_text(r.dir.display().to_string());
+                        pill(ui, "REC", style::ERR).on_hover_text(r.dir.display().to_string());
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.checkbox(&mut self.ui.sound_enabled, "sound")

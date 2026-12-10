@@ -13,6 +13,14 @@ use crate::input::{Input, Source};
 use crate::style::{self, dot, fmt_opt, fmt_vec, level_color};
 
 fn section(ui: &mut Ui, title: &str, sub: &str) {
+    let icon = match title {
+        "Pilot" => style::Icon::Drone,
+        "Manual control" => style::Icon::Joystick,
+        "Pre-flight / health" => style::Icon::Shield,
+        "Telemetry" => style::Icon::Signal,
+        "Autonomy" => style::Icon::Brain,
+        _ => style::Icon::List,
+    };
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         egui::Frame::new()
@@ -21,7 +29,11 @@ fn section(ui: &mut Ui, title: &str, sub: &str) {
             .corner_radius(4.0)
             .inner_margin(egui::Margin::symmetric(8, 3))
             .show(ui, |ui| {
-                ui.label(RichText::new(title).size(14.0).strong().color(style::PILOT));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    style::icon(ui, icon, style::PILOT);
+                    ui.label(RichText::new(title).size(14.0).strong().color(style::PILOT));
+                });
             });
         if !sub.is_empty() {
             ui.label(RichText::new(sub).small().color(style::MUTED));
@@ -697,6 +709,23 @@ pub fn autonomy(ui: &mut Ui, sn: &Snap, st: &mut UiState, act: &mut Vec<Action>)
         });
 }
 
+/// One tab button with an icon ahead of the label; returns true when it was just clicked (selected).
+fn tab_button(ui: &mut Ui, st: &mut UiState, tab: Tab, icon: style::Icon, label: &str) -> bool {
+    let active = st.tab == tab;
+    let color = if active { style::PILOT } else { style::MUTED };
+    let clicked = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            style::icon(ui, icon, color);
+            ui.selectable_label(active, label).clicked()
+        })
+        .inner;
+    if clicked {
+        st.tab = tab;
+    }
+    clicked
+}
+
 // ============================================================================ bottom tabs
 pub fn tabs(
     ui: &mut Ui,
@@ -708,24 +737,23 @@ pub fn tabs(
 ) {
     let sim_ok = sn.sim.as_ref().map(|x| x.available).unwrap_or(false);
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut st.tab, Tab::Messages, "PX4 messages");
-        ui.selectable_value(&mut st.tab, Tab::Inspector, "MAVLink inspector");
-        ui.selectable_value(&mut st.tab, Tab::Params, "Parameters");
+        tab_button(ui, st, Tab::Messages, style::Icon::Chat, "PX4 messages");
+        tab_button(ui, st, Tab::Inspector, style::Icon::Search, "MAVLink inspector");
+        tab_button(ui, st, Tab::Params, style::Icon::List, "Parameters");
         if sim_ok {
-            if ui
-                .selectable_value(&mut st.tab, Tab::Training, "Training progress")
-                .clicked()
-            {
+            if tab_button(ui, st, Tab::Training, style::Icon::Brain, "Training progress") {
                 act.push(Action::Sim(SimAction::FetchRuns));
             }
-            ui.selectable_value(&mut st.tab, Tab::Scene, "Scene & sim");
+            tab_button(ui, st, Tab::Scene, style::Icon::Pin, "Scene & sim");
         }
-        ui.selectable_value(
-            &mut st.tab,
+        tab_button(
+            ui,
+            st,
             Tab::Recording,
+            style::Icon::Rec,
             if sn.replay { "Replay" } else { "Recording" },
         );
-        ui.selectable_value(&mut st.tab, Tab::Help, "Help");
+        tab_button(ui, st, Tab::Help, style::Icon::Help, "Help");
     });
     if !sim_ok && matches!(st.tab, Tab::Training | Tab::Scene) {
         st.tab = Tab::Messages;
@@ -905,11 +933,48 @@ fn json_box(ui: &mut Ui, title: &str, v: &Value) {
     });
 }
 
+/// Icon + accent colour for a run's task: avoidance (local-nav family) vs search (search-v2), else neutral.
+fn task_glyph(task: &str) -> (style::Icon, Color32) {
+    if task.contains("search") {
+        (style::Icon::Search, style::AUTO)
+    } else if task.contains("local_nav") || task.contains("phase3") || task.contains("hwv") {
+        (style::Icon::Drone, style::PILOT)
+    } else {
+        (style::Icon::List, style::MUTED)
+    }
+}
+
+fn state_icon(state: &str) -> (style::Icon, Color32) {
+    match state {
+        "running" => (style::Icon::Play, style::OK),
+        "finished" => (style::Icon::Check, style::OK),
+        "stopped" | "paused" => (style::Icon::Square, style::WARN),
+        "failed" | "error" => (style::Icon::Cross, style::ERR),
+        _ => (style::Icon::Square, style::INFO),
+    }
+}
+
 fn training(ui: &mut Ui, sn: &Snap, st: &mut UiState, act: &mut Vec<Action>) {
     let Some(sim) = &sn.sim else { return };
     ui.horizontal(|ui| {
         if ui.button("Refresh runs").clicked() {
             act.push(Action::Sim(SimAction::FetchRuns));
+        }
+        ui.separator();
+        ui.label(RichText::new("show:").small().color(style::MUTED));
+        for (label, icon, needle) in [
+            ("All", style::Icon::List, ""),
+            ("Avoidance", style::Icon::Drone, "local_nav"),
+            ("Search", style::Icon::Search, "search"),
+        ] {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let active = st.run_task_filter == needle;
+                style::icon(ui, icon, if active { style::PILOT } else { style::MUTED });
+                if ui.selectable_label(active, label).clicked() {
+                    st.run_task_filter = needle.to_string();
+                }
+            });
         }
         ui.label(RichText::new("$DN_RUNS_DIR via the sim control API (read-only). Click a run for curves, checkpoints and reports.").color(style::MUTED));
     });
@@ -920,17 +985,27 @@ fn training(ui: &mut Ui, sn: &Snap, st: &mut UiState, act: &mut Vec<Action>) {
             egui::ScrollArea::vertical().id_salt("runs").show(ui, |ui| {
                 egui::Grid::new("runsg")
                     .striped(true)
-                    .num_columns(6)
+                    .num_columns(7)
                     .show(ui, |ui| {
-                        for h in ["run", "state", "iter", "stage", "best", "ckpt/exp"] {
+                        for h in ["", "run", "state", "iter", "stage", "best", "ckpt/exp"] {
                             ui.label(RichText::new(h).strong());
                         }
                         ui.end_row();
                         if let Some(Value::Array(runs)) = &sim.runs {
-                            for r in runs {
+                            let shown = runs.iter().filter(|r| {
+                                let r = *r;
+                                st.run_task_filter.is_empty()
+                                    || r["task"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .contains(st.run_task_filter.as_str())
+                            });
+                            for r in shown {
                                 let task = r["task"].as_str().unwrap_or("").to_string();
                                 let id = r["id"].as_str().unwrap_or("").to_string();
                                 let key = format!("{task}/{id}");
+                                let (kicon, kcolor) = task_glyph(&task);
+                                style::icon(ui, kicon, kcolor);
                                 if ui
                                     .selectable_label(
                                         st.run_key == key,
@@ -944,14 +1019,12 @@ fn training(ui: &mut Ui, sn: &Snap, st: &mut UiState, act: &mut Vec<Action>) {
                                     act.push(Action::Sim(SimAction::FetchRun(task, id)));
                                 }
                                 let state = r["state"].as_str().unwrap_or("");
-                                ui.colored_label(
-                                    if state == "running" {
-                                        style::OK
-                                    } else {
-                                        style::INFO
-                                    },
-                                    state,
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    let (sicon, scolor) = state_icon(state);
+                                    style::icon(ui, sicon, scolor);
+                                    ui.colored_label(scolor, state);
+                                });
                                 ui.label(r["iteration"].to_string());
                                 ui.label(r["stage"].as_str().unwrap_or(""));
                                 let b = &r["best"];
