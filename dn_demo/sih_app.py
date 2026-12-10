@@ -49,11 +49,16 @@ def geo_to_local_enu(lat, lon, alt, lat0, lon0, alt0) -> np.ndarray:
 
 
 SIH_POST_PARAMS = {
-    # Indoor-drone estimation: EKF2 fuses external vision odometry (here: SIH ground truth, sent by
-    # sih_app as MAVLink ODOMETRY, like a VIO/mocap system) for position, velocity, height and yaw.
-    # Tried first and rejected on the PC: baro height (random drift, EKF believed 1.3 m at 0.75 m true),
-    # GPS height (+-0.5 m noise), SIH range sensor (reads ~0 on the ground, outside its valid range).
-    "EKF2_EV_CTRL": 11,            # hpos + vpos + yaw (with EV velocity: "vertical velocity unstable")
+    # Height from SIH's exact downward range sensor. Measured on the PC (PX4 v1.14.3 SIH): with the default
+    # baro height EKF2 reported a 1.2 m climb while the true climb was 0.75 m and some take-offs never
+    # left the ground; GPS height jumped +-0.5 m. Range height flew the scripted checks best.
+    "EKF2_HGT_REF": 2,
+    "EKF2_RNG_CTRL": 2,
+}
+SIH_EV_PARAMS = {
+    # EXPERIMENTAL (--ev): EKF2 on external vision odometry (SIH ground truth sent as MAVLink ODOMETRY,
+    # like VIO/mocap). Not working yet: PX4 refuses to arm ("vertical velocity unstable").
+    "EKF2_EV_CTRL": 11,
     "EKF2_HGT_REF": 3,
     "EKF2_GPS_CTRL": 0,
     "EKF2_BARO_CTRL": 0,
@@ -86,7 +91,7 @@ def ev_odometry_fields(m, home, rng) -> dict:
                 estimator_type=3, quality=100)                                    # MAV_ESTIMATOR_TYPE_VIO
 
 
-def px4_command(instance: int, workdir: Path) -> tuple[list[str], dict]:
+def px4_command(instance: int, workdir: Path, ev: bool = False) -> tuple[list[str], dict]:
     import shutil
 
     root = Path(os.environ.get("PX4_ROOT", Path.home() / "dn_stack" / "PX4-Autopilot"))
@@ -96,7 +101,7 @@ def px4_command(instance: int, workdir: Path) -> tuple[list[str], dict]:
         shutil.copytree(build / "etc", etc, symlinks=True)
     post = etc / "init.d-posix" / "airframes" / "10040_sihsim_quadx.post"
     if post.parent.is_dir():
-        post.write_text("".join(f"param set {k} {v}\n" for k, v in SIH_POST_PARAMS.items()))
+        post.write_text("".join(f"param set {k} {v}\n" for k, v in (SIH_EV_PARAMS if ev else SIH_POST_PARAMS).items()))
     cmd = [str(build / "bin" / "px4"), str(etc), "-s", "etc/init.d-posix/rcS", "-i", str(instance),
            "-w", str(workdir), "-d"]
     env = dict(os.environ)
@@ -110,6 +115,7 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=3)
     ap.add_argument("--split", default=None)
     ap.add_argument("--instance", type=int, default=0, help="PX4 SITL instance (ports 18570+i, 8888+i)")
+    ap.add_argument("--ev", action="store_true", help="EXPERIMENTAL: EKF2 on vision odometry from ground truth")
     args = ap.parse_args(argv)
 
     os.environ.setdefault("MAVLINK20", "1")          # ODOMETRY is a MAVLink 2 message
@@ -127,7 +133,7 @@ def main(argv=None):
     write_session(info)
 
     workdir = Path(tempfile.mkdtemp(prefix=f"sih{args.instance}_", dir=demo_dir()))
-    cmd, env = px4_command(args.instance, workdir)
+    cmd, env = px4_command(args.instance, workdir, ev=args.ev)
     log = open(workdir / "px4.log", "w")
     px4 = subprocess.Popen(cmd, env=env, cwd=str(workdir), stdout=log, stderr=subprocess.STDOUT,
                            stdin=subprocess.DEVNULL)
@@ -161,7 +167,8 @@ def main(argv=None):
             lat, lon, alt = m.lat * 1e-7, m.lon * 1e-7, m.alt * 1e-3
             if home is None:
                 home = (lat, lon, alt)
-            ev_out.mav.odometry_send(**ev_odometry_fields(m, home, rng))
+            if args.ev:
+                ev_out.mav.odometry_send(**ev_odometry_fields(m, home, rng))
             p = geo_to_local_enu(lat, lon, alt, *home)
             q, v = ned_to_enu_state(m.attitude_quaternion, (m.vx * 0.01, m.vy * 0.01, m.vz * 0.01))
             pos = np.array([spawn_xy[0] + p[0], spawn_xy[1] + p[1], max(0.0, p[2])])
