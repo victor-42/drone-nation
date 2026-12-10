@@ -29,7 +29,7 @@ from dn_core.interfaces import DepthPoints, Frame, StateEstimate, VelocitySetpoi
 from dn_core.mapping.world_model import WorldModel
 from dn_core.perception.range_map import LocalObstacleMemory
 from dn_core.planning.candidates import Candidate, CandidateGenerator
-from dn_core.planning.distance import DistanceField, nearest_free_cell, shortcut_path
+from dn_core.planning.distance import DistanceField, clearance_map, nearest_free_cell, shortcut_path
 from dn_core.planning.envelope import FlightEnvelope
 from dn_core.planning.planners import ClassicalPlanner, PlannerContext
 from dn_core.policy.local_nav_io import BaselineRuntime, LocalNavObsBuilder
@@ -94,6 +94,8 @@ class AutonomyConfig:
     max_state_age: float = 0.3
     yaw_slow_angle: float = 1.2       # slow down while the camera turns more than this towards travel
     plan_margin: float = 4.0          # global path: search window = start/goal bounding box + this (m)
+    path_comfort: float = 0.35        # global path: prefer this much more than the inflation radius ...
+    path_comfort_cost: float = 3.0    # ... a cell at the inflation boundary costs (1 + this) x its length
     task: str = "local_nav"
 
 
@@ -411,6 +413,7 @@ class AutonomyCore:
             pos, yaw = np.asarray(st.position, dtype=float), st.yaw
             occ = self.wm.occ
             free = occ.traversable(unknown_is_free=True).copy()
+            occupied = occ.occupied_mask().copy()
             spec = occ.spec
             need_candidate = behaviour == "search" and self.candidate is None and self.look_until is None
         if need_candidate:
@@ -443,36 +446,50 @@ class AutonomyCore:
             goal = None if self.goal is None else self.goal.copy()
         if goal is None:
             return
-        path = self._global_path(free, spec, pos[:2], goal[:2])
+        path = self._global_path(free, spec, pos[:2], goal[:2], clearance=clearance_map(occupied, spec.resolution))
         with self.lock:
             if self.goal is not None and np.allclose(self.goal, goal):
                 self.path = path
             self._plan_free = (free, spec)
             self.last_plan_ms = 1000 * (time.perf_counter() - t0)
 
-    def _global_path(self, free: np.ndarray, spec, start_xy, goal_xy) -> np.ndarray | None:
+    def _global_path(self, free: np.ndarray, spec, start_xy, goal_xy,
+                     clearance: np.ndarray | None = None) -> np.ndarray | None:
         """Shortest path on the world model (unknown = free), first inside a window around start and goal
         (`plan_margin` m around their bounding box - a full-map Dijkstra on the 40 x 40 m map took 0.7-0.8 s
         under load and, every 0.5 s, starved the status/command callbacks and the control step), then on
-        the whole map if the window has no path."""
+        the whole map if the window has no path.
+
+        With `clearance` (m from every cell to the nearest occupied cell) the path keeps a comfort distance
+        where there is room: cells closer than inflation + `path_comfort` cost up to 1 + `path_comfort_cost`
+        times more, and the path is only shortcut through cells with that comfort distance (a shortest path
+        hugs the inflated obstacle boundary at exactly robot radius + 0.1 m, which the SIH estimator error
+        and the tracking overshoot ate up: GT clearance < 0 next to furniture)."""
         m = self.cfg.plan_margin
         win = plan_window(spec, start_xy, goal_xy, m) if m > 0 else None
+        comfort = self.env.inflation_radius + self.cfg.path_comfort
         for w in ([win] if win is not None else []) + [None]:
             if w is None:
-                f, s = free, spec
+                f, s, c = free, spec, clearance
             else:
                 (i0, i1, j0, j1), s = w
                 f = free[i0:i1, j0:j1]
+                c = None if clearance is None else clearance[i0:i1, j0:j1]
             start = nearest_free_cell(f, s.world_to_cell(np.asarray(start_xy)), 8)
             target = nearest_free_cell(f, s.world_to_cell(np.asarray(goal_xy)), 10)
             if start is None or target is None:
                 continue
-            cells = DistanceField(f, s, start).path_to(target)
+            weights = soft = None
+            if c is not None and self.cfg.path_comfort > 0:
+                lack = np.clip((comfort - c) / self.cfg.path_comfort, 0.0, 1.0)
+                weights = 1.0 + self.cfg.path_comfort_cost * lack
+                soft = f & (c >= comfort)
+            cells = DistanceField(f, s, start, weights=weights).path_to(target)
             if cells is not None and len(cells) >= 2:
                 pts = s.cell_to_world(np.asarray(cells))
                 pts[0] = start_xy
                 pts[-1] = goal_xy
-                return shortcut_path(f, s, pts)
+                return shortcut_path(f if soft is None else soft, s, pts)
         return None
 
     # ------------------------------------------------------------------ status

@@ -260,6 +260,28 @@ def test_subgoal_keeps_line_of_sight_around_a_corner():
     assert np.linalg.norm(sub[:2] - pos[:2]) >= 0.6 - 1e-6
 
 
+def test_global_path_keeps_comfort_distance_where_there_is_room():
+    from dn_core.grid import GridSpec
+    from dn_core.planning.distance import clearance_map
+    from dn_demo.autonomy import AutonomyCore
+    spec = GridSpec((-5.0, -5.0), 0.1, (100, 100))
+    occ = np.zeros(spec.shape, bool)
+    occ[45:55, 45:55] = True                                   # 1 x 1 m table at the origin
+    clr = clearance_map(occ, spec.resolution)
+    core = AutonomyCore()
+    free = clr >= core.env.inflation_radius
+    a, b = np.array([-3.0, 0.1]), np.array([3.0, 0.1])         # straight line through the table
+    plain = core._global_path(free, spec, a, b)
+    comfy = core._global_path(free, spec, a, b, clearance=clr)
+
+    def min_clr(p):
+        pts = np.concatenate([np.linspace(p[k], p[k + 1], 50) for k in range(len(p) - 1)])
+        ij = spec.world_to_cell(pts)
+        return float(clr[ij[:, 0], ij[:, 1]].min())
+    assert min_clr(plain) < core.env.inflation_radius + 0.15          # shortest path hugs the inflation
+    assert min_clr(comfy) >= core.env.inflation_radius + core.cfg.path_comfort - 0.1
+
+
 def test_plan_window_and_windowed_global_path():
     from dn_core.grid import GridSpec
     from dn_demo.autonomy import AutonomyConfig, AutonomyCore, plan_window
