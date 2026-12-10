@@ -21,6 +21,12 @@ pub enum ClickMode {
 /// Map layer of the simulator's true bear positions (scene file). Operator display only.
 pub const GT_BEARS_LABEL: &str = "bears: SIM GROUND TRUTH (not known to the drone)";
 const GT_BEAR_COLOR: Color32 = Color32::from_rgb(230, 80, 200);
+const FOUND_BEAR_COLOR: Color32 = Color32::from_rgb(90, 220, 110);
+/// Horizontal distance (m) from a bear's true position at which the operator view counts it as
+/// "found" - ground truth only (ADR 0003 bears sit <= 1.4 m up; this is a flat distance, not a real
+/// detector), so the GCS can show progress without the search-v2 detector/belief pipeline being wired
+/// into the live demo yet.
+const FOUND_RADIUS_M: f64 = 1.0;
 
 pub struct Layers {
     pub floorplan: bool,
@@ -49,6 +55,10 @@ pub struct MapView {
     cov_tex: Option<(u64, TextureHandle, Grid)>,
     last_click: Option<[f64; 2]>,
     scene_key: String,
+    /// ground-truth "found" bears (index into the floor plan's `objects`), reset on a new sim session
+    found_bears: std::collections::BTreeSet<usize>,
+    found_session: String,
+    last_n_objects: usize,
 }
 
 fn grid_image(g: &Grid, occupancy: bool) -> egui::ColorImage {
@@ -87,9 +97,10 @@ impl MapView {
             trail: Trail::new(20000),
             layers: Layers {
                 floorplan: true,
-                // simulator ground truth: off by default, the operator must opt in (never fed to the
-                // autonomy; the drone only knows the "bear hypotheses" from /dn/autonomy/objects)
-                gt_objects: false,
+                // simulator ground truth: on by default for the demo (never fed to the autonomy; the
+                // drone only knows the "bear hypotheses" from /dn/autonomy/objects) - the operator can
+                // still hide it with the checkbox below
+                gt_objects: true,
                 occupancy: true,
                 coverage: false,
                 hypotheses: true,
@@ -108,6 +119,50 @@ impl MapView {
             cov_tex: None,
             last_click: None,
             scene_key: String::new(),
+            found_bears: std::collections::BTreeSet::new(),
+            found_session: String::new(),
+            last_n_objects: 0,
+        }
+    }
+
+    /// (found, total) ground-truth bears for the current sim session - for the top-bar pill.
+    pub fn found_count(&self) -> (usize, usize) {
+        (self.found_bears.len(), self.last_n_objects)
+    }
+
+    /// Ground-truth "found" tracking (operator display only, see `FOUND_RADIUS_M`): a bear counts as
+    /// found once the vehicle's true position has come within range of it. Resets whenever the sim
+    /// session changes (new `tools/demo.sh` run or scene restart), not on a GCS reconnect.
+    fn update_found(&mut self, sn: &Snap, floorplan: &Option<FloorPlan>, shift: [f64; 2]) {
+        let session = sn
+            .sim
+            .as_ref()
+            .and_then(|s| s.state.as_ref())
+            .and_then(|v| v["session"]["session"].as_str())
+            .unwrap_or("")
+            .to_string();
+        if session != self.found_session {
+            self.found_session = session;
+            self.found_bears.clear();
+        }
+        let Some(fp) = floorplan else {
+            self.last_n_objects = 0;
+            return;
+        };
+        self.last_n_objects = fp.objects.len();
+        let Some(gt) = sn.sim.as_ref().and_then(|s| s.gt_local()) else {
+            return;
+        };
+        let gt = [gt[0] + shift[0], gt[1] + shift[1]];
+        for (i, o) in fp.objects.iter().enumerate() {
+            if self.found_bears.contains(&i) {
+                continue;
+            }
+            let p = fp.to_local.apply([o.x, o.y]);
+            let d = ((p[0] - gt[0]).powi(2) + (p[1] - gt[1]).powi(2)).sqrt();
+            if d <= FOUND_RADIUS_M {
+                self.found_bears.insert(i);
+            }
         }
     }
 
@@ -138,6 +193,7 @@ impl MapView {
             .as_ref()
             .and_then(|x| x.scene.as_ref().map(|f| f.shifted(shift)))
             .or_else(|| s.floorplan.clone());
+        self.update_found(sn, &floorplan, shift);
         // toolbar
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Map").strong());
@@ -380,10 +436,13 @@ impl MapView {
                 Stroke::new(2.0, Color32::from_rgb(80, 200, 80)),
             );
         }
-        // sim ground-truth bears (operator display only, drawn as magenta diamonds tagged "GT" so they
-        // cannot be confused with the autonomy's hypotheses)
+        // sim ground-truth bears (operator display only, drawn as diamonds tagged "GT"/"FOUND" so they
+        // cannot be confused with the autonomy's hypotheses); found ones (within FOUND_RADIUS_M of the
+        // true vehicle position at some point this session) turn green with a check mark
         if let (Some(fp), true) = (&floorplan, self.layers.gt_objects) {
-            for o in &fp.objects {
+            for (i, o) in fp.objects.iter().enumerate() {
+                let found = self.found_bears.contains(&i);
+                let color = if found { FOUND_BEAR_COLOR } else { GT_BEAR_COLOR };
                 let p = to(fp.to_local.apply([o.x, o.y]));
                 let d = 6.0;
                 painter.add(Shape::convex_polygon(
@@ -393,15 +452,24 @@ impl MapView {
                         p + vec2(0.0, d),
                         p + vec2(-d, 0.0),
                     ],
-                    GT_BEAR_COLOR,
+                    color,
                     Stroke::new(1.0, Color32::WHITE),
                 ));
+                if found {
+                    painter.text(
+                        p,
+                        Align2::CENTER_CENTER,
+                        "✓",
+                        FontId::proportional(9.0),
+                        Color32::BLACK,
+                    );
+                }
                 painter.text(
                     p + vec2(8.0, 8.0),
                     Align2::LEFT_TOP,
-                    "GT",
+                    if found { "FOUND" } else { "GT" },
                     FontId::proportional(10.0),
-                    GT_BEAR_COLOR,
+                    color,
                 );
             }
             if !fp.objects.is_empty() {
@@ -409,7 +477,8 @@ impl MapView {
                     rect.center_bottom() + vec2(0.0, -26.0),
                     Align2::CENTER_BOTTOM,
                     format!(
-                        "GT: {} bears = SIM GROUND TRUTH, not known to the drone",
+                        "GT: {}/{} bears found this session (SIM GROUND TRUTH, not known to the drone)",
+                        self.found_bears.len(),
                         fp.objects.len()
                     ),
                     FontId::proportional(12.0),
@@ -620,7 +689,7 @@ impl MapView {
             FontId::monospace(12.0),
             Color32::from_rgb(200, 205, 212),
         );
-        let legend = "▲ vehicle (blue pilot / purple autonomy)  ○ white: sim truth  ✕ goal  - - path  ○ yellow: candidates  ○ orange/green: bear hypotheses (drone)  ● magenta GT: bears SIM GROUND TRUTH (not known to the drone)";
+        let legend = "▲ vehicle (blue pilot / purple autonomy)  ○ white: sim truth  ✕ goal  - - path  ○ yellow: candidates  ○ orange/green: bear hypotheses (drone)  ◆ magenta GT: bears SIM GROUND TRUTH (not known to the drone)  ◆ green ✓: found this session";
         painter.text(
             rect.left_top() + vec2(8.0, 6.0),
             Align2::LEFT_TOP,

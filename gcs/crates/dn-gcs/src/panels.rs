@@ -13,14 +13,23 @@ use crate::input::{Input, Source};
 use crate::style::{self, dot, fmt_opt, fmt_vec, level_color};
 
 fn section(ui: &mut Ui, title: &str, sub: &str) {
-    ui.add_space(6.0);
+    ui.add_space(10.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new(title).size(15.0).strong());
+        egui::Frame::new()
+            .fill(style::PILOT.gamma_multiply(0.16))
+            .stroke(egui::Stroke::new(1.0, style::PILOT.gamma_multiply(0.55)))
+            .corner_radius(4.0)
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.label(RichText::new(title).size(14.0).strong().color(style::PILOT));
+            });
         if !sub.is_empty() {
             ui.label(RichText::new(sub).small().color(style::MUTED));
         }
     });
+    ui.add_space(4.0);
     ui.separator();
+    ui.add_space(2.0);
 }
 
 fn kv(ui: &mut Ui, id: &str, rows: &[(&str, String)]) {
@@ -1293,7 +1302,7 @@ fn help(ui: &mut Ui) {
         ui.label(RichText::new("Hand control to the autonomy.").strong());
         ui.label("Engage in the autonomy panel (the bridge streams hold setpoints), then select Offboard: the autonomy flies its behaviour (hold / go-to / search) with the selected avoidance layer. Take back at any time by selecting another mode (e.g. Position). The IN CONTROL badge shows who flies.");
         ui.label(RichText::new("Map.").strong());
-        ui.label("Drag = pan, wheel = zoom, click = autonomy go-to (it flies only in Offboard). Layers: floor plan (sim scene / floor-plan file), occupancy, coverage (blue = seen by the camera), bear hypotheses (what the autonomy believes), trajectory, path/goal, search candidates, simulator true pose; \"bears: SIM GROUND TRUTH\" (off by default) shows the true bear positions from the sim scene, which the drone does not know.");
+        ui.label("Drag = pan, wheel = zoom, click = autonomy go-to (it flies only in Offboard). Layers: floor plan (sim scene / floor-plan file), occupancy, coverage (blue = seen by the camera), bear hypotheses (what the autonomy believes), trajectory, path/goal, search candidates, simulator true pose; \"bears: SIM GROUND TRUTH\" (on by default) shows the true bear positions from the sim scene, which the drone does not know - a bear turns green with a check mark once the vehicle has flown within 1 m of it; the \"bears N/M found\" pill in the top bar tracks the same count for the current sim session.");
         ui.label(RichText::new("Same GCS for the real drone:").strong());
         ui.label("dn-gcs --profile real (telemetry endpoint and Zenoh address in ~/.config/dn-gcs/gcs.toml). Sim panels appear only when the sim control API answers.");
     });

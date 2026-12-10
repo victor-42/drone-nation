@@ -104,10 +104,15 @@ impl GcsApp {
         let mut vis = egui::Visuals::dark();
         vis.panel_fill = Color32::from_rgb(22, 25, 31);
         vis.extreme_bg_color = Color32::from_rgb(14, 16, 20);
+        vis.faint_bg_color = Color32::from_rgb(28, 32, 39);
+        vis.code_bg_color = Color32::from_rgb(28, 32, 39);
+        vis.selection.bg_fill = style::PILOT.gamma_multiply(0.45);
+        vis.selection.stroke = egui::Stroke::new(1.0, style::PILOT);
+        vis.hyperlink_color = style::PILOT;
         cc.egui_ctx.set_visuals(vis);
         cc.egui_ctx.style_mut(|st| {
-            st.spacing.item_spacing = egui::vec2(6.0, 4.0);
-            st.spacing.button_padding = egui::vec2(8.0, 3.0);
+            st.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            st.spacing.button_padding = egui::vec2(8.0, 4.0);
         });
         let tko = s.cfg.gcs.takeoff_alt;
         let sound = Sound::new(s.cfg.gcs.sound);
@@ -437,6 +442,18 @@ impl GcsApp {
                         } else {
                             pill(ui, "SIM control: unreachable", style::MUTED);
                         }
+                    }
+                    let (found, total) = self.map.found_count();
+                    if total > 0 {
+                        pill(
+                            ui,
+                            format!("bears {found}/{total} found"),
+                            if found == total { style::OK } else { style::INFO },
+                        )
+                        .on_hover_text(
+                            "Ground-truth bears found this sim session (drone came within 1 m \
+                             of the true position). Operator display only, not known to the drone.",
+                        );
                     }
                     if sn.replay {
                         pill(ui, "REPLAY", style::AUTO);
