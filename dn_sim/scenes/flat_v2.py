@@ -409,13 +409,10 @@ class FlatSceneGenerator:
             else:
                 ys = float(rng.uniform(cy1 + t / 2 + 0.05, H - t - ms)) if H - t - ms > cy1 + t / 2 + 0.05 else -1.0
             if ys < 0:
-                rooms.append([xE + t / 2, t, W - t, H - t])
-                types_hint.append("end")
-                n_end = 1
-            else:
-                rooms.append([xE + t / 2, t, W - t, ys - t / 2])
-                rooms.append([xE + t / 2, ys + t / 2, W - t, H - t])
-                types_hint += ["end", "end"]
+                raise SceneGenerationError("end block cannot be split into two rooms")
+            rooms.append([xE + t / 2, t, W - t, ys - t / 2])
+            rooms.append([xE + t / 2, ys + t / 2, W - t, H - t])
+            types_hint += ["end", "end"]
         return W, H, cw, cy0, cy1, xE, corridor, rooms, n_bot, n_top
 
     # ------------------------------------------------------------------ main
@@ -757,20 +754,24 @@ class FlatSceneGenerator:
         rw = {r.id: pr.room_weight.get(PRIOR_ROOM_KEY[t], 1.0) for r, t in zip(rooms, types)}
         live = [q for q in pieces if q.room not in sealed]
         objs: list[SceneObject] = []
-        for _ in range(n * 80):
+        # the mode is drawn once per bear (contract probabilities) and up to 40 spots are tried in that mode before
+        # the mode is redrawn - drawing a new mode per attempt would under-represent the hard modes (hidden, under)
+        for _ in range(n * 4):
             if len(objs) >= n:
                 break
             mode = modes[int(rng.choice(len(modes), p=p))]
-            size = float(rng.uniform(*c.object_size))
-            pos = self._sample_spot(rng, mode, size, live, rooms, rw, sealed, vw)
-            if pos is None:
-                continue
-            pos, size, room = pos
-            if np.linalg.norm(pos[:2] - start[:2]) < c.object_start_min_dist:
-                continue
-            if any(np.linalg.norm(o.position[:2] - pos[:2]) < c.object_min_separation for o in objs):
-                continue
-            objs.append(SceneObject(len(objs), c.object_class, pos, size, mode, room))
+            for _try in range(40):
+                size = float(rng.uniform(*c.object_size))
+                pos = self._sample_spot(rng, mode, size, live, rooms, rw, sealed, vw)
+                if pos is None:
+                    continue
+                pos, size, room = pos
+                if np.linalg.norm(pos[:2] - start[:2]) < c.object_start_min_dist:
+                    continue
+                if any(np.linalg.norm(o.position[:2] - pos[:2]) < c.object_min_separation for o in objs):
+                    continue
+                objs.append(SceneObject(len(objs), c.object_class, pos, size, mode, room))
+                break
         if len(objs) < c.num_objects[0]:
             raise SceneGenerationError(f"could only place {len(objs)} bears")
         return objs

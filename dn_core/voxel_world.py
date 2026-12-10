@@ -175,9 +175,10 @@ class VoxelWorld:
 
 
 # ---------------------------------------------------------------------- torch helpers (GPU, CUDA-graph safe)
-def torch_solid(bits, scene_idx, pts, res: float, shape: tuple[int, int], ceiling, dz: float = DZ):
+def torch_solid(bits, scene_idx, pts, res: float, shape: tuple[int, int], ceiling, dz: float = DZ,
+                oob_solid: bool = True):
     """bits (S, NX, NY) int64; scene_idx broadcastable to pts[..., 0]; pts (..., 3) world; ceiling (S,).
-    Returns bool solid (voxel, floor, ceiling, out of the grid). Pure tensor ops (no host syncs)."""
+    Returns bool solid (voxel, floor, ceiling, out of the grid unless oob_solid=False). Pure tensor ops."""
     import torch
 
     ix = torch.floor(pts[..., 0] / res).long()
@@ -187,6 +188,8 @@ def torch_solid(bits, scene_idx, pts, res: float, shape: tuple[int, int], ceilin
     z = pts[..., 2]
     k = torch.floor(z / dz + 1e-6).long()
     vox = ((torch.bitwise_right_shift(col, k.clamp(0, NZ - 1)) & 1) == 1) & (k >= 0) & (k < NZ)
+    if not oob_solid:
+        return (vox & inb) | (z <= 0.0) | (z >= ceiling[scene_idx])
     return vox | (z <= 0.0) | (z >= ceiling[scene_idx]) | ~inb
 
 
