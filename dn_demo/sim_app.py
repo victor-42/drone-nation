@@ -18,7 +18,8 @@ import time
 parser = argparse.ArgumentParser()
 parser.add_argument("--seed", type=int, default=3)
 parser.add_argument("--split", default=None)
-parser.add_argument("--vehicle", choices=["x500", "iris"], default="x500")
+parser.add_argument("--vehicle", choices=["aos7", "x500", "iris"], default="aos7")
+parser.add_argument("--instance", type=int, default=0, help="PX4 SITL instance (Pegasus vehicle_id)")
 parser.add_argument("--headless", action="store_true")
 parser.add_argument("--camera", choices=["follow", "top", "free"], default="follow")
 parser.add_argument("--rtf", type=float, default=1.0,
@@ -102,7 +103,7 @@ def main():
     info = {"session": session, "seed": scene.seed, "split": scene.split, "vehicle": args.vehicle,
             "pid": os.getpid(), "started": time.time(), "ready": False}
     write_session(info)
-    world, vehicle = make_world(scene, args.vehicle, vehicle_id=0)
+    world, vehicle = make_world(scene, args.vehicle, vehicle_id=args.instance)
     world.reset()
     dt = world.get_physics_dt()
     cam = ViewCam(scene, args.camera)
