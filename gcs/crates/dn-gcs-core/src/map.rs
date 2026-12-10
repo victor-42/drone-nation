@@ -362,6 +362,36 @@ mod tests {
     }
 
     #[test]
+    fn sim_scene_bears_parse() {
+        // real output of dn_sim.scenes.export.scene_to_dict for seed 3 / train (+ session), i.e. what
+        // /simctl/v1/scene serves; kept in sync by tests/test_scene_objects.py
+        let v: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/scene_seed3_train.json")).unwrap();
+        let fp = FloorPlan::from_scene_json(&v).unwrap();
+        assert_eq!(fp.name, "scene seed 3 (train)");
+        assert_eq!(fp.objects.len(), 5);
+        assert!(fp.objects.iter().all(|o| o.label == "teddy_bear"));
+        let src = v["objects"].as_array().unwrap();
+        for (m, o) in fp.objects.iter().zip(src) {
+            assert_eq!(m.x, o["position"][0].as_f64().unwrap());
+            assert_eq!(m.y, o["position"][1].as_f64().unwrap());
+        }
+        // bear 2 sits on the table: scene (9.189, 5.223); local = scene - spawn
+        let s = &v["session"]["spawn"];
+        let l = fp.to_local.apply([fp.objects[2].x, fp.objects[2].y]);
+        assert!((l[0] - (9.189 - s[0].as_f64().unwrap())).abs() < 1e-3);
+        assert!((l[1] - (5.223 - s[1].as_f64().unwrap())).abs() < 1e-3);
+        // objects without a usable position are skipped, a scene without objects has none
+        let v2 = json!({"extent": [0.0, 0.0, 1.0, 1.0], "walls": [],
+            "objects": [{"id": 0, "class": "teddy_bear", "position": [1.0]}, {"id": 1, "position": [0.5, 0.5, 0.1]}]});
+        let fp2 = FloorPlan::from_scene_json(&v2).unwrap();
+        assert_eq!(fp2.objects.len(), 1);
+        assert_eq!(fp2.objects[0].label, "object");
+        let v3 = json!({"extent": [0.0, 0.0, 1.0, 1.0], "walls": []});
+        assert!(FloorPlan::from_scene_json(&v3).unwrap().objects.is_empty());
+    }
+
+    #[test]
     fn pose_and_view_roundtrip() {
         let p = Pose2 {
             x: 1.0,

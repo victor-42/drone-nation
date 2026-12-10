@@ -652,7 +652,7 @@ impl MavCore {
     pub fn set_param(&mut self, now: f64, name: &str, value: f64) {
         let known = self.state.params.get(name).map(|p| p.ptype);
         let ptype = known
-            .and_then(|t| num_traits_from_u8(t))
+            .and_then(num_traits_from_u8)
             .unwrap_or(MavParamType::MAV_PARAM_TYPE_REAL32);
         let v = if is_int_type(ptype) {
             ParamValue::Int(value.round() as i32)

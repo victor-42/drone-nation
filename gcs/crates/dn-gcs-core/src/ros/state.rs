@@ -268,4 +268,43 @@ mod tests {
         );
         assert!(s.compat_warning.as_ref().unwrap().contains("v9"));
     }
+
+    #[test]
+    fn ingest_objects() {
+        let mut s = RosState::new(vec![]);
+        // what dn_ros/nodes/autonomy_node.py publishes today (no detector -> empty list)
+        s.ingest(
+            topics::OBJECTS,
+            &encode_string(
+                r#"{"iface": 1, "stamp": 1796856047.2, "frame": "dn_local", "objects": []}"#,
+            ),
+            1.0,
+        );
+        let o = &s.objects.as_ref().unwrap().value;
+        assert_eq!(o.frame, "dn_local");
+        assert!(o.objects.is_empty());
+        // with hypotheses (dn_demo.autonomy.AutonomyCore.objects format)
+        s.ingest(
+            topics::OBJECTS,
+            &encode_string(
+                r#"{"iface": 1, "stamp": 2.0, "frame": "dn_local", "objects": [
+                {"id": 3, "class": "teddy_bear", "position": [2.1, 0.4, 0.3], "confidence": 0.82,
+                 "confirmed": false, "n_detections": 4},
+                {"id": 4, "class": "teddy_bear", "position": [-1.0, 2.5, 0.8], "confidence": 0.97,
+                 "confirmed": true, "n_detections": 9}]}"#,
+            ),
+            2.0,
+        );
+        let o = &s.objects.as_ref().unwrap();
+        assert_eq!(o.t, 2.0);
+        let h = &o.value.objects;
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0].class_name, "teddy_bear");
+        assert_eq!(h[0].position, vec![2.1, 0.4, 0.3]);
+        assert!(
+            (h[0].confidence - 0.82).abs() < 1e-12 && !h[0].confirmed && h[0].n_detections == 4
+        );
+        assert!(h[1].confirmed && h[1].id == 4);
+        assert_eq!(s.topics[topics::OBJECTS].errors, 0);
+    }
 }
