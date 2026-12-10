@@ -31,6 +31,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--url", default="http://127.0.0.1:8080")
 ap.add_argument("--steps", default="takeoff,manual,offboard,goto,switch,takeover,search,land")
 ap.add_argument("--goal", default=None, help="x,y in the PX4 local frame for the goto step (default: auto)")
+ap.add_argument("--timeout-scale", type=float, default=1.0,
+                help="multiply every wait timeout (sim slower than real time, e.g. a CPU-starved PC)")
 args, _unknown = ap.parse_known_args()
 URL = args.url
 T0 = time.time()
@@ -65,7 +67,7 @@ def state():
 
 
 def wait_for(cond, timeout, period=0.3):
-    t_end = time.time() + timeout
+    t_end = time.time() + timeout * args.timeout_scale
     while time.time() < t_end:
         s, row = state()
         if cond(s, row):
@@ -165,8 +167,8 @@ def clearance_by_mode(session) -> dict:
 def main():
     steps = args.steps.split(",")
     sticks = Sticks()
-    s, row = state()
-    record("connected", bool(s["gcs"] and s["gcs"]["connected"]), mode=row["mode"], exec=row["exec"])
+    ok, row = wait_for(lambda s, r: bool(s["gcs"] and s["gcs"]["connected"]), 15)   # first heartbeat may lag
+    record("connected", ok, mode=row["mode"], exec=row["exec"])
     if "takeoff" in steps:
         post("/api/gcs/mode", {"mode": "Position"})
         time.sleep(1)
