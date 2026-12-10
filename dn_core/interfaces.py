@@ -108,10 +108,16 @@ class DepthPoints(Stamped):
 
     Used by mapping. `hit` is False for rays that reached max range without a
     return (they still carry free-space information up to max_range).
+    Multizone range sensors (dn_core.sensor_rig) also fill `sensor` (rig sensor name), `rotation`
+    (sensor -> world at capture time) and `zone` (zone index of every point): with these the local
+    obstacle memory clears exactly what each zone saw through (ADR 0010).
     """
     origin: np.ndarray            # (3,)
     points: np.ndarray            # (N,3) world
     hit: np.ndarray               # (N,) bool
+    sensor: str | None = None
+    rotation: np.ndarray | None = None   # (3,3) sensor -> world
+    zone: np.ndarray | None = None       # (N,) int
 
 
 @dataclass
@@ -124,6 +130,7 @@ class Detection(Stamped):
     position: np.ndarray | None = None       # (3,) world estimate (box centre + median depth)
     position_cov: np.ndarray | None = None   # (3,3)
     source: str = "unknown"
+    visible_fraction: float | None = None    # sim-v2: rendered share of the object not occluded (ADR 0012/0013)
 
 
 @dataclass

@@ -77,6 +77,9 @@ class TrainLocalNavConfig:
     validation: ValidationConfig = field(default_factory=ValidationConfig)
     export_onnx: bool = True
     init_from: str = ""               # fine-tuning: policy weights from a checkpoint path or run id[:best|:latest]
+    # warm start across a schema *version* bump with identical observation/action layout (e.g. a v2 2.5D/rig
+    # policy -> the v3 sim-v2 env): weights only, the new run is trained and saved under the current schema
+    init_from_schema_transfer: bool = False
 
 
 # ----------------------------------------------------------------------------- curriculum helpers
@@ -160,7 +163,8 @@ class Validator:
         base.split, base.num_envs, base.n_scenes, base.collision_mode = v.split, v.num_envs, v.n_scenes, "hard"
         base.seed = v.plan_seed
         for cond in v.conditions:
-            ecfg = _with_overrides(base, cond.env_overrides)
+            from dn_learning.eval_local_nav import translate_overrides
+            ecfg = _with_overrides(base, translate_overrides(base, cond.env_overrides))
             env = LocalNavEnv(ecfg)
             self.envs[cond.name] = env
             self.plans[cond.name] = env.make_episode_plan(v.episodes, v.plan_seed)
@@ -241,9 +245,12 @@ def train(cfg: TrainLocalNavConfig | None = None, name: str = "local_nav", runs_
         logger.log({"event": "resume", "from_iteration": start_it}, step=start_it)
     if blob is None and cfg.init_from:
         from dn_learning.eval_local_nav import resolve_checkpoint
-        from dn_learning.infra import load_checkpoint
+        from dn_learning.infra import load_checkpoint, load_weights_across_versions
         ck, _ = resolve_checkpoint(cfg.init_from)
-        load_checkpoint(ck, policy, schema, map_location=dev)
+        if cfg.init_from_schema_transfer:
+            load_weights_across_versions(ck, policy, schema, map_location=dev)
+        else:
+            load_checkpoint(ck, policy, schema, map_location=dev)
         logger.log({"event": "init_from", "checkpoint": str(ck)}, step=0)
         logger.set_status("running", init_from=str(ck))
         log(f"[train] initialised policy from {ck}")

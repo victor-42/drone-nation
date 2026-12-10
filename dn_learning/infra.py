@@ -139,6 +139,21 @@ def load_checkpoint(path: str | Path, model: torch.nn.Module, schema, optimizer=
     return blob
 
 
+def load_weights_across_versions(path: str | Path, model: torch.nn.Module, schema, map_location="cpu") -> dict:
+    """Warm start (fine-tuning only): load policy weights from a checkpoint whose schema differs from `schema`
+    ONLY in `version` (same fields, dims, scales), e.g. a v2 policy into the v3 sim-v2 env. The caller trains
+    on and saves under the current schema, so deployment checks stay strict."""
+    blob = torch.load(path, map_location=map_location, weights_only=False)
+    old = dict(blob.get("schema") or {})
+    new = schema.as_dict()
+    old.pop("version", None)
+    new = {k: v for k, v in new.items() if k != "version"}
+    if json.loads(json.dumps(old, default=str)) != json.loads(json.dumps(new, default=str)):
+        raise SchemaMismatch(f"schema transfer needs an identical layout: {blob.get('schema')} vs {schema.as_dict()}")
+    model.load_state_dict(blob["model"])
+    return blob
+
+
 # ----------------------------------------------------------------------------- collapse guard
 @dataclass
 class GuardConfig:

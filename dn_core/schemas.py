@@ -17,8 +17,11 @@ from dataclasses import asdict, dataclass, field
 class RangeMapSpec:
     n_az: int = 36                      # 10 deg sectors over 360 deg (heading frame, 0 = forward, CCW+)
     n_el: int = 4
-    el_min_deg: float = -30.0
-    el_max_deg: float = 30.0
+    # elevation band = the vertical extent of the AOS 7 rig (ADR 0010): front ToF pitched -10 deg with 45 deg
+    # vfov reaches down to -32.5 deg, the side/back VL53L5CX (+-22.5 deg) up to +22.5 deg. (v1: -30..+30 for
+    # the D435 at -15 deg.)
+    el_min_deg: float = -32.5
+    el_max_deg: float = 22.5
     max_range: float = 5.0
     memory_s: float = 1.5               # how long past depth returns are kept (ego-motion compensated)
 
@@ -33,7 +36,8 @@ class RangeMapSpec:
 @dataclass(frozen=True)
 class LocalNavSchema:
     name: str = "local_nav"
-    version: int = 1
+    version: int = 2                    # v2 (ADR 0010): range map filled by the 4-sensor AOS 7 rig (front ToF +
+                                        # 3x VL53L5CX) instead of one forward camera; elevation band -32.5..22.5
     range_map: RangeMapSpec = field(default_factory=RangeMapSpec)
     history: int = 3                    # stacked range maps (current + 2 past)
     v_max_xy: float = 2.0               # m/s, action scale (PLAN §8 decision 3)

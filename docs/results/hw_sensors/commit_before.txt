@@ -1,0 +1,1 @@
+3d56753 ADR 0008: AOS 7 EVO indoor build (Pixhawk 6C Mini, Pi 5, Arducam ToF, 3x VL53L5CX, TF-Luna, MTF-01); aos7_evo airframe preset (estimates), sensor rig spec, robot radius 0.24 m, shield d_safe 0.32, doors 0.8-1.0 m; detection emulated (remote on first hardware)

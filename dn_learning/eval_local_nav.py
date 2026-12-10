@@ -30,7 +30,7 @@ import torch
 
 from dn_core.config import apply_overrides, from_dict, load_config, to_dict
 from dn_core.interfaces import RangeMap
-from dn_core.planning.local_baselines import straight_with_shield, vfh_plus
+from dn_core.planning.local_baselines import VFHConfig, straight_with_shield, vfh_plus
 from dn_core.schemas import local_nav_schema_from_dict
 from dn_core.stats import bootstrap_ci, paired_difference_ci
 from dn_learning.infra import SchemaMismatch, load_checkpoint
@@ -99,23 +99,32 @@ class ShieldedActor:
 
 
 class BaselineActor:
-    """VFH+ / straight-line, both behind the CBF shield, on the same decoded actor observation."""
+    """VFH+ / straight-line, both behind the CBF shield, on the same decoded actor observation.
+    `vfh` overrides the VFH+ parameters (tuning sweeps: several VFH actors on the same plan)."""
 
-    def __init__(self, kind: str):
+    def __init__(self, kind: str, vfh: VFHConfig | None = None, name: str | None = None):
         assert kind in ("vfh", "straight_shield")
-        self.kind = self.name = kind
+        self.kind, self.vfh = kind, vfh
+        self.name = name or kind
 
     def reset(self, env: LocalNavEnv):
         pass
 
     def act(self, env: LocalNavEnv, obs: dict) -> torch.Tensor:
-        return baseline_action(env, obs["policy"], self.kind).to(env.device)
+        return baseline_action(env, obs["policy"], self.kind, self.vfh).to(env.device)
 
     def done(self, done: torch.Tensor):
         pass
 
 
-def baseline_action(env: LocalNavEnv, obs: torch.Tensor, kind: str) -> torch.Tensor:
+def vfh_variant(spec: str) -> BaselineActor:
+    """'0.7' or '0.7:0' (clearance[:widen]) -> VFH+ actor named vfh_c0.7_w1."""
+    c, _, w = spec.partition(":")
+    cfg = VFHConfig(clearance=float(c), widen=int(w) if w else VFHConfig().widen)
+    return BaselineActor("vfh", cfg, name=f"vfh_c{cfg.clearance:g}_w{cfg.widen}")
+
+
+def baseline_action(env: LocalNavEnv, obs: torch.Tensor, kind: str, vfh: VFHConfig | None = None) -> torch.Tensor:
     dec = env.decode_policy_obs(obs)
     sch, rmspec = env.schema, env.schema.range_map
     ranges = dec["ranges"].cpu().numpy()
@@ -127,7 +136,7 @@ def baseline_action(env: LocalNavEnv, obs: torch.Tensor, kind: str) -> torch.Ten
         rm = RangeMap(0.0, ranges[i], ranges[i] < rmspec.max_range - 1e-4, az, el, rmspec.max_range)
         goal = np.array([p["subgoal_heading_x"][i] * sch.subgoal_clip, p["subgoal_heading_y"][i] * sch.subgoal_clip,
                          p["subgoal_dz"][i]])
-        v = straight_with_shield(rm, goal) if kind == "straight_shield" else vfh_plus(rm, goal)
+        v = straight_with_shield(rm, goal) if kind == "straight_shield" else vfh_plus(rm, goal, vfh)
         out[i] = v / np.array([sch.v_max_xy, sch.v_max_xy, sch.v_max_z])
     return torch.tensor(out).clamp(-1, 1)
 
@@ -171,9 +180,62 @@ def summarize(eps: dict[str, np.ndarray]) -> dict:
     return out
 
 
-def paired(a: dict, b: dict) -> dict:
-    """a - b over the same planned episodes."""
-    return {k: paired_difference_ci(a[k], b[k]) for k in ("success", "collision", "timeout")}
+def paired(a: dict, b: dict, mask: np.ndarray | None = None) -> dict:
+    """a - b over the same planned episodes (optionally only the episodes in `mask`)."""
+    m = slice(None) if mask is None else mask
+    return {k: paired_difference_ci(a[k][m], b[k][m]) for k in ("success", "collision", "timeout")}
+
+
+NARROW_WIDTH = 1.0        # m: a route whose widest option is narrower than this needs a door or furniture gap
+
+
+def episode_tags(env: LocalNavEnv, plan: dict, step: float = 0.05) -> dict[str, np.ndarray]:
+    """Per planned episode (evaluation metadata only, never seen by a policy):
+    door     - start and goal lie in different rooms, the route must pass a door (0.8-1.0 m wide);
+    width_m  - widest passage width of the best route = 2 x (max over paths of the min clearance along the
+               path), from connectivity of {clearance >= t} for t on a `step` grid (lower bound, grid-quantised);
+    narrow   - width_m < NARROW_WIDTH (the route needs a 0.8-1.0 m door or a 0.7-0.9 m furniture gap)."""
+    from scipy.ndimage import label
+    n = plan["n"]
+    door = np.zeros(n, dtype=bool)
+    width = np.zeros(n)
+    clear = env.clear2d.cpu().numpy()
+    r = env.cfg.envelope.robot_radius
+    ts = np.arange(math.floor(r / step) * step, 2.0 + 1e-9, step)
+    cell = lambda xy: np.clip(np.floor(np.asarray(xy)[:2] / env.res).astype(int), 0,  # noqa: E731
+                              np.array(env.grid_shape) - 1)
+    for s in np.unique(plan["scene"]):
+        labels = [label(clear[s] >= t)[0] for t in ts]
+        sc = env.scenes[int(s)]
+        for e in np.flatnonzero(plan["scene"] == s):
+            a, b = cell(plan["start"][e]), cell(plan["goal"][e])
+            ra, rb = sc.room_at(plan["start"][e][:2]), sc.room_at(plan["goal"][e][:2])
+            door[e] = ra >= 0 and rb >= 0 and ra != rb
+            best = 0.0
+            for t, lab in zip(ts, labels):
+                la = lab[a[0], a[1]]
+                if la == 0 or la != lab[b[0], b[1]]:
+                    break
+                best = t
+            width[e] = 2 * best
+    return {"door": door, "width_m": width, "narrow": width < NARROW_WIDTH}
+
+
+def subset_report(raw: dict[str, dict], tags: dict[str, np.ndarray]) -> dict:
+    """Success / collision with CIs and pairwise differences on the door / narrow / wide episode subsets."""
+    subsets = {"door": tags["door"], "narrow": tags["narrow"], "wide": ~tags["narrow"]}
+    out = {}
+    names = list(raw)
+    for sname, m in subsets.items():
+        if not m.any():
+            continue
+        d = {"episodes": int(m.sum()),
+             "actors": {a: {k: bootstrap_ci(raw[a][k][m]) for k in ("success", "collision", "timeout")}
+                        for a in names},
+             "paired": {f"{a} - {b}": paired(raw[a], raw[b], m) for i, a in enumerate(names)
+                        for b in names[i + 1:]}}
+        out[sname] = d
+    return out
 
 
 # ----------------------------------------------------------------------------- suite
@@ -220,10 +282,29 @@ class EvalSuiteConfig:
     conditions: list[EvalCondition] = field(default_factory=test_conditions)
 
 
+def translate_overrides(base: LocalNavConfig, overrides: dict) -> dict:
+    """Condition overrides are written for the v1 scene config (`scene.*`); on flat_v2 scenes (sim-v2) the same
+    knobs live under `flat.*` (people: num_dynamic_actors)."""
+    if base.scene_generator != "flat_v2":
+        return dict(overrides)
+    return {("flat." + k[len("scene."):] if k == "scene.num_dynamic_actors" else k): v for k, v in overrides.items()}
+
+
 def condition_env_config(base: LocalNavConfig, cond: EvalCondition) -> LocalNavConfig:
     d = to_dict(base)
-    ovs = [f"{k}={json.dumps(v)}" for k, v in cond.env_overrides.items()]
+    ovs = [f"{k}={json.dumps(v)}" for k, v in translate_overrides(base, cond.env_overrides).items()]
     return from_dict(LocalNavConfig, apply_overrides(d, ovs))
+
+
+def check_actor_schema(actor, env: LocalNavEnv):
+    """A learned policy must have been trained on the env's observation schema (e.g. v2 checkpoints are refused
+    on the sim-v2 env, schema v3)."""
+    inner = getattr(actor, "inner", actor)
+    pol = getattr(inner, "policy", None)
+    sch = getattr(pol, "schema", None)
+    if sch is not None and sch.fingerprint() != env.schema.fingerprint():
+        raise SchemaMismatch(f"{actor.name}: policy schema v{sch.version} ({sch.fingerprint()}) != env schema "
+                             f"v{env.schema.version} ({env.schema.fingerprint()})")
 
 
 def evaluate_suite(suite: EvalSuiteConfig, actors: list, log=print) -> dict:
@@ -233,6 +314,8 @@ def evaluate_suite(suite: EvalSuiteConfig, actors: list, log=print) -> dict:
               "conditions": {}}
     for cond in suite.conditions:
         env = LocalNavEnv(condition_env_config(suite.env, cond))
+        for actor in actors:
+            check_actor_schema(actor, env)
         plan = env.make_episode_plan(suite.episodes, suite.plan_seed)
         per_actor, raw = {}, {}
         for actor in actors:
@@ -252,7 +335,13 @@ def evaluate_suite(suite: EvalSuiteConfig, actors: list, log=print) -> dict:
         for i, a in enumerate(names):
             for b in names[i + 1:]:
                 pairs[f"{a} - {b}"] = paired(raw[a], raw[b])
-        report["conditions"][cond.name] = {"summary": per_actor, "paired": pairs,
+        tags = episode_tags(env, plan)
+        subsets = subset_report(raw, tags)
+        for sname, d in subsets.items():
+            log(f"[eval] {cond.name:8s} subset {sname:6s} n={d['episodes']:4d} " + "  ".join(
+                f"{a} {v['success'][0]:.3f}" for a, v in d["actors"].items()))
+        report["conditions"][cond.name] = {"summary": per_actor, "paired": pairs, "subsets": subsets,
+                                           "tags": {k: v.tolist() for k, v in tags.items()},
                                            "episodes_raw": {k: {m: v.tolist() for m, v in e.items()}
                                                             for k, e in raw.items()}}
         del env
@@ -302,6 +391,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--policy", action="append", default=[], help="run id/name[:best|:latest] or ckpt path")
     ap.add_argument("--baselines", nargs="*", default=[], choices=["vfh", "straight_shield"])
+    ap.add_argument("--vfh_variants", nargs="*", default=[],
+                    help="extra VFH+ actors 'clearance[:widen]' on the same plan, e.g. 1.5:1 0.7:1 0.6:0")
     ap.add_argument("--shielded", action="store_true", help="also evaluate every policy behind the CBF shield")
     ap.add_argument("--split", default="test")
     ap.add_argument("--episodes", type=int, default=None)
@@ -331,6 +422,7 @@ def main(argv=None):
         run_dirs.append(run)
         ckpts.append(str(ck))
     actors += [BaselineActor(b) for b in args.baselines]
+    actors += [vfh_variant(v) for v in args.vfh_variants]
     if not actors:
         ap.error("nothing to evaluate")
     rep = evaluate_suite(copy.deepcopy(suite), actors, log=lambda m: print(m, flush=True))

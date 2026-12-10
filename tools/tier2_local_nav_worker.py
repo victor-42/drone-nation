@@ -4,7 +4,7 @@ Pegasus (Isaac Sim). Launched by tools/tier2_eval_local_nav.py (one Isaac proces
     $ISAACSIM_PYTHON -m tools.tier2_local_nav_worker --headless --seed 7 --split test --policy <onnx|vfh> \\
         --legs 3 --out /path/report.json
 
-Same pipeline as tools/tier2_smoke.py and the Tier-1 training env: depth camera = Tier-1 camera model at
+Same pipeline as tools/tier2_smoke.py and the Tier-1 training env: range sensors = Tier-1 sensor-rig model (ADR 0010) at
 the true pose -> LocalObstacleMemory -> LocalNavObsBuilder -> runtime -> velocity setpoint (MAVLink
 offboard, 20 Hz decisions, setpoints streamed at 50 Hz), yaw faces the sub-goal. PX4 instance
 `--vehicle_id` (default 1 -> offboard udp 14541).
@@ -12,7 +12,7 @@ offboard, 20 Hz decisions, setpoints streamed at 50 Hz), yaw faces the sub-goal.
 Legs: from the take-off spot, each sub-goal is drawn (seeded by the scene seed, identical for every
 controller) at 3-5 m path distance (inflated free space) from the previous *planned* sub-goal.
 Per leg: success = within reach_radius (3D) of the sub-goal within leg_timeout_s; collision = the Tier-1
-rule on the ground-truth scene height map (anything within the robot radius 0.38 m higher than the body
+rule on the ground-truth scene height map (anything within the robot radius (FlightEnvelope, 0.24 m for the AOS 7) higher than the body
 bottom), or altitude lost (< 0.4 m). min_clearance = horizontal distance to obstacles that block at cruise
 height minus the robot radius. After a collision the remaining legs are not flown (recorded as not attempted).
 After a time-out the next leg starts from wherever the vehicle is.
@@ -59,22 +59,14 @@ from dn_core.policy.local_nav_io import (  # noqa: E402
     OnnxPolicyRuntime,
     ShieldedRuntime,
 )
+from dn_demo.sensing import tier1_depth_camera_config, tier1_range_rig  # noqa: E402,F401  (legacy name kept)
 from dn_sim.scenes.indoor import IndoorSceneGenerator, split_of_seed  # noqa: E402
-from dn_sim.sensors.depth import DepthCamera, DepthCameraConfig  # noqa: E402
 from dn_sim.tasks.local_nav import LocalNavConfig  # noqa: E402
 from dn_sim.tier2.mavlink_offboard import Offboard  # noqa: E402
 from dn_sim.tier2.pegasus_world import body_rotation, make_world, takeoff_position, vehicle_state  # noqa: E402
 
 CRUISE_Z = 1.3
 BODY_HALF_HEIGHT = LocalNavConfig().body_half_height
-
-
-def tier1_depth_camera_config() -> DepthCameraConfig:
-    """The depth camera exactly as the Tier-1 local-nav task simulates it (same rays, range, noise)."""
-    c = LocalNavConfig().camera
-    return DepthCameraConfig(n_az=c.n_az, n_el=c.n_el, hfov_deg=c.hfov_deg, vfov_deg=c.vfov_deg,
-                             mount_pitch_deg=c.mount_pitch_deg, min_range=c.min_range, max_range=c.max_range,
-                             sigma_base=c.sigma_base, sigma_z2=c.sigma_z2, hole_prob=c.hole_prob, hole_prob_far=0.0)
 
 
 def plan_legs(scene, env: FlightEnvelope, start_xy, n_legs: int, seed: int, d_range=(3.0, 5.0)):
@@ -133,8 +125,8 @@ def main():
         runtime = OnnxPolicyRuntime(find_policy(args.policy))
     if args.shield:
         runtime = ShieldedRuntime(runtime)
-    cam = DepthCamera(tier1_depth_camera_config())
-    mem = LocalObstacleMemory(builder.schema.range_map)
+    rig = tier1_range_rig()                       # the Tier-1 sensor rig (ADR 0010) at the true pose
+    mem = LocalObstacleMemory.for_rig(builder.schema.range_map, rig.sensors)
     ob = Offboard(f"udpin:0.0.0.0:{14540 + args.vehicle_id}", target_system=args.vehicle_id + 1)
     timeline = omni.timeline.get_timeline_interface()
     timeline.play()
@@ -183,8 +175,8 @@ def main():
                 leg_start, leg_min_cl, traj = st.position.copy(), math.inf, []
         if phase in ("hover", "fly") and t - last_sense >= 0.05 - 1e-9:        # 20 Hz like the Tier-1 control step
             last_sense = t
-            depth = cam.capture(scene, st.position, st.yaw, stamp=t, rng=rng, body_rot=body_rotation(st))
-            mem.insert(depth)
+            frames = rig.capture(scene, st.position, st.yaw, stamp=t, rng=rng, body_rot=body_rotation(st))
+            mem.insert_frame(frames)
             builder.push_range(mem.range_map(st.position, st.yaw, t))
             if phase == "fly":
                 goal = np.array(legs[leg_i]["goal"])

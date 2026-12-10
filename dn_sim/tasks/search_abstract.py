@@ -2,7 +2,7 @@
 
 One `step` = one planner decision: the planner picks a candidate (or, for the
 oracle, passes a `Goal`), the drone flies the shortest *true* free-space path
-there at cruise speed (standing in for local nav + PX4) while the depth camera,
+there at cruise speed (standing in for local nav + PX4) while the range sensors (AOS 7 rig),
 the noisy-GT detector and the world model run every `sense_dt` seconds.
 
 The planner only ever sees what a real drone would have (world-model-derived
@@ -12,7 +12,7 @@ and exposed via `privileged()` for oracles, critics and evaluation.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -31,10 +31,12 @@ from dn_core.planning.candidates import (
 from dn_core.planning.distance import DistanceField, nearest_free_cell, path_length, shortcut_path
 from dn_core.planning.envelope import FlightEnvelope
 from dn_core.raycast import line_of_sight
+from dn_core.sensor_rig import SensorRigConfig
 from dn_sim.scenes.indoor import IndoorSceneGenerator, Scene, SceneConfig
 from dn_sim.scenes.solvability import check_solvability, generate_solvable
 from dn_sim.sensors.depth import DepthCamera, DepthCameraConfig, camera_rotation
 from dn_sim.sensors.detector import DetectorConfig, NoisyGTDetector
+from dn_sim.sensors.range_rig import RangeRig
 
 
 @dataclass
@@ -50,6 +52,11 @@ class SearchRewardConfig:
 class SearchEnvConfig:
     scene: SceneConfig = field(default_factory=SceneConfig)
     envelope: FlightEnvelope = field(default_factory=FlightEnvelope)
+    # range sensing for mapping / coverage / occlusion (ADR 0010): "rig" = the AOS 7 sensor rig (policy sensors;
+    # the front ToF at `rig_front_zones` resolution - the real 240x180 px image is dense, the 16x12 zones are
+    # the local policy's binning), "camera" = the previous D435-like depth camera `depth` (ablation)
+    sensing: str = "rig"
+    rig_front_zones: tuple[int, int] = (48, 36)
     depth: DepthCameraConfig = field(default_factory=lambda: DepthCameraConfig(n_az=48, n_el=18))
     detector: DetectorConfig = field(default_factory=DetectorConfig)
     world_model: WorldModelConfig = field(default_factory=WorldModelConfig)
@@ -84,6 +91,12 @@ class AbstractSearchEnv:
         c = self.cfg
         self.scene_gen = IndoorSceneGenerator(c.scene)
         self.camera = DepthCamera(c.depth)
+        if c.sensing not in ("rig", "camera"):
+            raise ValueError(f"sensing must be 'rig' or 'camera', got {c.sensing!r}")
+        rig = SensorRigConfig()
+        rig.sensors = [replace(s, n_az=c.rig_front_zones[0], n_el=c.rig_front_zones[1]) if s.name == "front_tof"
+                       else s for s in rig.sensors]
+        self.rig = RangeRig(rig)
         self.detector = NoisyGTDetector(c.detector)
         self.cand_gen = CandidateGenerator(c.candidates)
         self.scene: Scene = None  # type: ignore[assignment]  # set by reset()
@@ -338,11 +351,19 @@ class AbstractSearchEnv:
         c = self.cfg
         self.time += c.sense_dt
         sc = self.scene
-        rot_depth = camera_rotation(self.yaw, c.depth.mount_pitch_deg)
-        depth = self.camera.capture(sc, self.position, self.yaw, stamp=self.time, rng=self.rng,
-                                    t=self.time if sc.dynamic_actors else None)
-        self.wm.integrate(depth, rot_depth, [], None)
         rot_det = camera_rotation(self.yaw, c.detector.mount_pitch_deg)
+        t_act = self.time if sc.dynamic_actors else None
+        if c.sensing == "rig":
+            # every rig sensor maps; coverage ('searched') counts returns inside the detection camera frustum;
+            # the front ToF frame is the occlusion reference of the belief update
+            frames = self.rig.capture(sc, self.position, self.yaw, stamp=self.time, rng=self.rng, t=t_act)
+            for f in frames:
+                self.wm.integrate(f, rot_det, [], None)
+            depth = frames[0]
+        else:
+            rot_depth = camera_rotation(self.yaw, c.depth.mount_pitch_deg)
+            depth = self.camera.capture(sc, self.position, self.yaw, stamp=self.time, rng=self.rng, t=t_act)
+            self.wm.integrate(depth, rot_depth, [], None)
         dets = self.detector.detect(sc, self.position, self.yaw, stamp=self.time, rng=self.rng)
         self._det_queue.append((self.time + c.detector.latency, self.position.copy(), rot_det, dets, depth))
         while self._det_queue and self._det_queue[0][0] <= self.time + 1e-9:
