@@ -204,6 +204,33 @@ def _spawn(scene):
     return takeoff_position(scene)
 
 
+def reset_scene(url: str, seed: int, split: str, timeout: float = 120.0) -> dict:
+    """Restart the simulator on the scene (POST /simctl/v1/scene): the vehicle is back on the spawn."""
+    import urllib.request
+
+    def get(path):
+        with urllib.request.urlopen(f"{url}/simctl/v1/{path}", timeout=5) as r:
+            return json.loads(r.read())
+    old = (get("state").get("session") or {}).get("session")
+    req = urllib.request.Request(f"{url}/simctl/v1/scene", data=json.dumps({"seed": seed, "split": split}).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    urllib.request.urlopen(req, timeout=10).read()
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        time.sleep(2.0)
+        try:
+            st = get("state")
+        except OSError:
+            continue
+        s = st.get("session") or {}
+        procs = (st.get("launcher") or {}).get("procs") or {}
+        if (s.get("session") != old and s.get("ready") and st.get("gt")
+                and all(p.get("running") for p in procs.values())):
+            time.sleep(15.0)          # EKF2 convergence / GPS fix before the GCS connects
+            return s
+    raise RuntimeError("scene restart timed out")
+
+
 def run_cli(args, plan: Plan, out_dir: Path) -> dict:
     pts = plan.waypoints if args.method == "waypoints" else [plan.target]
     cmd = [args.cli, "--profile", args.profile]
@@ -230,6 +257,10 @@ def evaluate_report(scene, plan: Plan, report: dict, tol: float) -> dict:
     m = evaluate(scene, report.get("gt", []), plan.target, plan.target_room, tol=tol,
                  flight_ok=bool(report.get("ok")), landed=det.get("landed"), disarmed=det.get("disarmed"))
     m["gcs_ok"] = bool(report.get("ok"))
+    if "error" in m or report.get("error"):
+        m.setdefault("error", report.get("error"))
+        m["goto"] = None
+        return m
     m["goto"] = next((s.get("detail") for s in report.get("steps", []) if s.get("step") == "goto"), None)
     # navigation phase = Offboard (autonomy go-to) until the land command; hover = GT just before Land
     loc = report.get("local", [])
@@ -281,6 +312,10 @@ def main(argv=None) -> int:
     ap.add_argument("--target", default=None, help="x,y (scene frame) instead of the automatic pick")
     ap.add_argument("--pick-only", action="store_true")
     ap.add_argument("--report", default=None, help="evaluate an existing CLI report instead of flying")
+    ap.add_argument("--simctl", default="http://127.0.0.1:8080", help="sim control URL of the running demo")
+    ap.add_argument("--repeat", type=int, default=1, help="fly N times (scene restart before each)")
+    ap.add_argument("--no-reset", action="store_true",
+                    help="do not restart the scene first (the vehicle must rest on the spawn)")
     ap.add_argument("--out-root", default=str(Path(os.environ.get("DN_RUNS_DIR", Path.home() / "dn_runs"))
                                               / "gcs" / "room_test"))
     args = ap.parse_args(argv)
@@ -295,22 +330,41 @@ def main(argv=None) -> int:
     print("[room_test] plan " + json.dumps(plan.as_dict()), flush=True)
     if args.pick_only:
         return 0
-    out_dir = Path(args.out_root) / time.strftime("%Y%m%d-%H%M%S")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if args.report:
-        report = json.loads(Path(args.report).read_text())
-    else:
-        report = run_cli(args, plan, out_dir)
-    metrics = evaluate_report(scene, plan, report, args.tol)
-    result = {"seed": args.seed, "split": args.split, "method": args.method, "avoidance": args.avoidance,
-              "profile": args.profile, "plan": plan.as_dict(), "metrics": metrics,
-              "cli_report": args.report or str(out_dir / "cli_report.json"), "stamp": time.time()}
-    (out_dir / "result.json").write_text(json.dumps(result, indent=2))
-    print(json.dumps(result, indent=2))
-    print(f"[room_test] {'PASS' if metrics['success'] else 'FAIL'} (strict: landed within {args.tol} m); "
-          f"navigation {'PASS' if metrics.get('nav_success') else 'FAIL'} (hover within {args.tol} m, landed in "
-          f"the target room) -> {out_dir / 'result.json'}", flush=True)
-    return 0 if metrics["success"] else (2 if metrics.get("nav_success") else 1)
+    runs = []
+    for i in range(1 if args.report else max(1, args.repeat)):
+        out_dir = Path(args.out_root) / time.strftime("%Y%m%d-%H%M%S")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if args.report:
+            report = json.loads(Path(args.report).read_text())
+        else:
+            if not args.no_reset:
+                s = reset_scene(args.simctl, args.seed, args.split)
+                print(f"[room_test] run {i + 1}: scene restarted, session {s.get('session')}, spawn {s.get('spawn')}",
+                      flush=True)
+            try:
+                report = run_cli(args, plan, out_dir)
+            except RuntimeError as err:
+                report = {"ok": False, "error": str(err)}
+        metrics = evaluate_report(scene, plan, report, args.tol)
+        result = {"seed": args.seed, "split": args.split, "method": args.method, "avoidance": args.avoidance,
+                  "profile": args.profile, "plan": plan.as_dict(), "metrics": metrics,
+                  "cli_report": args.report or str(out_dir / "cli_report.json"), "stamp": time.time()}
+        (out_dir / "result.json").write_text(json.dumps(result, indent=2))
+        short = {k: v for k, v in metrics.items() if k != "goto"}
+        print(json.dumps(short, indent=1), flush=True)
+        print(f"[room_test] run {i + 1}: {'PASS' if metrics['success'] else 'FAIL'} (strict: landed within "
+              f"{args.tol} m); navigation {'PASS' if metrics.get('nav_success') else 'FAIL'} (hover within "
+              f"{args.tol} m, landed in the target room) -> {out_dir / 'result.json'}", flush=True)
+        runs.append({"dir": str(out_dir), **short})
+    if len(runs) > 1:
+        summary = {"n": len(runs), "strict_pass": sum(bool(r["success"]) for r in runs),
+                   "nav_pass": sum(bool(r.get("nav_success")) for r in runs), "runs": runs}
+        p = Path(args.out_root) / f"summary-{time.strftime('%Y%m%d-%H%M%S')}.json"
+        p.write_text(json.dumps(summary, indent=2))
+        print(f"[room_test] {summary['strict_pass']}/{len(runs)} strict, {summary['nav_pass']}/{len(runs)} "
+              f"navigation passes -> {p}", flush=True)
+    last = runs[-1]
+    return 0 if last["success"] else (2 if last.get("nav_success") else 1)
 
 
 if __name__ == "__main__":
