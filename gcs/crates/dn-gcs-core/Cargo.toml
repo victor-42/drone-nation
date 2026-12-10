@@ -1,0 +1,24 @@
+[package]
+name = "dn-gcs-core"
+description = "DroneNation GCS core: MAVLink link, ROS/Zenoh link, sim control client, recording (GUI-free)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["zenoh", "serial"]
+zenoh = ["dep:zenoh"]
+serial = ["dep:serialport"]
+
+[dependencies]
+mavlink.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+anyhow.workspace = true
+log.workspace = true
+crossbeam-channel.workspace = true
+ureq.workspace = true
+zenoh = { workspace = true, optional = true }
+serialport = { workspace = true, optional = true }

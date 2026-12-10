@@ -2,9 +2,10 @@
 
 `scene_to_dict` / `scene_from_dict` give a JSON description (boxes, walls as
 boxes, doors, objects, start pose, actors) that is simulator-agnostic.
-`build_usd_stage` turns it into USD prims (cubes for walls/furniture, a
-placeholder for each object) and requires `pxr` (Isaac Sim). DRAFT: the USD
-builder has not been run inside Isaac yet; asset paths for real furniture /
+`build_usd_stage` turns it into USD prims (cubes for walls/furniture, a teddy-bear
+placeholder (spheres + semantic label) per object) and requires `pxr` (Isaac Sim or usd-core). The bear
+placeholders (scene USD v3) are checked with pxr outside Kit (tests/test_scene_objects.py, tools/bear_check.py)
+but have not been rendered in Isaac yet; asset paths for real furniture /
 teddy-bear meshes come from DN_ASSET_ROOT (lessons §3: no hard-coded paths).
 """
 from __future__ import annotations
@@ -96,8 +97,54 @@ def _furniture_color(kind: str) -> tuple[float, float, float]:
     return (0.3 + (h % 7) / 14, 0.25 + (h % 5) / 12, 0.2 + (h % 3) / 8)
 
 
-def build_usd_stage(d: dict, stage_path: str | Path):  # pragma: no cover - needs Isaac Sim
-    """Create a USD stage with one cube prim per box. Requires pxr (ships with Isaac Sim)."""
+# Teddy-bear placeholder, in units of the object size s, relative to the object centre (the generator's
+# `position` is the centre of an s-cube whose bottom rests on the floor / furniture top):
+# (name, (x, y, z), radius). Bottom of the body = -0.5 s, top of the ears = +0.47 s, |x|,|y| <= 0.4 s.
+BEAR_PARTS = (
+    ("body", (0.0, 0.0, -0.20), 0.30),
+    ("head", (0.0, 0.0, 0.25), 0.20),
+    ("ear_l", (0.0, 0.13, 0.40), 0.07),
+    ("ear_r", (0.0, -0.13, 0.40), 0.07),
+    ("arm_l", (0.0, 0.30, -0.10), 0.10),
+    ("arm_r", (0.0, -0.30, -0.10), 0.10),
+    ("snout", (0.17, 0.0, 0.22), 0.07),
+)
+BEAR_COLOR = (0.45, 0.27, 0.12)
+
+
+def add_object_prim(stage, path: str, o: dict):
+    """One target object: a visible teddy-bear placeholder (spheres) under an Xform at the object centre,
+    tagged with a semantic class label (`o['class']`). No collider (v0 lesson: depth ray-casts must not
+    treat bears as walls). Requires pxr."""
+    from pxr import Gf, Sdf, UsdGeom
+
+    s = float(o["size"])
+    root = UsdGeom.Xform.Define(stage, path)
+    UsdGeom.XformCommonAPI(root).SetTranslate(Gf.Vec3d(*[float(v) for v in o["position"]]))
+    root.CreateVisibilityAttr(UsdGeom.Tokens.inherited)
+    for name, (x, y, z), r in BEAR_PARTS:
+        sph = UsdGeom.Sphere.Define(stage, f"{path}/{name}")
+        sph.CreateRadiusAttr(r * s)
+        sph.CreateDisplayColorAttr([Gf.Vec3f(*BEAR_COLOR)])
+        UsdGeom.XformCommonAPI(sph).SetTranslate(Gf.Vec3d(x * s, y * s, z * s))
+    prim = root.GetPrim()
+    # semantic label, both flavours: UsdSemantics.LabelsAPI (Isaac Sim >= 4.5) and the legacy SemanticsAPI
+    try:
+        from pxr import UsdSemantics
+        UsdSemantics.LabelsAPI.Apply(prim, "class").CreateLabelsAttr([o["class"]])
+    except ImportError:  # pragma: no cover - older USD
+        pass
+    prim.AddAppliedSchema("SemanticsAPI:Semantics")
+    prim.CreateAttribute("semantic:Semantics:params:semanticType", Sdf.ValueTypeNames.String).Set("class")
+    prim.CreateAttribute("semantic:Semantics:params:semanticData", Sdf.ValueTypeNames.String).Set(o["class"])
+    prim.SetCustomDataByKey("dn:object_id", int(o["id"]))
+    prim.SetCustomDataByKey("dn:placement", str(o.get("placement", "")))
+    return root
+
+
+def build_usd_stage(d: dict, stage_path: str | Path):
+    """Create a USD stage with one cube prim per box and a teddy-bear placeholder per object.
+    Requires pxr (ships with Isaac Sim; `pip install usd-core` works for tests without Kit)."""
     from pxr import Gf, Usd, UsdGeom, UsdPhysics
 
     stage = Usd.Stage.CreateNew(str(stage_path))
@@ -122,12 +169,9 @@ def build_usd_stage(d: dict, stage_path: str | Path):  # pragma: no cover - need
     UsdGeom.XformCommonAPI(floor).SetScale(Gf.Vec3f(ext_x, ext_y, 0.1))
     floor.CreateDisplayColorAttr([Gf.Vec3f(0.55, 0.45, 0.35)])
     UsdPhysics.CollisionAPI.Apply(floor.GetPrim())
+    UsdGeom.Xform.Define(stage, "/World/Objects")
     for o in d["objects"]:
-        sph = UsdGeom.Sphere.Define(stage, f"/World/Objects/{o['class']}_{o['id']:02d}")
-        sph.CreateRadiusAttr(o["size"] / 2)
-        sph.CreateDisplayColorAttr([Gf.Vec3f(0.85, 0.45, 0.1)])
-        UsdGeom.XformCommonAPI(sph).SetTranslate(Gf.Vec3d(*o["position"]))
-        # objects get no collider (v0 lesson: depth ray-casts must not treat bears as walls)
+        add_object_prim(stage, f"/World/Objects/{o['class']}_{o['id']:02d}", o)
     # default prim must be a root prim, otherwise references to this file resolve to nothing
     stage.SetDefaultPrim(stage.GetPrimAtPath("/World"))
     stage.GetRootLayer().Save()

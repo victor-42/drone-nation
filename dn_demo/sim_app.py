@@ -1,4 +1,4 @@
-"""Isaac Sim side of the demo: a generated indoor scene + the X500 flown by PX4 SITL (Pegasus, vehicle 0),
+"""Isaac Sim side of the demo: a generated indoor scene + the AOS 7 EVO (default; --vehicle x500|iris) flown by PX4 SITL (Pegasus),
 rendered in the Isaac GUI. Nothing else runs in this process's main loop: it steps the world continuously
 (PX4 is lock-stepped to it), streams the ground-truth pose over UDP (for the simulated depth sensor and
 the web map) and steers the viewport camera on request.

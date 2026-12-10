@@ -136,7 +136,11 @@ Not verified / missing:
 - [ ] Web GCS from Victor's laptop specifically (only another tailnet host was used). The web GCS has no
       authentication: bind it to 127.0.0.1 (default) or a trusted network only.
 - [ ] Rendered depth / RGB camera of the drone (depth is the Tier-1 ray-cast model at the true pose); no
-      object detector in the demo (bears are not "found" by the autonomy).
+      object detector in the demo (bears are not "found" by the autonomy: `/dn/autonomy/objects` is always
+      empty). The bears are in the Isaac stage (`/World/DNScene/Objects/teddy_bear_NN`, brown sphere
+      placeholders with semantic label `teddy_bear`, no collider; scene USD v3); check a scene with
+      `python -m tools.bear_check --seed 3` (pxr only) or `$ISAACSIM_PYTHON -m tools.bear_check --seed 3 --kit`.
+      Live stage + RTX images: see *Bear check* below.
 - [ ] Learned search scorer (only the classical planner is wired).
 
 Known issues:
@@ -148,3 +152,28 @@ Known issues:
 - The sim real-time factor drops to ~0.5-0.8 while training jobs use the GPU (`[sim_app] ... real-time
   factor` in `logs/sim.log`); PX4 is lock-stepped, so everything just runs slower.
 - Manual flight has no avoidance (like a real drone); the pilot can hit walls.
+
+## Bear check
+
+Live Isaac stage, loaded like the demo (`dn_sim.tier2.pegasus_world.add_scene`, used by `make_world`: scene
+USD regenerated - a cached file whose content differs is replaced - and referenced at `/World/DNScene`, dome
++ sun light), check of every bear against `Scene.objects`, then RTX images (headless, no PX4):
+
+    source ~/dn_stack/env.sh
+    DN_RUNS_DIR=~/dn_runs/gcs/bears $ISAACSIM_PYTHON -m tools.render_bears --seed 3 [--vehicle] \
+        --out ~/dn_runs/gcs/bears/render_v2
+    DN_RUNS_DIR=~/dn_runs/gcs/bears $ISAACSIM_PYTHON -m tools.bear_check --seed 3 --kit   # check only
+
+Output: `bear_<id>.png` (camera 1.3 m high, 1.5-2.5 m from the bear, free line of sight, yaw at the bear),
+`drone_start.png` (take-off spot, 1.3 m, start yaw, 69 deg FOV), `drone_best.png` (same spot, yaw seeing most
+bears), `overview.png` (top view), `bears.json` (check rows + camera poses). `--vehicle` spawns the X500 via
+`make_world` (vehicle id 9, PX4 not launched). Exit code 0 = OK. ~2-3 min on the PC.
+
+Last result (2026-12-10, seed 3 train, PC, Isaac Sim 5.1, `--vehicle`): live check OK - all 5 bears at
+`/World/DNScene/Objects/teddy_bear_0N`, origin error 0.0000 m, visible, label `teddy_bear`, 7 sphere geoms,
+no collider; bottoms 0.000 m (floor) and 0.738 m for #2 on the table top (support 0.738). In the images
+all 5 are clearly recognisable caramel-brown teddy shapes (body, head, ears, arms, snout) with contact
+shadows, standing on the floor next to the furniture (#2 on the purple table); the overview shows all 5 and
+the X500 at the take-off spot at their scene positions. The demo's start view (yaw -7 deg) faces a wall
+~1 m away; from the take-off spot only bear #1 is in view (yaw 95 deg). Cosmetic: the sun gives a
+specular glare in the top view.

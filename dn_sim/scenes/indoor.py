@@ -338,7 +338,7 @@ class IndoorSceneGenerator:
         for b in boxes:
             self._fill(height, spec, b.x0, b.y0, b.x1, b.y1, b.z1, mode="max")
 
-        objects = self._place_objects(rng, rooms, boxes, height, spec)
+        objects = self._place_objects(rng, rooms, boxes, height, spec, room_id)
         start, yaw = self._place_start(rng, height, spec, rooms)
         actors = self._place_actors(rng, rooms, height, spec, start)
         return Scene(seed, split, spec, height, ceiling, room_id, rooms, doors, boxes, objects,
@@ -511,7 +511,7 @@ class IndoorSceneGenerator:
         y0 = float(rng.uniform(room.y0 + m, room.y1 - m - ly))
         return Box(x0, y0, x0 + lx, y0 + ly, h, kind.name, room.id)
 
-    def _place_objects(self, rng, rooms, boxes, height, spec):
+    def _place_objects(self, rng, rooms, boxes, height, spec, room_id=None):
         c = self.cfg
         n = int(rng.integers(c.num_objects[0], c.num_objects[1] + 1))
         p = np.array([c.p_on_furniture, c.p_beside_furniture, c.p_open_floor], dtype=float)
@@ -564,6 +564,14 @@ class IndoorSceneGenerator:
             if not spec.in_bounds(ij).all():
                 continue
             if (height[ij[:, 0], ij[:, 1]] > pos[2] - half + 1e-3).any():
+                continue
+            # every cell under the footprint: the 9 samples above can step over a 2-cell wall when the
+            # object is wider than the wall, and `beside_furniture` can land behind the room's wall
+            i0, j0 = ij.min(axis=0)
+            i1, j1 = ij.max(axis=0)
+            if (height[i0:i1 + 1, j0:j1 + 1] > pos[2] - half + 1e-3).any():
+                continue
+            if room_id is not None and (room_id[i0:i1 + 1, j0:j1 + 1] != room).any():
                 continue
             if any(np.linalg.norm(o.position[:2] - pos[:2]) < c.object_min_separation for o in objects):
                 continue

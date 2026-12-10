@@ -112,3 +112,20 @@ def shift_depth(depth: DepthPoints | list[DepthPoints], offset):
     return DepthPoints(stamp=depth.stamp, origin=np.asarray(depth.origin, dtype=float) - o,
                        points=np.asarray(depth.points, dtype=float) - o, hit=np.asarray(depth.hit),
                        sensor=depth.sensor, rotation=depth.rotation, zone=depth.zone)
+
+
+def local_frame_offset(spawn, gt_p=None, est_p=None) -> np.ndarray:
+    """Scene position of the PX4 local origin, for shift_depth.
+
+    Without an estimate: the spawn (ADR 0001: local origin = take-off spot). With the vehicle's own position
+    estimate (PX4 local ENU) at the ground-truth position gt_p (scene): gt_p - est_p horizontally, so the
+    cloud lands where the autonomy believes the vehicle is - like a real body-mounted camera whose points
+    are placed with the vehicle's estimate. PX4's EKF origin is the first GPS fix (SITL: noisy, measured
+    0.4 m away from the take-off spot), so the spawn alone puts the map off by that bias. Heights keep the
+    spawn reference (EKF height = range sensor = height above the floor)."""
+    o = np.asarray(spawn, dtype=float).copy()
+    if gt_p is not None and est_p is not None:
+        g, e = np.asarray(gt_p, dtype=float), np.asarray(est_p, dtype=float)
+        if np.all(np.isfinite(e[:2])):
+            o[:2] = g[:2] - e[:2]
+    return o

@@ -267,6 +267,71 @@ def _fly(core, scene, offset, steps, clock, dt=0.05, start=None, plan_every=10, 
     return pos, min_clear, np.array(traj)
 
 
+def test_subgoal_keeps_line_of_sight_around_a_corner():
+    from dn_core.grid import GridSpec
+    from dn_demo.autonomy import AutonomyCore, segment_free
+    spec = GridSpec((-5.0, -5.0), 0.1, (100, 100))
+    free = np.ones(spec.shape, bool)
+    free[50:74, 30:50] = False               # block x 0..2.4, y -2..0 (already inflated, as the planner's mask)
+    core = AutonomyCore()
+    core.goal = np.array([1.0, -3.0, 1.3])
+    # path around the block's east side
+    core.path = np.array([[-1.0, 1.0], [2.5, 1.0], [2.5, -3.0], [1.0, -3.0]])
+    pos = np.array([1.5, 1.0, 1.3])
+    core._plan_free = (None, None)
+    far = core._current_subgoal(pos)
+    assert not segment_free(free, spec, pos, far)          # 3 m look-ahead cuts the corner through the block
+    core._plan_free = (free, spec)
+    sub = core._current_subgoal(pos)
+    assert segment_free(free, spec, pos, sub, skip=0.35)
+    assert np.linalg.norm(sub[:2] - pos[:2]) >= 0.6 - 1e-6
+
+
+def test_global_path_keeps_comfort_distance_where_there_is_room():
+    from dn_core.grid import GridSpec
+    from dn_core.planning.distance import clearance_map
+    from dn_demo.autonomy import AutonomyCore
+    spec = GridSpec((-5.0, -5.0), 0.1, (100, 100))
+    occ = np.zeros(spec.shape, bool)
+    occ[45:55, 45:55] = True                                   # 1 x 1 m table at the origin
+    clr = clearance_map(occ, spec.resolution)
+    core = AutonomyCore()
+    free = clr >= core.env.inflation_radius
+    a, b = np.array([-3.0, 0.1]), np.array([3.0, 0.1])         # straight line through the table
+    plain = core._global_path(free, spec, a, b)
+    comfy = core._global_path(free, spec, a, b, clearance=clr)
+
+    def min_clr(p):
+        pts = np.concatenate([np.linspace(p[k], p[k + 1], 50) for k in range(len(p) - 1)])
+        ij = spec.world_to_cell(pts)
+        return float(clr[ij[:, 0], ij[:, 1]].min())
+    assert min_clr(plain) < core.env.inflation_radius + 0.15          # shortest path hugs the inflation
+    assert min_clr(comfy) >= core.env.inflation_radius + core.cfg.path_comfort - 0.1
+
+
+def test_plan_window_and_windowed_global_path():
+    from dn_core.grid import GridSpec
+    from dn_demo.autonomy import AutonomyConfig, AutonomyCore, plan_window
+    spec = GridSpec((-20.0, -20.0), 0.1, (400, 400))
+    w = plan_window(spec, (0.0, 0.0), (3.0, -1.0), 2.0)
+    assert w is not None
+    (i0, i1, j0, j1), sub = w
+    assert (i0, j0) == (180, 170) and sub.shape == (i1 - i0, j1 - j0)
+    assert np.allclose(sub.cell_to_world(np.array([0, 0])), spec.cell_to_world(np.array([i0, j0])))
+    assert plan_window(spec, (-30, -30), (30, 30), 1.0) is None            # whole grid -> no window
+    # a wall with a gap far outside the window: the window has no path, the full map has one
+    free = np.ones(spec.shape, bool)
+    free[200, :] = False                       # wall at x = 0.0..0.1 m
+    free[200, 395:] = True                     # gap at y = 19.5 m
+    core = AutonomyCore(AutonomyConfig(plan_margin=2.0))
+    p = core._global_path(free, spec, np.array([-2.0, 0.0]), np.array([2.0, 0.0]))
+    assert p is not None and p[:, 1].max() > 19.0          # detour through the far gap (full-map fallback)
+    free[200, 395:] = False
+    free[200, 205:208] = True                  # gap at y ~ 0.5 m, inside the window
+    p = core._global_path(free, spec, np.array([-2.0, 0.0]), np.array([2.0, 0.0]))
+    assert p is not None and p[:, 1].max() < 2.0
+
+
 @pytest.mark.slow
 def test_autonomy_goto_with_vfh_reaches_goal_without_collision(small_scene):
     from dn_core.planning.distance import DistanceField, nearest_free_cell

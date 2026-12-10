@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 
 import numpy as np
 
@@ -174,13 +175,20 @@ class PX4BridgeNode(Node):
 
     def _publish_status(self):
         now = self._now()
-        st = {"mode": self.exec.mode.value, "engaged": self.exec.engaged, "nav_state": self.nav_state_raw,
+        mode = self.exec.mode.value
+        if mode != getattr(self, "_last_mode", None):
+            self._last_mode, self._mode_since = mode, time.time()
+        commanding = mode in ("mission", "takeoff", "hover_failsafe", "landing", "prestream", "arming")
+        st = {"mode": mode, "engaged": self.exec.engaged, "nav_state": self.nav_state_raw,
               "armed": self.armed, "streaming": bool(getattr(self, "streaming", False)),
               "estimate_age": None if self.est_stamp is None else round(now - self.est_stamp, 3),
               "setpoint_age": None if self.sp is None else round(now - self.sp.stamp, 3),
               "position": None if self.position is None else [round(float(v), 3) for v in self.position],
               "n_odom": self.n_odom,
-              "events": [{"t": t, "text": e} for t, e in self.exec.events[-15:]]}
+              "events": [{"t": t, "text": e} for t, e in self.exec.events[-15:]],
+              # GCS interface v1 (additive, docs/GCS_INTERFACE.md)
+              "iface": 1, "node": self.get_name(), "stamp": time.time(), "mode_since": self._mode_since,
+              "in_control": "autonomy" if commanding and self.nav_state in ("offboard", "auto_land") else "pilot"}
         self.pub_status.publish(String(data=json.dumps(st)))
 
     def _command(self, command, p1, p2, ts_us):

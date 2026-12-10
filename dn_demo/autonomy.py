@@ -24,11 +24,12 @@ from dataclasses import dataclass
 import numpy as np
 
 from dn_core.geometry import angle_diff
+from dn_core.grid import GridSpec
 from dn_core.interfaces import DepthPoints, Frame, StateEstimate, VelocitySetpoint
 from dn_core.mapping.world_model import WorldModel
 from dn_core.perception.range_map import LocalObstacleMemory
 from dn_core.planning.candidates import Candidate, CandidateGenerator
-from dn_core.planning.distance import DistanceField, nearest_free_cell, shortcut_path
+from dn_core.planning.distance import DistanceField, clearance_map, nearest_free_cell, shortcut_path
 from dn_core.planning.envelope import FlightEnvelope
 from dn_core.planning.planners import ClassicalPlanner, PlannerContext
 from dn_core.policy.local_nav_io import BaselineRuntime, LocalNavObsBuilder
@@ -36,6 +37,38 @@ from dn_demo.modules import BEHAVIOURS, list_avoidance, load_avoidance
 from dn_demo.sensing import tier1_rig_config
 from dn_sim.sensors.depth import camera_rotation
 from dn_sim.sensors.detector import DetectorConfig
+
+GCS_IFACE = 1          # major version of the GCS <-> drone ROS interface (docs/GCS_INTERFACE.md)
+
+
+def plan_window(spec: GridSpec, a, b, margin: float):
+    """Cell window ((i0, i1, j0, j1), sub-GridSpec) covering the bounding box of the points a, b plus
+    `margin` m, clipped to the grid; None if it would be the whole grid anyway."""
+    lo = np.minimum(np.asarray(a, float)[:2], np.asarray(b, float)[:2]) - margin
+    hi = np.maximum(np.asarray(a, float)[:2], np.asarray(b, float)[:2]) + margin
+    i0, j0 = (int(v) for v in np.maximum(spec.world_to_cell(lo), 0))
+    i1, j1 = (int(v) + 1 for v in spec.world_to_cell(hi))
+    i1, j1 = min(i1, spec.shape[0]), min(j1, spec.shape[1])
+    if i0 >= i1 or j0 >= j1 or (i0 == 0 and j0 == 0 and i1 == spec.shape[0] and j1 == spec.shape[1]):
+        return None
+    sub = GridSpec((spec.origin[0] + i0 * spec.resolution, spec.origin[1] + j0 * spec.resolution),
+                   spec.resolution, (i1 - i0, j1 - j0))
+    return (i0, i1, j0, j1), sub
+
+
+def segment_free(free: np.ndarray, spec: GridSpec, a, b, *, skip: float = 0.0, step: float = 0.05) -> bool:
+    """True if the straight segment a -> b stays in `free` cells (outside the grid counts as free - the
+    planner treats unknown as free), ignoring the first `skip` m (the drone itself may already be inside the
+    inflated obstacle margin)."""
+    a, b = np.asarray(a, float)[:2], np.asarray(b, float)[:2]
+    d = float(np.linalg.norm(b - a))
+    if d <= skip:
+        return True
+    s = np.arange(skip, d + 1e-9, step)
+    pts = a[None] + (b - a)[None] * (s / d)[:, None]
+    ij = spec.world_to_cell(pts)
+    inb = spec.in_bounds(ij)
+    return bool(free[ij[inb, 0], ij[inb, 1]].all())
 
 
 def body_rotation(q_wxyz) -> np.ndarray:
@@ -51,6 +84,7 @@ class AutonomyConfig:
     cruise_z: float = 1.3
     map_half_extent: float = 20.0
     subgoal_dist: float = 3.0
+    subgoal_min: float = 0.6          # line-of-sight sub-goal: never closer than this along the path
     arrive_radius: float = 0.35
     hold_kp: float = 0.8
     hold_vmax: float = 0.6
@@ -59,11 +93,26 @@ class AutonomyConfig:
     wm_period: float = 0.1            # integrate depth into the world model at <= 10 Hz
     min_map_z: float = 0.4            # m above the take-off spot
     max_state_age: float = 0.3
-    yaw_slow_angle: float = 1.2       # slow down while the camera turns more than this towards travel
+    yaw_slow_angle: float = 0.8       # slow down while the camera turns more than this towards travel
+                                      # (the depth camera looks ahead ~+-43 deg: do not fly into unseen space)
+    plan_margin: float = 4.0          # global path: search window = start/goal bounding box + this (m)
+    path_comfort: float = 0.45        # global path: prefer this much more than the inflation radius ...
+    path_comfort_cost: float = 4.0    # ... a cell at the inflation boundary costs (1 + this) x its length
+    narrow_speed: float = 0.6         # m/s max closer than inflation + path_comfort to a mapped obstacle
     task: str = "local_nav"
 
 
 class AutonomyCore:
+    @property
+    def behaviour(self) -> str:
+        return self._behaviour
+
+    @behaviour.setter
+    def behaviour(self, name: str):
+        if getattr(self, "_behaviour", None) != name:
+            self.behaviour_since = time.time()
+        self._behaviour = name
+
     def __init__(self, cfg: AutonomyConfig | None = None, *, loader=load_avoidance, clock=time.monotonic):
         self.cfg = cfg or AutonomyConfig()
         self.loader = loader
@@ -100,6 +149,10 @@ class AutonomyCore:
         self.step_count = 0
         self.last_plan_ms = 0.0
         self._last_wm = -1e9
+        # GCS interface v1 extras (docs/GCS_INTERFACE.md): wall-clock "since" stamps, candidates, errors
+        self.avoidance_since = time.time()
+        self.last_candidates: list[dict] = []
+        self.last_error: str | None = None
 
     # ------------------------------------------------------------------ inputs
     def reset_map(self):
@@ -111,6 +164,8 @@ class AutonomyCore:
             self.planner = ClassicalPlanner()
             self.rng = np.random.default_rng(0)
             self.builder.reset()
+            self._plan_free = (None, None)       # planner free space of the last plan (sub-goal line of sight)
+            self._plan_clearance = None          # distance to the nearest mapped obstacle (m) of the last plan
 
     def on_state(self, st: StateEstimate):
         with self.lock:
@@ -195,10 +250,12 @@ class AutonomyCore:
                     self.avoidance_id, self.avoidance_path, self.avoidance_error = module_id, \
                         (str(path) if path else None), None
                     self.avoidance_source = source
+                    self.avoidance_since = time.time()
                     self._event(f"avoidance -> {module_id}" + (f" ({path})" if path else ""))
             except Exception as err:  # noqa: BLE001 - report and keep the previous layer
                 with self.lock:
                     self.avoidance_error = f"{module_id}: {err}"
+                    self.last_error = self.avoidance_error
                     self._event(f"avoidance {module_id} NOT loaded: {err}")
             finally:
                 with self.lock:
@@ -275,6 +332,13 @@ class AutonomyCore:
                 yaw_sp = math.atan2(self.goal_look_at[1] - pos[1], self.goal_look_at[0] - pos[0])
             if abs(float(angle_diff(yaw_sp, yaw))) > self.cfg.yaw_slow_angle:
                 v[:2] *= 0.3                           # let the camera look where we go first
+            # narrow places (closer to a mapped obstacle than the comfort distance, e.g. doors): slow, so the
+            # drone does not overshoot into the jamb
+            c = self._clearance_at(pos)
+            sp_xy = float(np.linalg.norm(v[:2]))
+            if c is not None and c < self.env.inflation_radius + self.cfg.path_comfort \
+                    and sp_xy > self.cfg.narrow_speed:
+                v[:2] *= self.cfg.narrow_speed / sp_xy
             self.last_v = v
             return VelocitySetpoint(stamp=now, velocity=v, frame=Frame.WORLD, yaw=yaw_sp)
 
@@ -323,6 +387,15 @@ class AutonomyCore:
         self.goal, self.path = None, None
         return self._hold_sp(now, pos)
 
+    def _clearance_at(self, pos: np.ndarray) -> float | None:
+        clr, spec = self._plan_clearance, self._plan_free[1]
+        if clr is None or spec is None:
+            return None
+        ij = spec.world_to_cell(np.asarray(pos, float)[:2])
+        if not spec.in_bounds(ij):
+            return None
+        return float(clr[int(ij[0]), int(ij[1])])
+
     def _current_subgoal(self, pos: np.ndarray) -> np.ndarray:
         z = self.cfg.cruise_z if self.goal is None else float(self.goal[2])
         path = self.path
@@ -331,20 +404,30 @@ class AutonomyCore:
             d = float(np.linalg.norm(g))
             xy = pos[:2] + g * min(1.0, self.cfg.subgoal_dist / max(d, 1e-6))
             return np.array([xy[0], xy[1], z])
-        # closest point on the path, then walk subgoal_dist further along it
+        # closest point on the path, then walk up to subgoal_dist further along it - but only as far as the
+        # straight line from the drone stays in the planner's free space (no corner cutting at doors and
+        # furniture: the local layer flies straight at the sub-goal)
         seg = np.diff(path, axis=0)
         L = np.maximum(np.linalg.norm(seg, axis=1), 1e-9)
         t = np.clip(np.einsum("ij,ij->i", pos[None, :2] - path[:-1], seg) / L ** 2, 0, 1)
         proj = path[:-1] + seg * t[:, None]
         k = int(np.argmin(np.linalg.norm(proj - pos[None, :2], axis=1)))
-        s = float(t[k] * L[k]) + self.cfg.subgoal_dist
         cum = np.concatenate([[0.0], np.cumsum(L[k:])])
-        j = int(np.searchsorted(cum, s, side="right")) - 1
-        if j >= len(L) - k:
-            xy = path[-1]
-        else:
-            frac = (s - cum[j]) / L[k + j]
-            xy = path[k + j] + seg[k + j] * frac
+
+        def along(ahead: float) -> np.ndarray:
+            s = float(t[k] * L[k]) + ahead
+            j = int(np.searchsorted(cum, s, side="right")) - 1
+            if j >= len(L) - k:
+                return path[-1]
+            return path[k + j] + seg[k + j] * ((s - cum[j]) / L[k + j])
+
+        xy = along(self.cfg.subgoal_dist)
+        free, spec = self._plan_free
+        if free is not None and spec is not None:
+            ahead = self.cfg.subgoal_dist
+            while ahead > self.cfg.subgoal_min and not segment_free(free, spec, pos[:2], xy, skip=0.35):
+                ahead -= 0.1
+                xy = along(ahead)
         return np.array([xy[0], xy[1], z])
 
     # ------------------------------------------------------------------ planning (slow)
@@ -357,6 +440,7 @@ class AutonomyCore:
             pos, yaw = np.asarray(st.position, dtype=float), st.yaw
             occ = self.wm.occ
             free = occ.traversable(unknown_is_free=True).copy()
+            occupied = occ.occupied_mask().copy()
             spec = occ.spec
             need_candidate = behaviour == "search" and self.candidate is None and self.look_until is None
         if need_candidate:
@@ -364,12 +448,17 @@ class AutonomyCore:
                 cands, _ = self.cand_gen.generate(self.wm, pos, yaw, self.rng)
             cands = [c for c in cands if c.kind != "fallback"] or cands
             self.n_candidates = len(cands)
+            self.last_candidates = [{"x": round(float(c.position[0]), 3), "y": round(float(c.position[1]), 3),
+                                     "yaw": round(float(c.yaw), 3), "kind": c.kind, "selected": False}
+                                    for c in cands[:40]]
             if not cands:
                 with self.lock:
                     self._enter_hold("search: no candidates left")
                 return
             idx = self.planner.select(PlannerContext(now, pos, yaw, cands, self.wm))
             cd = cands[idx]
+            if idx < len(self.last_candidates):
+                self.last_candidates[idx]["selected"] = True
             with self.lock:
                 if self.behaviour != "search":
                     return
@@ -384,20 +473,55 @@ class AutonomyCore:
             goal = None if self.goal is None else self.goal.copy()
         if goal is None:
             return
-        path = None
-        start = nearest_free_cell(free, spec.world_to_cell(pos[:2]), 8)
-        target = nearest_free_cell(free, spec.world_to_cell(goal[:2]), 10)
-        if start is not None and target is not None:
-            cells = DistanceField(free, spec, start).path_to(target)
-            if cells is not None and len(cells) >= 2:
-                pts = spec.cell_to_world(np.asarray(cells))
-                pts[0] = pos[:2]
-                pts[-1] = goal[:2]
-                path = shortcut_path(free, spec, pts)
+        clearance = clearance_map(occupied, spec.resolution)
+        path = self._global_path(free, spec, pos[:2], goal[:2], clearance=clearance)
         with self.lock:
             if self.goal is not None and np.allclose(self.goal, goal):
                 self.path = path
+            # the sub-goal's line of sight is checked against the comfortable free space (see _global_path)
+            comfy = free & (clearance >= self.env.inflation_radius + self.cfg.path_comfort)
+            self._plan_free = (comfy, spec)
+            self._plan_clearance = clearance
             self.last_plan_ms = 1000 * (time.perf_counter() - t0)
+
+    def _global_path(self, free: np.ndarray, spec, start_xy, goal_xy,
+                     clearance: np.ndarray | None = None) -> np.ndarray | None:
+        """Shortest path on the world model (unknown = free), first inside a window around start and goal
+        (`plan_margin` m around their bounding box - a full-map Dijkstra on the 40 x 40 m map took 0.7-0.8 s
+        under load and, every 0.5 s, starved the status/command callbacks and the control step), then on
+        the whole map if the window has no path.
+
+        With `clearance` (m from every cell to the nearest occupied cell) the path keeps a comfort distance
+        where there is room: cells closer than inflation + `path_comfort` cost up to 1 + `path_comfort_cost`
+        times more, and the path is only shortcut through cells with that comfort distance (a shortest path
+        hugs the inflated obstacle boundary at exactly robot radius + 0.1 m, which the SIH estimator error
+        and the tracking overshoot ate up: GT clearance < 0 next to furniture)."""
+        m = self.cfg.plan_margin
+        win = plan_window(spec, start_xy, goal_xy, m) if m > 0 else None
+        comfort = self.env.inflation_radius + self.cfg.path_comfort
+        for w in ([win] if win is not None else []) + [None]:
+            if w is None:
+                f, s, c = free, spec, clearance
+            else:
+                (i0, i1, j0, j1), s = w
+                f = free[i0:i1, j0:j1]
+                c = None if clearance is None else clearance[i0:i1, j0:j1]
+            start = nearest_free_cell(f, s.world_to_cell(np.asarray(start_xy)), 8)
+            target = nearest_free_cell(f, s.world_to_cell(np.asarray(goal_xy)), 10)
+            if start is None or target is None:
+                continue
+            weights = soft = None
+            if c is not None and self.cfg.path_comfort > 0:
+                lack = np.clip((comfort - c) / self.cfg.path_comfort, 0.0, 1.0)
+                weights = 1.0 + self.cfg.path_comfort_cost * lack
+                soft = f & (c >= comfort)
+            cells = DistanceField(f, s, start, weights=weights).path_to(target)
+            if cells is not None and len(cells) >= 2:
+                pts = s.cell_to_world(np.asarray(cells))
+                pts[0] = start_xy
+                pts[-1] = goal_xy
+                return shortcut_path(f if soft is None else soft, s, pts)
+        return None
 
     # ------------------------------------------------------------------ status
     def _event(self, text: str):
@@ -417,7 +541,38 @@ class AutonomyCore:
                 "n_candidates": self.n_candidates, "v_cmd": r(self.last_v), "action": r(self.last_action),
                 "known_area_m2": round(float(self.wm.occ.known_area()), 1), "plan_ms": round(self.last_plan_ms, 1),
                 "events": list(self.events)[-25:],
+                # GCS interface v1 (additive, docs/GCS_INTERFACE.md)
+                "iface": GCS_IFACE, "behaviour_since": self.behaviour_since, "avoidance_since": self.avoidance_since,
+                "behaviours": list(BEHAVIOURS), "candidates": list(self.last_candidates),
+                "seen_area_m2": round(float(self.wm.coverage.seen.sum()) * self.wm.coverage.spec.resolution ** 2, 1),
+                "shield": {"interventions": getattr(self.runtime, "interventions", None),
+                           "steps": getattr(self.runtime, "steps", None)},
+                "last_error": self.last_error,
             }
+
+    def coverage_grid(self, factor: int = 1) -> dict:
+        """Coverage for display (GCS interface v1): int8 grid, row-major over (ix, iy): -1 = no depth
+        surface known, 0 = surface known but not yet seen by the RGB camera within detection range,
+        100 = seen."""
+        with self.lock:
+            cov = self.wm.coverage
+            seen, surface, spec = cov.seen.copy(), cov.surface.copy(), cov.spec
+        nx, ny = seen.shape[0] // factor, seen.shape[1] // factor
+        s = seen[:nx * factor, :ny * factor].reshape(nx, factor, ny, factor).any(axis=(1, 3))
+        k = surface[:nx * factor, :ny * factor].reshape(nx, factor, ny, factor).any(axis=(1, 3))
+        g = np.full((nx, ny), -1, dtype=np.int8)
+        g[k] = 0
+        g[s] = 100
+        return {"origin": [float(spec.extent[0]), float(spec.extent[1])], "resolution": spec.resolution * factor,
+                "shape": [nx, ny], "data": g}
+
+    def objects(self) -> list[dict]:
+        """Object (bear) belief hypotheses (GCS interface v1). Empty without a detector."""
+        with self.lock:
+            hyps = list(self.wm.belief.hypotheses.values())
+        return [{"id": int(h.id), "class": h.class_name, "position": [round(float(v), 3) for v in h.position],
+                 "confidence": round(float(h.confidence), 3), "confirmed": bool(h.confirmed),
+                 "n_detections": int(h.n_detections)} for h in hyps]
 
     def map_grid(self, factor: int = 2) -> dict:
         """Occupancy for display: int8 grid (-1 unknown, 0 free, 100 occupied), row-major over (ix, iy)

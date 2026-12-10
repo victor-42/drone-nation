@@ -29,6 +29,7 @@ from scipy.spatial.transform import Rotation
 from dn_core.config import REPO_ROOT
 from dn_core.interfaces import StateEstimate
 from dn_sim.scenes.export import build_usd_stage, scene_to_dict
+from dn_sim.scenes.spawn import takeoff_position  # noqa: F401  (moved; re-exported for old imports)
 from dn_sim.vehicle.airframe import AirframeParams, pegasus_aos7, pegasus_x500
 
 
@@ -178,26 +179,31 @@ def spawn_vehicle(name: str, stage_path: str, vehicle_id: int, position, yaw: fl
 def scene_usd(scene, out_dir: str | Path | None = None) -> Path:
     out = Path(out_dir or Path(os.environ.get("DN_RUNS_DIR", REPO_ROOT / "runs")) / "scenes" / "usd")
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"scene_{scene.seed}_{scene.split}_v2.usda"      # v2: default prim /World
-    if not path.exists():
-        build_usd_stage(scene_to_dict(scene), path)
+    path = out / f"scene_{scene.seed}_{scene.split}_v3.usda"  # v2: default prim /World; v3: bear prims + semantics
+    # Always rebuild and replace the cached file when its content differs: a cache keyed only on the file
+    # name kept stale geometry (e.g. older bear placeholders) after export.py changed.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.usda")
+    build_usd_stage(scene_to_dict(scene), tmp)
+    if path.exists() and path.read_bytes() == tmp.read_bytes():
+        tmp.unlink()
+    else:
+        os.replace(tmp, path)
     return path
 
 
-def takeoff_position(scene, radius: float = 0.5) -> np.ndarray:
-    """Nearest floor spot to the scene start with nothing (not even low furniture) within `radius`.
-    Scene starts are chosen for cruise height and can be above a low box; spawning a vehicle inside a
-    collider makes PhysX push it out violently and PX4's EKF rejects the IMU."""
-    from scipy.ndimage import distance_transform_edt
-    occupied = scene.height > 0.02
-    clear = distance_transform_edt(~occupied) * scene.spec.resolution
-    ok = clear >= radius
-    ij = np.argwhere(ok)
-    if len(ij) == 0:
-        raise RuntimeError("no free take-off spot in the scene")
-    xy = scene.spec.cell_to_world(ij)
-    k = int(np.argmin(np.linalg.norm(xy - scene.start_position[:2], axis=1)))
-    return xy[k]
+def add_scene(scene, prim_path: str = "/World/DNScene"):
+    """Reference the scene USD into the current Kit stage and add the demo lighting (dome + sun) and a
+    safety ground plane. Used by make_world and by tools/render_bears.py (same code path as the demo)."""
+    stage = omni.usd.get_context().get_stage()
+    usd = scene_usd(scene)
+    add_reference_to_stage(str(usd), prim_path)
+    if not stage.GetPrimAtPath(f"{prim_path}/Scene/floor").IsValid():
+        raise RuntimeError(f"scene USD did not load: {usd}")
+    from isaacsim.core.api.objects import GroundPlane
+    GroundPlane("/World/ground", size=60.0, z_position=-0.002)          # safety net below the scene floor
+    UsdLux.DomeLight.Define(stage, "/World/DomeLight").CreateIntensityAttr(600.0)
+    UsdLux.DistantLight.Define(stage, "/World/Sun").CreateIntensityAttr(700.0)
+    return usd
 
 
 def make_world(scene=None, vehicle: str = DEFAULT_VEHICLE, *, px4_dir: str | None = None, vehicle_id: int = 0,
@@ -209,15 +215,14 @@ def make_world(scene=None, vehicle: str = DEFAULT_VEHICLE, *, px4_dir: str | Non
     pg = PegasusInterface()
     pg._world = World(**pg._world_settings)
     world = pg.world
-    stage = omni.usd.get_context().get_stage()
     if scene is not None:
-        add_reference_to_stage(str(scene_usd(scene)), "/World/DNScene")
-        if not stage.GetPrimAtPath("/World/DNScene/Scene/floor").IsValid():
-            raise RuntimeError(f"scene USD did not load: {scene_usd(scene)}")
-    from isaacsim.core.api.objects import GroundPlane
-    GroundPlane("/World/ground", size=60.0, z_position=-0.002)          # safety net below the scene floor
-    UsdLux.DomeLight.Define(stage, "/World/DomeLight").CreateIntensityAttr(600.0)
-    UsdLux.DistantLight.Define(stage, "/World/Sun").CreateIntensityAttr(700.0)
+        add_scene(scene)
+    else:
+        from isaacsim.core.api.objects import GroundPlane
+        stage = omni.usd.get_context().get_stage()
+        GroundPlane("/World/ground", size=60.0, z_position=-0.002)
+        UsdLux.DomeLight.Define(stage, "/World/DomeLight").CreateIntensityAttr(600.0)
+        UsdLux.DistantLight.Define(stage, "/World/Sun").CreateIntensityAttr(700.0)
     if start is None:
         start = takeoff_position(scene) if scene is not None else (0.0, 0.0)
     if start_yaw is None:

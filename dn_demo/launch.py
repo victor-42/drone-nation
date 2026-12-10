@@ -36,6 +36,26 @@ def udp_port_free(port: int, host: str = "0.0.0.0") -> bool:
         s.close()
 
 
+def tcp_port_free(port: int, host: str = "127.0.0.1") -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def find_zenoh_bridge() -> str | None:
+    """zenoh-bridge-ros2dds for the desktop GCS link: $DN_ZENOH_BRIDGE, ~/dn_stack/bin, or PATH."""
+    import shutil
+    for cand in (os.environ.get("DN_ZENOH_BRIDGE"), str(Path.home() / "dn_stack" / "bin" / "zenoh-bridge-ros2dds")):
+        if cand and os.access(cand, os.X_OK):
+            return cand
+    return shutil.which("zenoh-bridge-ros2dds")
+
+
 def isaac_env() -> dict:
     """Environment for Isaac Sim: no ROS (Isaac's own ROS 2 bridge must not pick up the system Humble)."""
     env = {k: v for k, v in os.environ.items() if k not in ROS_VARS}
@@ -58,6 +78,7 @@ class Launcher:
         self.lock = threading.Lock()
         self.shutdown_requested = threading.Event()
         self.server = None
+        self.zenoh_bin = None if getattr(args, "no_zenoh", True) else find_zenoh_bridge()
 
     # ------------------------------------------------------------------ specs
     def spec(self, name: str, seed: int | None = None, split: str | None = None) -> ProcSpec:
@@ -66,6 +87,14 @@ class Launcher:
         if name == "xrce":
             return ProcSpec("xrce", ["MicroXRCEAgent", "udp4", "-p", str(8888 + inst)], env=env,
                             stop_signal=signal.SIGTERM, stop_timeout=3)
+        if name == "sim" and getattr(self.args, "sim", "isaac") == "sih":
+            cmd = [self.py, "-m", "dn_demo.sih_app", "--seed", str(seed), "--instance", str(inst)]
+            if split:
+                cmd += ["--split", split]
+            return ProcSpec("sim", cmd, env=env, cwd=str(REPO), stop_timeout=8)
+        if name == "zenoh":
+            cmd = [self.zenoh_bin, "-c", str(REPO / "configs" / "zenoh" / "bridge.json5"), "-l", self.args.zenoh_listen]
+            return ProcSpec("zenoh", cmd, env=env, stop_signal=signal.SIGTERM, stop_timeout=3)
         if name == "sim":
             cmd = [self.isaac_py, "-m", "dn_demo.sim_app", "--seed", str(seed), "--camera", self.args.camera,
                    "--rtf", str(self.args.rtf), "--render-hz", str(self.args.render_hz),
@@ -80,7 +109,7 @@ class Launcher:
         ros_args = []
         if name == "autonomy" and self.args.avoidance != "vfh":
             ros_args += ["-p", f"avoidance:={self.args.avoidance}"]
-        if name in ("bridge", "autonomy") and inst > 0:       # PX4 instance i: /px4_i/fmu/...
+        if name in ("bridge", "autonomy", "depth") and inst > 0:       # PX4 instance i: /px4_i/fmu/...
             ros_args += ["-p", f"fmu_prefix:=/px4_{inst}/fmu"]
         if name == "bridge" and inst > 0:                      # MAV_SYS_ID of instance i = i + 1
             ros_args += ["-p", f"target_system:={inst + 1}"]
@@ -96,7 +125,22 @@ class Launcher:
         else:
             self.message = f"udp {xport} busy: using the XRCE-DDS agent that is already running"
             print(f"[launch] {self.message}", flush=True)
+        self._start_zenoh()
         self._start_scene(seed, split)
+
+    def _start_zenoh(self):
+        """zenoh-bridge-ros2dds = the desktop GCS's ROS link (optional; the demo works without it)."""
+        if self.args.no_zenoh:
+            return
+        if not self.zenoh_bin:
+            print("[launch] zenoh-bridge-ros2dds not found ($DN_ZENOH_BRIDGE, ~/dn_stack/bin): desktop GCS ROS "
+                  "link disabled (tools/setup_gcs.sh installs it)", flush=True)
+            return
+        port = int(self.args.zenoh_listen.rsplit(":", 1)[-1])
+        if not tcp_port_free(port):
+            print(f"[launch] tcp {port} busy: using the Zenoh bridge/router that is already running", flush=True)
+            return
+        self.sup.start(self.spec("zenoh"))
 
     def _start_scene(self, seed: int, split: str | None):
         self.state = "sim starting"
@@ -141,6 +185,9 @@ class Launcher:
 
     def restart_node(self, name: str) -> dict:
         """Restart one ROS 2 node (e.g. after editing its code) without touching the simulator."""
+        if name == "zenoh" and self.zenoh_bin and not self.args.no_zenoh:
+            threading.Thread(target=self.sup.restart, args=(self.spec("zenoh"),), daemon=True).start()
+            return {"ok": True}
         if name not in ("bridge", "autonomy", "depth"):
             return {"ok": False, "error": f"cannot restart {name!r} alone (use the scene restart for the sim)"}
         threading.Thread(target=self.sup.restart, args=(self.spec(name),), daemon=True).start()
@@ -153,7 +200,7 @@ class Launcher:
 
     def stop_all(self):
         self.state = "stopping"
-        for n in ("autonomy", "depth", "bridge", "sim", "xrce"):
+        for n in ("autonomy", "depth", "bridge", "sim", "zenoh", "xrce"):
             self.sup.stop(n)
         self.state = "stopped"
 
@@ -178,7 +225,15 @@ def main(argv=None):
     ap.add_argument("--no-profile", action="store_true", help="do not write the indoor parameter profile on connect")
     ap.add_argument("--gcs-url", default="udpout:127.0.0.1:18570",
                     help="MAVLink GCS link of PX4 instance 0 (pymavlink URL)")
-    ap.add_argument("--no-gcs", action="store_true", help="do not open the MAVLink GCS link (e.g. QGC owns 14550)")
+    ap.add_argument("--no-gcs", action="store_true",
+                    help="do not open the MAVLink GCS link (the desktop GCS or QGC talks to PX4 instead)")
+    ap.add_argument("--no-zenoh", action="store_true",
+                    help="do not start zenoh-bridge-ros2dds (the desktop GCS's ROS link)")
+    ap.add_argument("--zenoh-listen", default="tcp/127.0.0.1:7447",
+                    help="Zenoh endpoint of the bridge (tcp/0.0.0.0:7447 = reachable from other machines)")
+    ap.add_argument("--sim", choices=["isaac", "sih"], default="isaac",
+                    help="simulator backend: isaac (Isaac Sim + Pegasus, GPU) | sih (PX4's built-in SIH physics, "
+                         "no GPU, no rendering, no scene collisions - for GCS/link work)")
     ap.add_argument("--vehicle", choices=["aos7", "x500", "iris"], default="aos7",
                     help="Pegasus vehicle preset (aos7 = AOS 7 EVO on airframe 22002_dn_aos7, ADR 0009)")
     ap.add_argument("--instance", type=int, default=0,

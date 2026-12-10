@@ -8,6 +8,10 @@ Publishes   /dn/velocity_setpoint        geometry_msgs/TwistStamped (world ENU) 
             /dn/yaw_setpoint             std_msgs/Float64 (ENU yaw, NaN = none)
             /dn/autonomy/status          std_msgs/String JSON at 4 Hz (also lists the available modules)
             /dn/autonomy/map             nav_msgs/OccupancyGrid at 1 Hz (world model, for the UI / rviz)
+            /dn/autonomy/coverage        nav_msgs/OccupancyGrid at 0.5 Hz (100 = seen by the camera)
+            /dn/autonomy/objects         std_msgs/String JSON at 1 Hz (object belief hypotheses)
+            /dn/gcs/pong                 std_msgs/String JSON, reply to {"op": "ping"} (GCS link RTT)
+The status/objects/coverage/pong formats are the GCS interface v1 (docs/GCS_INTERFACE.md).
 
 The node never talks to PX4 directly: the bridge's executive decides whether the setpoints are used
 (only in OFFBOARD). Run:  python -m dn_ros.nodes.autonomy_node
@@ -33,7 +37,7 @@ except ImportError as err:  # pragma: no cover
     raise ImportError("dn_ros.nodes.autonomy_node needs rclpy and px4_msgs (see docs/DEMO.md)") from err
 
 from dn_core.interfaces import StateEstimate
-from dn_demo.autonomy import AutonomyConfig, AutonomyCore
+from dn_demo.autonomy import GCS_IFACE, AutonomyConfig, AutonomyCore
 from dn_demo.sensing import unpack_depth_frames
 from dn_ros.nodes.px4_bridge_node import PX4_SUB_QOS
 from dn_ros.px4_frames import frd_to_flu, ned_to_enu, quat_ned_frd_to_enu_flu
@@ -48,6 +52,9 @@ class AutonomyNode(Node):
         fmu = str(self.get_parameter("fmu_prefix").value).rstrip("/")
         self.core = AutonomyCore(AutonomyConfig(cruise_z=float(self.get_parameter("cruise_z").value)))
         fast, slow = MutuallyExclusiveCallbackGroup(), MutuallyExclusiveCallbackGroup()
+        # the global planner gets its own group: a slow plan must not delay the status, ping replies and
+        # GCS commands (it did: 5-7 s status gaps at every go-to)
+        planning = MutuallyExclusiveCallbackGroup()
         self.create_subscription(VehicleOdometry, f"{fmu}/out/vehicle_odometry", self._on_odom, PX4_SUB_QOS,
                                  callback_group=fast)
         self.create_subscription(PointCloud2, "/dn/sensor/depth", self._on_depth, 5, callback_group=fast)
@@ -56,10 +63,16 @@ class AutonomyNode(Node):
         self.pub_yaw = self.create_publisher(Float64, "/dn/yaw_setpoint", 10)
         self.pub_status = self.create_publisher(String, "/dn/autonomy/status", 10)
         self.pub_map = self.create_publisher(OccupancyGrid, "/dn/autonomy/map", 1)
+        # GCS interface v1 (docs/GCS_INTERFACE.md): coverage grid, object hypotheses, ping replies
+        self.pub_coverage = self.create_publisher(OccupancyGrid, "/dn/autonomy/coverage", 1)
+        self.pub_objects = self.create_publisher(String, "/dn/autonomy/objects", 1)
+        self.pub_pong = self.create_publisher(String, "/dn/gcs/pong", 10)
         self.create_timer(0.05, self._step, callback_group=fast)
-        self.create_timer(0.5, self._plan, callback_group=slow)
+        self.create_timer(0.5, self._plan, callback_group=planning)
         self.create_timer(0.25, self._status, callback_group=slow)
         self.create_timer(1.0, self._map, callback_group=slow)
+        self.create_timer(2.0, self._coverage, callback_group=slow)
+        self.create_timer(1.0, self._objects, callback_group=slow)
         self.create_timer(10.0, self._refresh, callback_group=slow)
         self.n_depth = 0
         self.step_ms = 0.0
@@ -99,6 +112,10 @@ class AutonomyNode(Node):
             return
         if cmd.get("op") in ("engage", "disengage", "start", "land"):
             return                          # executive commands, handled by the bridge
+        if cmd.get("op") == "ping":         # GCS round-trip measurement (GCS interface v1)
+            self.pub_pong.publish(String(data=json.dumps(
+                {"iface": GCS_IFACE, "id": cmd.get("id"), "t": cmd.get("t"), "node": self.get_name()})))
+            return
         res = self.core.command(cmd)
         self.get_logger().info(f"command {cmd} -> {res}")
 
@@ -130,19 +147,29 @@ class AutonomyNode(Node):
         st = self.core.status()
         st.update({"n_depth": self.n_depth, "step_ms": round(self.step_ms, 2),
                    "odom_age": None if self.last_odom is None else round(self._now() - self.last_odom, 3),
-                   "modules": self.core.modules})
+                   "modules": self.core.modules, "node": self.get_name(), "stamp": time.time()})
         self.pub_status.publish(String(data=json.dumps(st, default=float)))
 
-    def _map(self):
-        g = self.core.map_grid()
+    def _grid_msg(self, g: dict) -> OccupancyGrid:
         m = OccupancyGrid()
         m.header.stamp = self.get_clock().now().to_msg()
         m.header.frame_id = "dn_local"
         m.info.resolution = float(g["resolution"])
         m.info.width, m.info.height = int(g["shape"][0]), int(g["shape"][1])
         m.info.origin.position.x, m.info.origin.position.y = (float(v) for v in g["origin"])
+        m.info.origin.orientation.w = 1.0
         m.data = g["data"].T.reshape(-1).astype(np.int8).tolist()     # row-major, x fastest
-        self.pub_map.publish(m)
+        return m
+
+    def _map(self):
+        self.pub_map.publish(self._grid_msg(self.core.map_grid()))
+
+    def _coverage(self):
+        self.pub_coverage.publish(self._grid_msg(self.core.coverage_grid()))
+
+    def _objects(self):
+        self.pub_objects.publish(String(data=json.dumps(
+            {"iface": GCS_IFACE, "stamp": time.time(), "frame": "dn_local", "objects": self.core.objects()})))
 
     def _refresh(self):
         try:
@@ -154,7 +181,7 @@ class AutonomyNode(Node):
 def main():  # pragma: no cover
     rclpy.init()
     node = AutonomyNode()
-    ex = MultiThreadedExecutor(num_threads=3)
+    ex = MultiThreadedExecutor(num_threads=4)
     ex.add_node(node)
     try:
         ex.spin()
