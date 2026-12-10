@@ -88,6 +88,9 @@ param set-default MPC_ACC_HOR 3.0
 param set-default MPC_ACC_HOR_MAX 3.0
 param set-default MPC_XY_CRUISE 2.0
 param set-default MPC_VEL_MANUAL 2.0
+# Position mode: direct stick -> velocity. The v1.14 default (4, acceleration based) gave only ~0.1 m/s for a
+# 0.6 forward stick on the AOS 7 in SITL (dn-gcs-cli flight "manual" step); 0 reached 0.7 m in 2.5 s.
+param set-default MPC_POS_MODE 0
 param set-default MPC_Z_V_AUTO_UP 1.0
 param set-default MPC_Z_V_AUTO_DN 0.7
 param set-default MPC_TKO_SPEED 1.0
