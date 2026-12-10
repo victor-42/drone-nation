@@ -3,13 +3,14 @@
 //!
 //!   dn-gcs-cli flight --profile sim --out report.json      # scripted flight against the running demo
 //!   dn-gcs-cli probe --secs 5                              # one JSON snapshot of all links
+//!   dn-gcs-cli --profile sih goto --to 2.78,6.73 --out r.json   # autonomy go-to flight (map click path)
 //!   dn-gcs-cli fake-px4 --listen 127.0.0.1:18570           # serve the fake PX4 (UI work without a sim)
 //!   dn-gcs-cli tlog-info ~/dn_runs/gcs/recordings/<session>/mavlink.tlog
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -22,7 +23,9 @@ use dn_gcs_core::mav::transport::Udp;
 use dn_gcs_core::mav::LinkCmd;
 use dn_gcs_core::ros::interface::{cmd, ExecutiveStatus};
 use dn_gcs_core::session::{Session, SessionOptions};
+use dn_gcs_core::simctl::SimCtl;
 use dn_gcs_core::util::unix_now;
+use dn_gcs_core::waypoints::{MissionState, WaypointMission};
 use serde_json::{json, Value};
 
 #[derive(Parser)]
@@ -65,6 +68,33 @@ enum Cmd {
         #[arg(long, default_value = "takeoff,modes,manual,ros,offboard,land")]
         steps: String,
         /// write the JSON report here (default: <record dir>/flight_report.json or stdout only)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Autonomy go-to flight (the same commands as a click / waypoints on the GCS map): take off,
+    /// Offboard, fly the waypoint sequence with the autonomy, Position, land; records the MAVLink and the
+    /// sim ground-truth trajectories into the report
+    Goto {
+        /// waypoint x,y (repeat for a sequence; the last one is the target)
+        #[arg(long = "to", required = true)]
+        to: Vec<String>,
+        /// frame of --to: scene (simulator scene = PX4 local + spawn; needs sim control) | local
+        #[arg(long, default_value = "scene")]
+        frame: String,
+        /// avoidance layer selected before flying (module id: vfh, straight_shield, none, policy:...)
+        #[arg(long, default_value = "vfh")]
+        avoidance: String,
+        #[arg(long, default_value_t = 1.3)]
+        alt: f32,
+        /// max seconds for the whole waypoint sequence
+        #[arg(long, default_value_t = 150.0)]
+        timeout: f64,
+        /// trajectory sample rate (MAVLink position and /simctl/v1/state ground truth)
+        #[arg(long, default_value_t = 20.0)]
+        rate_hz: f64,
+        /// stay in the air at the end (no land)
+        #[arg(long)]
+        no_land: bool,
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -147,6 +177,61 @@ fn main() -> Result<()> {
             s.close();
             Ok(())
         }
+        Cmd::Goto {
+            to,
+            frame,
+            avoidance,
+            alt,
+            timeout,
+            rate_hz,
+            no_land,
+            out,
+        } => {
+            let (cfg, _) = Config::load(cli.config.as_deref())?;
+            let pts: Vec<[f64; 2]> = to.iter().map(|t| parse_xy(t)).collect::<Result<_>>()?;
+            let scene_frame = match frame.as_str() {
+                "scene" => true,
+                "local" => false,
+                f => bail!("--frame must be scene or local, not {f}"),
+            };
+            let s = Session::open(cfg, cli.profile.as_deref(), opts(&cli))?;
+            let traj = TrajRecorder::start(&s, *rate_hz);
+            let mut f = Flight::new(&s, *alt);
+            f.goto = Some(GotoSpec {
+                points: pts.clone(),
+                scene_frame,
+                avoidance: avoidance.clone(),
+                timeout: *timeout,
+            });
+            f.no_land = *no_land;
+            let mut steps = vec!["takeoff".to_string(), "goto".to_string()];
+            if !*no_land {
+                steps.push("land".into());
+            }
+            let ok = f.run(&steps);
+            std::thread::sleep(Duration::from_secs(1)); // a little ground truth after touchdown
+            let (local, gt) = traj.stop();
+            let report = json!({"ok": ok, "profile": s.profile_name, "mavlink": s.profile.mavlink, "alt": alt,
+                                "frame": frame, "to": pts, "avoidance": avoidance,
+                                "steps": f.results, "timeline": f.timeline, "local": local, "gt": gt,
+                                "recording": s.recorder.as_ref().map(|r| r.dir.display().to_string())});
+            let path = out
+                .clone()
+                .or_else(|| s.recorder.as_ref().map(|r| r.dir.join("goto_report.json")));
+            if let Some(p) = &path {
+                std::fs::write(p, serde_json::to_string(&report)?)?;
+                eprintln!("report: {}", p.display());
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({"ok": ok, "steps": f.results}))?
+            );
+            s.close();
+            if !ok {
+                bail!("goto flight failed");
+            }
+            Ok(())
+        }
         Cmd::Flight { alt, steps, out } => {
             let (cfg, _) = Config::load(cli.config.as_deref())?;
             let s = Session::open(cfg, cli.profile.as_deref(), opts(&cli))?;
@@ -206,6 +291,97 @@ fn snapshot(s: &Session, cfg_src: &str) -> Value {
     })
 }
 
+fn parse_xy(t: &str) -> Result<[f64; 2]> {
+    let v: Vec<f64> = t
+        .split(',')
+        .map(|x| x.trim().parse::<f64>())
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| anyhow::anyhow!("bad point {t:?}: {e}"))?;
+    if v.len() != 2 {
+        bail!("bad point {t:?}: expected x,y");
+    }
+    Ok([v[0], v[1]])
+}
+
+/// Samples the vehicle position (MAVLink LOCAL_POSITION_NED as ENU) and, with sim control, the simulator
+/// ground truth (GET /simctl/v1/state, scene frame) at a fixed rate in background threads.
+struct TrajRecorder {
+    stop: Arc<AtomicBool>,
+    local: Arc<Mutex<Vec<Value>>>,
+    gt: Arc<Mutex<Vec<Value>>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl TrajRecorder {
+    fn start(s: &Session, rate_hz: f64) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let local = Arc::new(Mutex::new(vec![]));
+        let gt = Arc::new(Mutex::new(vec![]));
+        let dt = Duration::from_secs_f64(1.0 / rate_hz.clamp(1.0, 100.0));
+        let mut threads = vec![];
+        {
+            let (stop, local, mav) = (stop.clone(), local.clone(), s.mav.clone());
+            threads.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let v = mav.snapshot();
+                    if let Some(p) = v.position_enu {
+                        local
+                            .lock()
+                            .unwrap()
+                            .push(json!({"t": unix_now(), "p": p, "yaw": v.yaw_enu,
+                            "roll": v.roll, "pitch": v.pitch, "mode": v.mode, "armed": v.armed}));
+                    }
+                    std::thread::sleep(dt);
+                }
+            }));
+        }
+        if !s.profile.simctl.is_empty() {
+            let (stop, gt) = (stop.clone(), gt.clone());
+            let c = SimCtl::new(&s.profile.simctl);
+            threads.push(std::thread::spawn(move || {
+                let mut last = f64::NAN;
+                while !stop.load(Ordering::SeqCst) {
+                    if let Ok(st) = c.get("state") {
+                        let g = &st["gt"];
+                        let sim_t = g["t"].as_f64().unwrap_or(f64::NAN);
+                        if g["p"].is_array() && sim_t != last {
+                            last = sim_t;
+                            gt.lock()
+                                .unwrap()
+                                .push(json!({"t": unix_now(), "sim_t": sim_t, "p": g["p"],
+                                "q": g["q"], "v": g["v"]}));
+                        }
+                    }
+                    std::thread::sleep(dt);
+                }
+            }));
+        }
+        Self {
+            stop,
+            local,
+            gt,
+            threads,
+        }
+    }
+
+    fn stop(self) -> (Vec<Value>, Vec<Value>) {
+        self.stop.store(true, Ordering::SeqCst);
+        for t in self.threads {
+            let _ = t.join();
+        }
+        let l = std::mem::take(&mut *self.local.lock().unwrap());
+        let g = std::mem::take(&mut *self.gt.lock().unwrap());
+        (l, g)
+    }
+}
+
+struct GotoSpec {
+    points: Vec<[f64; 2]>,
+    scene_frame: bool,
+    avoidance: String,
+    timeout: f64,
+}
+
 // ---------------------------------------------------------------------------------------- flight
 struct Flight<'a> {
     s: &'a Session,
@@ -213,6 +389,8 @@ struct Flight<'a> {
     t0: Instant,
     results: Vec<Value>,
     timeline: Vec<Value>,
+    goto: Option<GotoSpec>,
+    no_land: bool,
 }
 
 impl<'a> Flight<'a> {
@@ -223,6 +401,8 @@ impl<'a> Flight<'a> {
             t0: Instant::now(),
             results: vec![],
             timeline: vec![],
+            goto: None,
+            no_land: false,
         }
     }
 
@@ -381,7 +561,10 @@ impl<'a> Flight<'a> {
         if has("offboard") {
             all &= self.offboard();
         }
-        if has("land") || has("takeoff") {
+        if has("goto") {
+            all &= self.goto_step();
+        }
+        if has("land") || (has("takeoff") && !self.no_land) {
             all &= self.land();
         }
         self.log("done");
@@ -583,6 +766,203 @@ impl<'a> Flight<'a> {
         self.sticks_for(2.0, [0.0, 0.0, 0.5, 0.0]);
         let ok = reached && took && handed;
         self.result("offboard", ok, json!({"goal": goal, "goal_dist_m": d, "closest_m": best, "takeover_mode_s": t_mode, "executive_handover_s": t_hand, "handed_over": handed}))
+    }
+
+    /// Autonomy go-to along the waypoints of `self.goto` (sequenced by the core WaypointMission, exactly
+    /// like the GCS map), then pilot take-over in Position mode.
+    fn goto_step(&mut self) -> bool {
+        let Some(spec) = self.goto.take() else {
+            return self.result("goto", false, json!({"error": "no goto spec"}));
+        };
+        if self.s.profile.zenoh.is_empty() {
+            return self.result("goto", false, json!({"error": "needs the ROS link"}));
+        }
+        // ROS link up
+        let t = Instant::now();
+        let mut up = false;
+        while t.elapsed().as_secs_f64() < 30.0 {
+            let now = self.s.ros_now();
+            let st = self.s.ros_state.lock().unwrap();
+            if st.autonomy_fresh(now).is_some() && st.executive_fresh(now).is_some() {
+                up = true;
+                break;
+            }
+            drop(st);
+            self.s.mav.set_sticks(0.0, 0.0, 0.5, 0.0);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if !up {
+            return self.result(
+                "goto",
+                false,
+                json!({"error": "no autonomy/executive status via Zenoh"}),
+            );
+        }
+        // frames: scene = PX4 local + spawn (ADR 0001)
+        let mut spawn = [0.0, 0.0];
+        if spec.scene_frame {
+            let sp = self.s.sim.as_ref().and_then(|c| {
+                let t = Instant::now();
+                while t.elapsed().as_secs_f64() < 10.0 {
+                    let st = c.state.lock().unwrap();
+                    if let Some(a) = st
+                        .state
+                        .as_ref()
+                        .and_then(|v| v["session"]["spawn"].as_array().cloned())
+                    {
+                        if a.len() >= 2 {
+                            return Some([a[0].as_f64()?, a[1].as_f64()?]);
+                        }
+                    }
+                    drop(st);
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                None
+            });
+            match sp {
+                Some(s) => spawn = s,
+                None => {
+                    return self.result(
+                        "goto",
+                        false,
+                        json!({"error": "--frame scene needs the sim spawn from /simctl/v1/state"}),
+                    )
+                }
+            }
+        }
+        let local: Vec<[f64; 2]> = spec
+            .points
+            .iter()
+            .map(|p| [p[0] - spawn[0], p[1] - spawn[1]])
+            .collect();
+        // avoidance layer
+        self.s.ros_command(&cmd::set_avoidance(&spec.avoidance));
+        let t = Instant::now();
+        let mut av_ok = false;
+        while t.elapsed().as_secs_f64() < 30.0 {
+            let now = self.s.ros_now();
+            if self
+                .s
+                .ros_state
+                .lock()
+                .unwrap()
+                .autonomy_fresh(now)
+                .map(|a| a.avoidance == spec.avoidance && a.loading.is_none())
+                .unwrap_or(false)
+            {
+                av_ok = true;
+                break;
+            }
+            self.s.mav.set_sticks(0.0, 0.0, 0.5, 0.0);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.log(&format!("avoidance -> {}: {av_ok}", spec.avoidance));
+        if !av_ok {
+            return self.result(
+                "goto",
+                false,
+                json!({"error": format!("avoidance layer {} not active", spec.avoidance)}),
+            );
+        }
+        // hand control to the autonomy: engage (hold setpoints), Offboard, executive MISSION
+        self.s.ros_command(&cmd::simple(cmd::ENGAGE));
+        self.s.ros_command(&cmd::set_behaviour("hold"));
+        std::thread::sleep(Duration::from_secs(2));
+        let ok_mode = self.mode("Offboard", 10.0);
+        let t = Instant::now();
+        let mut exec_mode = String::new();
+        while t.elapsed().as_secs_f64() < 8.0 {
+            if let Some(e) = self.exec() {
+                exec_mode = e.mode.clone();
+                if e.mode == "mission" {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        self.log(&format!(
+            "offboard: mode ok {ok_mode}, executive {exec_mode}"
+        ));
+        if !ok_mode || exec_mode != "mission" {
+            self.mode("Position", 5.0);
+            return self.result(
+                "goto",
+                false,
+                json!({"error": "offboard hand-over failed", "mode_ok": ok_mode, "executive": exec_mode}),
+            );
+        }
+        // the waypoint mission (core, same as the map)
+        let mut m = WaypointMission::new(local.clone());
+        m.z = Some(self.alt as f64);
+        m.leg_timeout = spec.timeout;
+        let t_start = Instant::now();
+        let p0 = self.pos();
+        let mut n_ev = 0;
+        let mut left_offboard = false;
+        for c in m.start(unix_now()) {
+            self.s.ros_command(&c);
+        }
+        while t_start.elapsed().as_secs_f64() < spec.timeout {
+            let v = self.v();
+            let pos = v.position_enu.map(|p| [p[0] as f64, p[1] as f64]);
+            let au = {
+                let now = self.s.ros_now();
+                self.s
+                    .ros_state
+                    .lock()
+                    .unwrap()
+                    .autonomy_fresh(now)
+                    .cloned()
+            };
+            for c in m.tick(unix_now(), pos, au.as_ref()) {
+                self.s.ros_command(&c);
+            }
+            while n_ev < m.events.len() {
+                let e = m.events[n_ev].1.clone();
+                self.log(&e);
+                n_ev += 1;
+            }
+            if !m.is_running() {
+                break;
+            }
+            if v.mode != "Offboard" {
+                left_offboard = true;
+                self.log(&format!("left Offboard ({}) - abort", v.mode));
+                for c in m.stop(unix_now()) {
+                    self.s.ros_command(&c);
+                }
+                break;
+            }
+            self.s.mav.set_sticks(0.0, 0.0, 0.5, 0.0);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if m.is_running() {
+            self.log("goto: overall timeout");
+            for c in m.stop(unix_now()) {
+                self.s.ros_command(&c);
+            }
+        }
+        let fly_s = t_start.elapsed().as_secs_f64();
+        let done = m.state == MissionState::Done;
+        // settle at the target for a moment, then the pilot takes over (Position)
+        if done {
+            self.sticks_for(3.0, [0.0, 0.0, 0.5, 0.0]);
+        }
+        let p1 = self.pos();
+        let last = *local.last().unwrap();
+        let err = ((p1[0] - last[0]).powi(2) + (p1[1] - last[1]).powi(2)).sqrt();
+        let took = self.mode("Position", 5.0);
+        self.sticks_for(2.0, [0.0, 0.0, 0.5, 0.0]);
+        let ok = done && took && !left_offboard;
+        self.result(
+            "goto",
+            ok,
+            json!({"state": m.summary(), "spawn": spawn, "waypoints_scene": spec.points,
+                   "waypoints_local": local, "avoidance": spec.avoidance, "fly_s": fly_s,
+                   "reached_at_s": m.reached_at.iter().map(|t| t - m.events.first().map(|e| e.0).unwrap_or(0.0)).collect::<Vec<_>>(),
+                   "start_local": p0, "end_local": p1, "end_error_local_m": err,
+                   "position_mode_after": took, "events": m.events}),
+        )
     }
 
     fn land(&mut self) -> bool {

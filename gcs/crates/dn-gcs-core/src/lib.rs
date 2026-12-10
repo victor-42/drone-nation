@@ -26,5 +26,6 @@ pub mod session;
 pub mod simctl;
 pub mod sticks;
 pub mod util;
+pub mod waypoints;
 
 pub use config::{Config, Profile};
