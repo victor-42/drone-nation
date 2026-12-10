@@ -4,6 +4,8 @@ use dn_gcs_core::map::{FloorPlan, Trail, View};
 use dn_gcs_core::ros::cdr::Grid;
 use dn_gcs_core::ros::interface::cmd;
 use dn_gcs_core::session::Session;
+use dn_gcs_core::util::unix_now;
+use dn_gcs_core::waypoints::{MissionState, WaypointMission};
 use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, TextureHandle};
 
 use crate::app::{Action, Snap};
@@ -12,6 +14,7 @@ use crate::style;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ClickMode {
     Goto,
+    Waypoint,
     None,
 }
 
@@ -39,6 +42,9 @@ pub struct MapView {
     pub click: ClickMode,
     pub follow: bool,
     pub fit_pending: bool,
+    /// waypoint sequence (core; ticked every frame by the app)
+    pub mission: WaypointMission,
+    mission_events_seen: usize,
     occ_tex: Option<(u64, TextureHandle, Grid)>,
     cov_tex: Option<(u64, TextureHandle, Grid)>,
     last_click: Option<[f64; 2]>,
@@ -96,6 +102,8 @@ impl MapView {
             click: ClickMode::Goto,
             follow: false,
             fit_pending: true,
+            mission: WaypointMission::default(),
+            mission_events_seen: 0,
             occ_tex: None,
             cov_tex: None,
             last_click: None,
@@ -158,7 +166,12 @@ impl MapView {
             ui.checkbox(&mut l.grid, "1 m grid");
             ui.separator();
             ui.label("click:");
-            ui.selectable_value(&mut self.click, ClickMode::Goto, "autonomy go-to");
+            ui.selectable_value(&mut self.click, ClickMode::Goto, "autonomy go-to")
+                .on_hover_text(
+                    "click = one autonomy go-to (flies in Offboard); shift-click = add waypoint",
+                );
+            ui.selectable_value(&mut self.click, ClickMode::Waypoint, "add waypoint")
+                .on_hover_text("click = append a waypoint (also: shift-click in any mode)");
             ui.selectable_value(&mut self.click, ClickMode::None, "nothing");
             ui.checkbox(&mut self.follow, "follow vehicle");
             if ui.button("fit").clicked() {
@@ -166,6 +179,66 @@ impl MapView {
             }
             if ui.button("clear trail").clicked() {
                 actions.push(Action::ClearTrail);
+            }
+        });
+        // waypoint mission bar
+        ui.horizontal_wrapped(|ui| {
+            let m = &mut self.mission;
+            ui.label(egui::RichText::new("Waypoints").strong());
+            let col = match m.state {
+                MissionState::Running => style::AUTO,
+                MissionState::Failed(_) => style::ERR,
+                MissionState::Done => style::OK,
+                _ => style::MUTED,
+            };
+            ui.label(egui::RichText::new(m.summary()).color(col));
+            let now = unix_now();
+            if ui
+                .add_enabled(
+                    !m.points.is_empty() && !m.is_running(),
+                    egui::Button::new("▶ start"),
+                )
+                .on_hover_text(
+                    "send the waypoints one by one as autonomy go-to goals (advance on arrival); \
+                     the autonomy flies only in Offboard",
+                )
+                .clicked()
+            {
+                for c in m.start(now) {
+                    actions.push(Action::Ros(c));
+                }
+            }
+            if ui
+                .add_enabled(m.is_running(), egui::Button::new("■ stop"))
+                .clicked()
+            {
+                for c in m.stop(now) {
+                    actions.push(Action::Ros(c));
+                }
+            }
+            if ui
+                .add_enabled(
+                    !m.points.is_empty() && !m.is_running(),
+                    egui::Button::new("undo last"),
+                )
+                .clicked()
+            {
+                m.points.pop();
+            }
+            if ui
+                .add_enabled(!m.points.is_empty(), egui::Button::new("clear"))
+                .clicked()
+            {
+                for c in m.clear(now) {
+                    actions.push(Action::Ros(c));
+                }
+            }
+            for (i, p) in m.points.iter().enumerate() {
+                ui.label(
+                    egui::RichText::new(format!("{}: {:.1},{:.1}", i + 1, p[0], p[1]))
+                        .small()
+                        .color(style::MUTED),
+                );
             }
         });
         let avail = ui.available_size();
@@ -454,6 +527,29 @@ impl MapView {
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 92, 225, 160)),
             );
         }
+        // waypoints: numbered, connected, the current one filled
+        if !self.mission.points.is_empty() {
+            let wcol = Color32::from_rgb(255, 196, 64);
+            let pts: Vec<Pos2> = self.mission.points.iter().map(|p| to(*p)).collect();
+            if pts.len() > 1 {
+                painter.extend(Shape::dashed_line(&pts, Stroke::new(1.5, wcol), 4.0, 4.0));
+            }
+            let running = self.mission.is_running();
+            for (i, p) in pts.iter().enumerate() {
+                if running && self.mission.index == i {
+                    painter.circle_filled(*p, 8.0, wcol);
+                } else {
+                    painter.circle_stroke(*p, 8.0, Stroke::new(2.0, wcol));
+                }
+                painter.text(
+                    *p + vec2(10.0, -10.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("{}", i + 1),
+                    FontId::proportional(13.0),
+                    wcol,
+                );
+            }
+        }
         // sim ground truth
         if self.layers.true_pose {
             if let Some(gt) = sn.sim.as_ref().and_then(|s| s.gt_local()) {
@@ -529,13 +625,42 @@ impl MapView {
             FontId::proportional(11.0),
             style::MUTED,
         );
-        // click -> go-to
-        if resp.clicked() && self.click == ClickMode::Goto {
+        // click -> go-to, shift-click (or waypoint mode) -> add waypoint
+        if resp.clicked() && self.click != ClickMode::None {
             if let Some(pp) = resp.interact_pointer_pos() {
                 let w = v.to_world([pp.x as f64, pp.y as f64], size, origin);
-                self.last_click = Some(w);
-                actions.push(Action::Ros(cmd::goto(w[0], w[1], None)));
+                let shift = ui.input(|i| i.modifiers.shift);
+                if shift || self.click == ClickMode::Waypoint {
+                    self.mission.add(w);
+                } else {
+                    self.last_click = Some(w);
+                    actions.push(Action::Ros(cmd::goto(w[0], w[1], None)));
+                }
             }
         }
+    }
+
+    /// Advance the waypoint mission (called every frame); returns the autonomy commands to send. New
+    /// mission events go to the GCS message log.
+    pub fn tick_mission(&mut self, sn: &Snap, s: &Session) -> Vec<Action> {
+        let pos = sn.v.position_enu.map(|p| [p[0] as f64, p[1] as f64]);
+        let out = self
+            .mission
+            .tick(unix_now(), pos, sn.autonomy.as_ref())
+            .into_iter()
+            .map(Action::Ros)
+            .collect();
+        let ev = &self.mission.events;
+        if self.mission_events_seen > ev.len() {
+            self.mission_events_seen = 0;
+        }
+        for (_, text) in &ev[self.mission_events_seen..] {
+            s.mav.event(
+                dn_gcs_core::util::Level::Info,
+                &format!("waypoints: {text}"),
+            );
+        }
+        self.mission_events_seen = ev.len();
+        out
     }
 }

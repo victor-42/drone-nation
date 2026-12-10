@@ -496,6 +496,9 @@ impl eframe::App for GcsApp {
         self.top_bar(ctx, &sn);
         self.alert_strip(ctx);
         let mut actions = std::mem::take(&mut self.actions);
+        if !self.s.is_replay() {
+            actions.extend(self.map.tick_mission(&sn, &self.s));
+        }
         egui::SidePanel::left("pilot")
             .resizable(true)
             .default_width(330.0)
