@@ -1080,7 +1080,12 @@ impl<'a> Flight<'a> {
                     self.s.ros_state.lock().unwrap().autonomy_fresh(rn).cloned()
                 };
                 if let Some(a) = &au {
-                    if t_ack.is_none() && near(&a.goal, g, 0.05) {
+                    // acknowledged: the status shows the goal, or (fast arrival between two status
+                    // messages) a status newer than the command holds at the goal
+                    let newer = a.stamp.map(|s| s > t_sent).unwrap_or(false);
+                    let holds_at_goal =
+                        a.goal.is_none() && a.behaviour == "hold" && near(&a.hold_point, g, 0.05);
+                    if t_ack.is_none() && (near(&a.goal, g, 0.05) || (newer && holds_at_goal)) {
                         t_ack = Some(now);
                     }
                     if t_ack.is_some() && a.goal.is_none() && a.behaviour == "hold" {
@@ -1093,7 +1098,7 @@ impl<'a> Flight<'a> {
                         break;
                     }
                 }
-                if t_ack.is_none() && last_send.elapsed().as_secs_f64() > 2.0 && resends < 3 {
+                if t_ack.is_none() && last_send.elapsed().as_secs_f64() > 3.0 && resends < 3 {
                     self.s.ros_command(&cmd::goto(g[0], g[1], None));
                     resends += 1;
                     last_send = Instant::now();

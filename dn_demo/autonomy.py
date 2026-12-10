@@ -24,6 +24,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from dn_core.geometry import angle_diff
+from dn_core.grid import GridSpec
 from dn_core.interfaces import DepthPoints, Frame, StateEstimate, VelocitySetpoint
 from dn_core.mapping.world_model import WorldModel
 from dn_core.perception.range_map import LocalObstacleMemory
@@ -37,6 +38,21 @@ from dn_demo.sensing import tier1_depth_camera_config
 from dn_sim.sensors.depth import camera_rotation
 
 GCS_IFACE = 1          # major version of the GCS <-> drone ROS interface (docs/GCS_INTERFACE.md)
+
+
+def plan_window(spec: GridSpec, a, b, margin: float):
+    """Cell window ((i0, i1, j0, j1), sub-GridSpec) covering the bounding box of the points a, b plus
+    `margin` m, clipped to the grid; None if it would be the whole grid anyway."""
+    lo = np.minimum(np.asarray(a, float)[:2], np.asarray(b, float)[:2]) - margin
+    hi = np.maximum(np.asarray(a, float)[:2], np.asarray(b, float)[:2]) + margin
+    i0, j0 = (int(v) for v in np.maximum(spec.world_to_cell(lo), 0))
+    i1, j1 = (int(v) + 1 for v in spec.world_to_cell(hi))
+    i1, j1 = min(i1, spec.shape[0]), min(j1, spec.shape[1])
+    if i0 >= i1 or j0 >= j1 or (i0 == 0 and j0 == 0 and i1 == spec.shape[0] and j1 == spec.shape[1]):
+        return None
+    sub = GridSpec((spec.origin[0] + i0 * spec.resolution, spec.origin[1] + j0 * spec.resolution),
+                   spec.resolution, (i1 - i0, j1 - j0))
+    return (i0, i1, j0, j1), sub
 
 
 def body_rotation(q_wxyz) -> np.ndarray:
@@ -61,6 +77,7 @@ class AutonomyConfig:
     min_map_z: float = 0.4            # m above the take-off spot
     max_state_age: float = 0.3
     yaw_slow_angle: float = 1.2       # slow down while the camera turns more than this towards travel
+    plan_margin: float = 4.0          # global path: search window = start/goal bounding box + this (m)
     task: str = "local_nav"
 
 
@@ -399,20 +416,36 @@ class AutonomyCore:
             goal = None if self.goal is None else self.goal.copy()
         if goal is None:
             return
-        path = None
-        start = nearest_free_cell(free, spec.world_to_cell(pos[:2]), 8)
-        target = nearest_free_cell(free, spec.world_to_cell(goal[:2]), 10)
-        if start is not None and target is not None:
-            cells = DistanceField(free, spec, start).path_to(target)
-            if cells is not None and len(cells) >= 2:
-                pts = spec.cell_to_world(np.asarray(cells))
-                pts[0] = pos[:2]
-                pts[-1] = goal[:2]
-                path = shortcut_path(free, spec, pts)
+        path = self._global_path(free, spec, pos[:2], goal[:2])
         with self.lock:
             if self.goal is not None and np.allclose(self.goal, goal):
                 self.path = path
             self.last_plan_ms = 1000 * (time.perf_counter() - t0)
+
+    def _global_path(self, free: np.ndarray, spec, start_xy, goal_xy) -> np.ndarray | None:
+        """Shortest path on the world model (unknown = free), first inside a window around start and goal
+        (`plan_margin` m around their bounding box - a full-map Dijkstra on the 40 x 40 m map took 0.7-0.8 s
+        under load and, every 0.5 s, starved the status/command callbacks and the control step), then on
+        the whole map if the window has no path."""
+        m = self.cfg.plan_margin
+        win = plan_window(spec, start_xy, goal_xy, m) if m > 0 else None
+        for w in ([win] if win is not None else []) + [None]:
+            if w is None:
+                f, s = free, spec
+            else:
+                (i0, i1, j0, j1), s = w
+                f = free[i0:i1, j0:j1]
+            start = nearest_free_cell(f, s.world_to_cell(np.asarray(start_xy)), 8)
+            target = nearest_free_cell(f, s.world_to_cell(np.asarray(goal_xy)), 10)
+            if start is None or target is None:
+                continue
+            cells = DistanceField(f, s, start).path_to(target)
+            if cells is not None and len(cells) >= 2:
+                pts = s.cell_to_world(np.asarray(cells))
+                pts[0] = start_xy
+                pts[-1] = goal_xy
+                return shortcut_path(f, s, pts)
+        return None
 
     # ------------------------------------------------------------------ status
     def _event(self, text: str):

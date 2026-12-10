@@ -240,6 +240,29 @@ def _fly(core, scene, offset, steps, clock, dt=0.05, start=None, plan_every=10, 
     return pos, min_clear, np.array(traj)
 
 
+def test_plan_window_and_windowed_global_path():
+    from dn_core.grid import GridSpec
+    from dn_demo.autonomy import AutonomyConfig, AutonomyCore, plan_window
+    spec = GridSpec((-20.0, -20.0), 0.1, (400, 400))
+    w = plan_window(spec, (0.0, 0.0), (3.0, -1.0), 2.0)
+    assert w is not None
+    (i0, i1, j0, j1), sub = w
+    assert (i0, j0) == (180, 170) and sub.shape == (i1 - i0, j1 - j0)
+    assert np.allclose(sub.cell_to_world(np.array([0, 0])), spec.cell_to_world(np.array([i0, j0])))
+    assert plan_window(spec, (-30, -30), (30, 30), 1.0) is None            # whole grid -> no window
+    # a wall with a gap far outside the window: the window has no path, the full map has one
+    free = np.ones(spec.shape, bool)
+    free[200, :] = False                       # wall at x = 0.0..0.1 m
+    free[200, 395:] = True                     # gap at y = 19.5 m
+    core = AutonomyCore(AutonomyConfig(plan_margin=2.0))
+    p = core._global_path(free, spec, np.array([-2.0, 0.0]), np.array([2.0, 0.0]))
+    assert p is not None and p[:, 1].max() > 19.0          # detour through the far gap (full-map fallback)
+    free[200, 395:] = False
+    free[200, 205:208] = True                  # gap at y ~ 0.5 m, inside the window
+    p = core._global_path(free, spec, np.array([-2.0, 0.0]), np.array([2.0, 0.0]))
+    assert p is not None and p[:, 1].max() < 2.0
+
+
 @pytest.mark.slow
 def test_autonomy_goto_with_vfh_reaches_goal_without_collision(small_scene):
     from dn_core.planning.distance import DistanceField, nearest_free_cell

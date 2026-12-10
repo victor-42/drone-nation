@@ -52,6 +52,9 @@ class AutonomyNode(Node):
         fmu = str(self.get_parameter("fmu_prefix").value).rstrip("/")
         self.core = AutonomyCore(AutonomyConfig(cruise_z=float(self.get_parameter("cruise_z").value)))
         fast, slow = MutuallyExclusiveCallbackGroup(), MutuallyExclusiveCallbackGroup()
+        # the global planner gets its own group: a slow plan must not delay the status, ping replies and
+        # GCS commands (it did: 5-7 s status gaps at every go-to)
+        planning = MutuallyExclusiveCallbackGroup()
         self.create_subscription(VehicleOdometry, f"{fmu}/out/vehicle_odometry", self._on_odom, PX4_SUB_QOS,
                                  callback_group=fast)
         self.create_subscription(PointCloud2, "/dn/sensor/depth", self._on_depth, 5, callback_group=fast)
@@ -65,7 +68,7 @@ class AutonomyNode(Node):
         self.pub_objects = self.create_publisher(String, "/dn/autonomy/objects", 1)
         self.pub_pong = self.create_publisher(String, "/dn/gcs/pong", 10)
         self.create_timer(0.05, self._step, callback_group=fast)
-        self.create_timer(0.5, self._plan, callback_group=slow)
+        self.create_timer(0.5, self._plan, callback_group=planning)
         self.create_timer(0.25, self._status, callback_group=slow)
         self.create_timer(1.0, self._map, callback_group=slow)
         self.create_timer(2.0, self._coverage, callback_group=slow)
@@ -178,7 +181,7 @@ class AutonomyNode(Node):
 def main():  # pragma: no cover
     rclpy.init()
     node = AutonomyNode()
-    ex = MultiThreadedExecutor(num_threads=3)
+    ex = MultiThreadedExecutor(num_threads=4)
     ex.add_node(node)
     try:
         ex.spin()
