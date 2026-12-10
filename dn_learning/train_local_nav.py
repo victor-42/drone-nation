@@ -160,7 +160,8 @@ class Validator:
         base.split, base.num_envs, base.n_scenes, base.collision_mode = v.split, v.num_envs, v.n_scenes, "hard"
         base.seed = v.plan_seed
         for cond in v.conditions:
-            ecfg = _with_overrides(base, cond.env_overrides)
+            from dn_learning.eval_local_nav import translate_overrides
+            ecfg = _with_overrides(base, translate_overrides(base, cond.env_overrides))
             env = LocalNavEnv(ecfg)
             self.envs[cond.name] = env
             self.plans[cond.name] = env.make_episode_plan(v.episodes, v.plan_seed)

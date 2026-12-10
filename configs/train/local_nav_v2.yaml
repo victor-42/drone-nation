@@ -1,0 +1,61 @@
+# sim-v2 local-nav training (ADR 0013/0014): true 3D voxel world, generated multi-room flats (flat_v2), ToF
+# failure modes, VIO drift, AOS 7 EVO (ADR 0009 default vehicle) with domain randomisation. Schema v3.
+#   $ISAACSIM_PYTHON -m dn_learning.train_local_nav --config configs/train/local_nav_v2.yaml --name v2_main
+# Curriculum (cumulative overrides): empty flats soft -> hard, half clutter, full clutter, PX4-like
+# controller, people. Every stage that changes scenes / vehicle rebuilds the env (new scenes).
+env:
+  num_envs: 4096
+  n_scenes: 128
+  device: cuda
+  world: voxel
+  scene_generator: flat_v2
+  schema:
+    version: 3
+  flat:
+    num_dynamic_actors: [0, 0]
+  realism:
+    enabled: true
+  drift:
+    enabled: true
+  vehicle_model: reduced
+  vehicle:
+    randomization:
+      enabled: true          # AOS 7 ranges from VehicleConfig (ADR 0009)
+  # phase-3 lesson (ADR 0006 §5): dense penalties / (1 - gamma) well below the crash penalty
+  reward:
+    collision: -25.0
+    clearance: -0.2
+    smooth: -0.02
+    time: -0.005
+    actor_clearance: -0.5
+ppo:
+  rollout_steps: 32
+  minibatches: 4
+  epochs: 4
+hidden: 128
+checkpoint_every: 50
+seed: 0
+validation:
+  every: 25
+  episodes: 128
+  num_envs: 128
+  n_scenes: 16
+stages:
+  - name: v2_empty_soft
+    iterations: 60
+    env_overrides: {collision_mode: soft, flat.clutter: 0.0, flat.lamp_prob: 0.0}
+  - name: v2_empty_hard
+    iterations: 60
+    env_overrides: {collision_mode: hard}
+  - name: v2_clutter_half
+    iterations: 150
+    env_overrides: {flat.clutter: 0.5, flat.lamp_prob: 0.3}
+  - name: v2_clutter_full
+    iterations: 200
+    env_overrides: {flat.clutter: 1.0, flat.lamp_prob: 0.6}
+  - name: v2_px4_static
+    iterations: 250
+    env_overrides: {vehicle_model: px4_like}
+  - name: v2_px4_people
+    iterations: 400
+    env_overrides: {flat.num_dynamic_actors: [0, 3]}
