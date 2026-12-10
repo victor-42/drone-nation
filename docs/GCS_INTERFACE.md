@@ -48,6 +48,7 @@ Times: `stamp`, `*_since`, event `t` are Unix wall-clock seconds of the vehicle 
 | `/dn/autonomy/map` | nav_msgs/OccupancyGrid | 1 Hz | autonomy node (occupancy) |
 | `/dn/autonomy/coverage` | nav_msgs/OccupancyGrid | 0.5 Hz | autonomy node (coverage) |
 | `/dn/autonomy/objects` | std_msgs/String (JSON) | 1 Hz | autonomy node (object belief) |
+| `/dn/sensor/detections` | std_msgs/String (JSON) | 5 Hz | `dn_ros/nodes/sim_depth_node.py` (sim) / detector |
 | `/dn/gcs/pong` | std_msgs/String (JSON) | on ping | autonomy node |
 
 ### `/dn/autonomy/status`
@@ -94,11 +95,25 @@ row-major with x fastest.
 ```json
 {"iface": 1, "stamp": 1796856047.2, "frame": "dn_local",
  "objects": [{"id": 3, "class": "teddy_bear", "position": [2.1, 0.4, 0.3], "confidence": 0.82,
-              "confirmed": false, "n_detections": 4}]}
+              "confirmed": false, "n_detections": 4, "n_close": 1, "closest_view_m": 2.9}]}
 ```
-Object belief hypotheses (`dn_core.mapping.belief`). Always empty in the current demo: no detector is wired
-(`dn_demo.autonomy` calls `WorldModel.integrate(depth, rot, [], None)`, so the belief never gets a detection;
-the simulated detector `dn_sim.sensors.detector` is only used by the training environments).
+Object belief hypotheses (`dn_core.mapping.belief.ObjectBeliefMap`), fed by `AutonomyCore.on_detections`
+from `/dn/sensor/detections` (below) - this is the operator's "registered / written down" view of what the
+autonomy itself believes, as opposed to the GCS's own privileged "should have seen" layer (built from the
+sim's ground truth directly, never sent to the vehicle). `n_close` = detections from inside
+`confirm_range`; `closest_view_m` = the nearest distance it was ever detected from (`null` before the first
+detection).
+
+### `/dn/sensor/detections`
+```json
+[{"class": "teddy_bear", "confidence": 0.9, "position": [2.1, 0.4, 0.3]}]
+```
+std_msgs/String JSON list, 5 Hz, PX4 local frame. In the sim, published by `dn_ros/nodes/sim_depth_node.py`
+(`NoisyGTDetector.visible`): a bear is in this list exactly when it is inside the front camera's cone and
+range **and** enough of it is unobstructed (line of sight through the height field) - the geometric
+capability of a modern CV object detector, with no position noise, confidence model or false positives
+(unlike `NoisyGTDetector.detect`, used by the training environments). On the real drone this is published
+by whatever runs the actual detector; `AutonomyCore` never sees a true bear position, only this list.
 
 ### `/dn/gcs/pong`
 `{"iface": 1, "id": 17, "t": 1796856047.1, "node": "dn_autonomy"}` – echo of a `ping` command. The GCS

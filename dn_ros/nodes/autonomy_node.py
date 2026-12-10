@@ -2,6 +2,9 @@
 
 Subscribes  /fmu/out/vehicle_odometry    px4_msgs/VehicleOdometry (state estimate, PX4 local frame)
             /dn/sensor/depth             sensor_msgs/PointCloud2 (dn_demo.sensing layout, PX4 local ENU frame)
+            /dn/sensor/detections        std_msgs/String JSON list of {"class", "confidence", "position"}
+                                         (PX4 local frame) - from the sim's dn_ros.nodes.sim_depth_node or a
+                                         real detector; fused into the belief map (see AutonomyCore.objects())
             /dn/autonomy/command         std_msgs/String JSON, e.g. {"op": "set_avoidance", "id": "vfh"},
                                          {"op": "set_behaviour", "name": "search"}, {"op": "goto", "x": 2, "y": 1}
 Publishes   /dn/velocity_setpoint        geometry_msgs/TwistStamped (world ENU) at 20 Hz -> px4_bridge_node
@@ -36,7 +39,7 @@ try:
 except ImportError as err:  # pragma: no cover
     raise ImportError("dn_ros.nodes.autonomy_node needs rclpy and px4_msgs (see docs/DEMO.md)") from err
 
-from dn_core.interfaces import StateEstimate
+from dn_core.interfaces import Detection, StateEstimate
 from dn_demo.autonomy import GCS_IFACE, AutonomyConfig, AutonomyCore
 from dn_demo.sensing import unpack_depth_frames
 from dn_ros.nodes.px4_bridge_node import PX4_SUB_QOS
@@ -58,6 +61,7 @@ class AutonomyNode(Node):
         self.create_subscription(VehicleOdometry, f"{fmu}/out/vehicle_odometry", self._on_odom, PX4_SUB_QOS,
                                  callback_group=fast)
         self.create_subscription(PointCloud2, "/dn/sensor/depth", self._on_depth, 5, callback_group=fast)
+        self.create_subscription(String, "/dn/sensor/detections", self._on_detections, 5, callback_group=fast)
         self.create_subscription(String, "/dn/autonomy/command", self._on_command, 10, callback_group=slow)
         self.pub_vel = self.create_publisher(TwistStamped, "/dn/velocity_setpoint", 10)
         self.pub_yaw = self.create_publisher(Float64, "/dn/yaw_setpoint", 10)
@@ -104,6 +108,16 @@ class AutonomyNode(Node):
     def _on_depth(self, msg):
         self.core.on_depth(unpack_depth_frames(msg.data, self._now()))
         self.n_depth += 1
+
+    def _on_detections(self, msg):
+        try:
+            items = json.loads(msg.data)
+        except ValueError:
+            return
+        now = self._now()
+        dets = [Detection(stamp=now, class_name=str(d["class"]), confidence=float(d["confidence"]),
+                          position=np.array(d["position"], dtype=float)) for d in items]
+        self.core.on_detections(dets)
 
     def _on_command(self, msg):
         try:

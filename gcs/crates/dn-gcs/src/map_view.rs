@@ -2,7 +2,7 @@
 
 use dn_gcs_core::map::{FloorPlan, Trail, View};
 use dn_gcs_core::ros::cdr::Grid;
-use dn_gcs_core::ros::interface::cmd;
+use dn_gcs_core::ros::interface::{cmd, ObjectHypothesis};
 use dn_gcs_core::session::Session;
 use dn_gcs_core::util::unix_now;
 use dn_gcs_core::waypoints::{MissionState, WaypointMission};
@@ -29,6 +29,21 @@ const FOUND_BEAR_COLOR: Color32 = Color32::from_rgb(90, 220, 110);
 /// pipeline being wired into the live demo yet.
 const FOUND_HALF_FOV_RAD: f64 = 69.0 * std::f64::consts::PI / 180.0 / 2.0;
 const FOUND_RANGE_M: f64 = 5.0;
+/// How close a confirmed belief hypothesis must be to a ground-truth bear to count as "that bear, as
+/// registered/written down by the drone" in `bear_rows` (operator comparison only).
+const MATCH_RADIUS_M: f64 = 1.0;
+
+/// One ground-truth bear, operator-only: whether it should have been seen (`found_bears`, this session)
+/// and, if so, the nearest confirmed belief hypothesis the autonomy itself actually wrote down for it
+/// (`None` = the autonomy has not registered it, even though the GCS's privileged view says it was in
+/// the front camera's cone). See `MapView::bear_rows`.
+#[derive(Debug, Clone)]
+pub struct BearRow {
+    pub index: usize,
+    pub position: [f64; 2],
+    pub should_have_seen: bool,
+    pub registered: Option<ObjectHypothesis>,
+}
 
 pub struct Layers {
     pub floorplan: bool,
@@ -130,6 +145,37 @@ impl MapView {
     /// (found, total) ground-truth bears for the current sim session - for the top-bar pill.
     pub fn found_count(&self) -> (usize, usize) {
         (self.found_bears.len(), self.last_n_objects)
+    }
+
+    /// Every ground-truth bear, with whether the drone should have seen it (this session) and, if so,
+    /// the belief hypothesis the autonomy itself confirmed for it, if any - the "should have seen" vs
+    /// "actually registered and written down" comparison for the autonomy panel. Operator-only: reads
+    /// the GCS's own privileged scene/ground-truth view and the autonomy's public `/dn/autonomy/objects`,
+    /// never the other way around.
+    pub fn bear_rows(&self, sn: &Snap, s: &Session) -> Vec<BearRow> {
+        let shift = dn_gcs_core::map::home_shift(sn.v.home_enu);
+        let floorplan: Option<FloorPlan> = sn
+            .sim
+            .as_ref()
+            .and_then(|x| x.scene.as_ref().map(|f| f.shifted(shift)))
+            .or_else(|| s.floorplan.clone());
+        let Some(fp) = floorplan else { return Vec::new() };
+        let hyps = sn.objects.as_ref().map(|o| o.objects.as_slice()).unwrap_or(&[]);
+        fp.objects
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let p = fp.to_local.apply([o.x, o.y]);
+                let registered = hyps
+                    .iter()
+                    .filter(|h| h.confirmed && h.position.len() >= 2)
+                    .map(|h| (h, ((h.position[0] - p[0]).powi(2) + (h.position[1] - p[1]).powi(2)).sqrt()))
+                    .filter(|(_, d)| *d <= MATCH_RADIUS_M)
+                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                    .map(|(h, _)| h.clone());
+                BearRow { index: i, position: p, should_have_seen: self.found_bears.contains(&i), registered }
+            })
+            .collect()
     }
 
     /// Ground-truth "found" tracking (operator display only, see `FOUND_HALF_FOV_RAD`/`FOUND_RANGE_M`):
@@ -311,6 +357,55 @@ impl MapView {
                 );
             }
         });
+        if self.layers.gt_objects {
+            let bears = self.bear_rows(sn, s);
+            if !bears.is_empty() {
+                egui::CollapsingHeader::new(format!(
+                    "Bears: should have seen {}/{}, registered by the drone {}/{}",
+                    bears.iter().filter(|b| b.should_have_seen).count(),
+                    bears.len(),
+                    bears.iter().filter(|b| b.registered.is_some()).count(),
+                    bears.len()
+                ))
+                .default_open(false)
+                .show(ui, |ui| {
+                    for b in &bears {
+                        let (status, color) = match (&b.registered, b.should_have_seen) {
+                            (Some(_), _) => ("REGISTERED", FOUND_BEAR_COLOR),
+                            (None, true) => ("should have seen, NOT registered", style::WARN),
+                            (None, false) => ("not yet in view", style::MUTED),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "GT #{} ({:.1},{:.1})",
+                                    b.index, b.position[0], b.position[1]
+                                ))
+                                .monospace(),
+                            );
+                            ui.label(egui::RichText::new(status).color(color).strong());
+                            if let Some(h) = &b.registered {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "id {} · {:.0}% · n_det {} · n_close {} · closest {} m · pos ({:.2},{:.2},{:.2})",
+                                        h.id,
+                                        100.0 * h.confidence,
+                                        h.n_detections,
+                                        h.n_close,
+                                        h.closest_view_m.map(|v| format!("{v:.2}")).unwrap_or("--".into()),
+                                        h.position.first().copied().unwrap_or(0.0),
+                                        h.position.get(1).copied().unwrap_or(0.0),
+                                        h.position.get(2).copied().unwrap_or(0.0)
+                                    ))
+                                    .small()
+                                    .color(style::MUTED),
+                                );
+                            }
+                        });
+                    }
+                });
+            }
+        }
         let avail = ui.available_size();
         let (resp, painter) = ui.allocate_painter(avail, Sense::click_and_drag());
         let rect = resp.rect;

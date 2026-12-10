@@ -104,6 +104,47 @@ def test_noisy_gt_detector_respects_occlusion_and_fov(small_scene):
     assert p[0] > p[1] > p[2]
 
 
+def _flat_scene(obj_pos, start_position=(0.0, 0.0, 1.3), size=0.3):
+    """Minimal flat, obstacle-free scene with one object - isolates the cone/range geometry of
+    `NoisyGTDetector.visible()` from a real scene's furniture/wall occlusion."""
+    from dn_core.grid import GridSpec
+    from dn_sim.scenes.indoor import Scene, SceneObject
+    spec = GridSpec((-10.0, -10.0), 0.1, (200, 200))
+    obj = SceneObject(id=0, class_name="teddy_bear", position=np.asarray(obj_pos, dtype=float), size=size,
+                      placement="open_floor", room=0)
+    return Scene(seed=0, split="train", spec=spec, height=np.zeros(spec.shape, dtype=np.float32), ceiling=3.0,
+                room_id=np.zeros(spec.shape, dtype=np.int16), rooms=[], doors=[], boxes=[], objects=[obj],
+                start_position=np.asarray(start_position, dtype=float), start_yaw=0.0)
+
+
+def test_visible_is_deterministic_cone_and_occlusion_only():
+    """`visible()` backs the "did the drone actually register this bear" check (GCS + sim_depth_node):
+    no RNG, no position noise, no false positives - just in cone/range and enough of the object seen."""
+    sc = _flat_scene([3.0, 0.0, 0.3])
+    det = NoisyGTDetector(DetectorConfig())
+    obj = sc.objects[0]
+    dist = round(float(np.linalg.norm(obj.position - sc.start_position)), 3)
+    vis = det.visible(sc, sc.start_position, 0.0)          # facing straight at it
+    assert len(vis) == len(sc.objects)
+    assert vis[0] == {"index": 0, "object_id": obj.id, "class_name": "teddy_bear", "visible": True,
+                      "visible_fraction": 1.0, "dist": dist}
+    assert det.visible(sc, sc.start_position, 0.0) == vis   # same call twice -> identical (no RNG)
+    # facing away: out of the cone, not visible, but distance is unchanged
+    away = det.visible(sc, sc.start_position, math.pi)
+    assert away[0]["visible"] is False and away[0]["visible_fraction"] == 0.0
+    assert away[0]["dist"] == dist
+    # too far: out of range even on-axis
+    far = _flat_scene([10.0, 0.0, 0.3])
+    assert det.visible(far, far.start_position, 0.0)[0]["visible"] is False
+    # a wall between the camera and the object occludes it although it is on-axis and in range
+    occluded = _flat_scene([3.0, 0.0, 0.3])
+    occluded.height[:, :] = 0.0
+    ij = occluded.spec.world_to_cell(np.array([[1.5, 0.0]]))[0]
+    occluded.height[ij[0] - 2:ij[0] + 2, :] = 2.0           # a wall slab across x=1.5, taller than the camera
+    v = det.visible(occluded, occluded.start_position, 0.0)[0]
+    assert v["visible"] is False and v["visible_fraction"] < 1.0
+
+
 def test_world_model_integrate(small_scene, envelope):
     sc = small_scene
     wm = WorldModel.around(sc.start_position[:2], 20.0, envelope)

@@ -136,6 +136,10 @@ pub struct ObjectHypothesis {
     pub confidence: f64,
     pub confirmed: bool,
     pub n_detections: u64,
+    /// detections from inside the belief map's confirmation range (dn_core.mapping.belief.BeliefConfig)
+    pub n_close: u64,
+    /// closest distance (m) this hypothesis was ever detected from; `None` before the first detection
+    pub closest_view_m: Option<f64>,
 }
 
 /// /dn/autonomy/objects

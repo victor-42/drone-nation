@@ -267,6 +267,40 @@ def _fly(core, scene, offset, steps, clock, dt=0.05, start=None, plan_every=10, 
     return pos, min_clear, np.array(traj)
 
 
+def test_on_detections_confirms_bear_and_objects_reports_saved_info():
+    """AutonomyCore never sees a true bear position - only Detection messages (from a sim-side node
+    running NoisyGTDetector.visible(), or a real detector) - and fuses them the same way `objects()`
+    (the GCS "bear hypotheses" / registered-bears layer) has always reported them."""
+    from dn_core.interfaces import Detection
+    from dn_demo.autonomy import AutonomyCore
+    core = AutonomyCore()
+    pos = np.array([0.0, 0.0, 1.3])
+    core.on_state(StateEstimate(stamp=0.0, position=pos, velocity=np.zeros(3),
+                                orientation=np.array([1.0, 0.0, 0.0, 0.0]), angular_velocity=np.zeros(3)))
+    assert core.objects() == []
+    bear_pos = np.array([2.0, 0.1, 0.3])
+    for k in range(6):
+        core.on_detections([Detection(stamp=float(k), class_name="teddy_bear", confidence=0.9, position=bear_pos)])
+    objs = core.objects()
+    assert len(objs) == 1
+    o = objs[0]
+    assert o["class"] == "teddy_bear" and o["confirmed"] is True
+    assert o["n_detections"] == 6 and o["n_close"] == 6
+    assert o["closest_view_m"] == pytest.approx(2.24, abs=0.01)
+    assert np.allclose(o["position"], bear_pos, atol=0.05)
+    # a single sighting is tracked but not confirmed yet (needs confirm_min_detections repeats)
+    once = AutonomyCore()
+    once.on_state(core.state)
+    once.on_detections([Detection(stamp=0.0, class_name="teddy_bear", confidence=0.9, position=bear_pos)])
+    assert once.objects()[0]["confirmed"] is False
+    # detections with no state yet, or an empty list, are ignored rather than raising
+    fresh = AutonomyCore()
+    fresh.on_detections([Detection(stamp=0.0, class_name="teddy_bear", confidence=0.9, position=bear_pos)])
+    assert fresh.objects() == []
+    core.on_detections([])
+    assert len(core.objects()) == 1
+
+
 def test_subgoal_keeps_line_of_sight_around_a_corner():
     from dn_core.grid import GridSpec
     from dn_demo.autonomy import AutonomyCore, segment_free

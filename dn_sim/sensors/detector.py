@@ -67,6 +67,19 @@ class NoisyGTDetector:
         off = np.maximum(np.abs(az) / ha, np.abs(el) / hv)
         return ok, dist, off
 
+    def _visible_fraction(self, scene, cam_pos, obj) -> float:
+        """Share of 6 probe points on `obj` (centre + +-size*0.4 along each axis) with line of sight to
+        `cam_pos` through the height field - the occlusion half of "in cone and not obstructed"."""
+        probes = np.array([obj.position,
+                           obj.position + [0, 0, obj.size * 0.4],
+                           obj.position + [obj.size * 0.4, 0, 0],
+                           obj.position + [0, obj.size * 0.4, 0],
+                           obj.position - [obj.size * 0.4, 0, 0],
+                           obj.position - [0, obj.size * 0.4, 0]])
+        los = line_of_sight(scene.height, scene.spec, cam_pos, probes,
+                            end_tolerance=min(0.15, obj.size / 2), ceiling=scene.ceiling)
+        return float(los.mean())
+
     def detect(self, scene, cam_pos, yaw: float, *, stamp: float, rng: np.random.Generator,
                found_ids: set[int] | None = None, body_rot: np.ndarray | None = None) -> list[Detection]:
         c = self.cfg
@@ -78,18 +91,10 @@ class NoisyGTDetector:
             ok, dist, off = self.in_fov(cam_pos, rot, centres)
             for k in np.nonzero(ok)[0]:
                 obj = scene.objects[k]
-                probes = np.array([obj.position,
-                                   obj.position + [0, 0, obj.size * 0.4],
-                                   obj.position + [obj.size * 0.4, 0, 0],
-                                   obj.position + [0, obj.size * 0.4, 0],
-                                   obj.position - [obj.size * 0.4, 0, 0],
-                                   obj.position - [0, obj.size * 0.4, 0]])
-                los = line_of_sight(scene.height, scene.spec, cam_pos, probes,
-                                    end_tolerance=min(0.15, obj.size / 2), ceiling=scene.ceiling)
-                n_vis = int(los.sum())
+                vis_frac = self._visible_fraction(scene, cam_pos, obj)
+                n_vis = round(vis_frac * 6)
                 if n_vis < c.min_visible_points:
                     continue
-                vis_frac = n_vis / len(probes)
                 p = float(self.detection_probability(dist[k], off[k])) * (0.5 + 0.5 * vis_frac)
                 if rng.random() > p:
                     continue
@@ -115,3 +120,26 @@ class NoisyGTDetector:
                                   confidence=float(rng.uniform(0.1, 0.6)), position=pos,
                                   position_cov=np.eye(3) * 0.04, source="noisy_gt_fp"))
         return dets
+
+    def visible(self, scene, cam_pos, yaw: float, *, body_rot: np.ndarray | None = None,
+               min_visible_fraction: float = 0.5) -> list[dict]:
+        """Deterministic "can a modern CV detector plausibly see this" check for every object in `scene`:
+        in the camera's cone and range (`in_fov`) AND at least `min_visible_fraction` of it unobstructed
+        (line of sight through the height field) - the same cone/range/occlusion geometry `detect()` uses,
+        without its probabilistic recall/position-noise/false-positive model (no RNG, no `stamp`/latency).
+        Ground truth only (needs the true object positions): used by the sim side only (e.g.
+        dn_ros.nodes.sim_depth_node), never by the deployable autonomy, which only ever sees the resulting
+        Detection messages. Returns one dict per `scene.objects`, in order."""
+        c = self.cfg
+        cam_pos = np.asarray(cam_pos, dtype=float)
+        rot = camera_rotation(yaw, c.mount_pitch_deg, body_rot)
+        out = []
+        if not scene.objects:
+            return out
+        ok, dist, _off = self.in_fov(cam_pos, rot, scene.object_positions())
+        for k, obj in enumerate(scene.objects):
+            vis_frac = self._visible_fraction(scene, cam_pos, obj) if ok[k] else 0.0
+            out.append({"index": k, "object_id": obj.id, "class_name": obj.class_name,
+                       "visible": bool(ok[k] and vis_frac >= min_visible_fraction),
+                       "visible_fraction": round(vis_frac, 3), "dist": round(float(dist[k]), 3)})
+        return out

@@ -25,7 +25,7 @@ import numpy as np
 
 from dn_core.geometry import angle_diff
 from dn_core.grid import GridSpec
-from dn_core.interfaces import DepthPoints, Frame, StateEstimate, VelocitySetpoint
+from dn_core.interfaces import DepthPoints, Detection, Frame, StateEstimate, VelocitySetpoint
 from dn_core.mapping.world_model import WorldModel
 from dn_core.perception.range_map import LocalObstacleMemory
 from dn_core.planning.candidates import Candidate, CandidateGenerator
@@ -190,6 +190,25 @@ class AutonomyCore:
                 rot = camera_rotation(st.yaw, self.det_cfg.mount_pitch_deg, body_rotation(st.orientation))
                 for d in frames:
                     self.wm.integrate(d, rot, [], None)
+
+    def on_detections(self, detections: list[Detection]):
+        """Fuse object detections into the belief map (`objects()` / the GCS "bear hypotheses" layer).
+        Detections come from a sim-side node that checks "in the front camera's cone, in range and not
+        obstructed" against the true scene (dn_sim.sensors.detector.NoisyGTDetector.visible, wired in by
+        dn_ros.nodes.sim_depth_node) or, on the real drone, an onboard detector - AutonomyCore itself never
+        sees a true bear position, only these Detection messages, same as a real YOLO backend would give it."""
+        if not detections:
+            return
+        with self.lock:
+            st = self.state
+            if st is None:
+                return
+            rot = camera_rotation(st.yaw, self.det_cfg.mount_pitch_deg, body_rotation(st.orientation))
+            info = self.wm.integrate(None, rot, detections, st.position, rot)
+            for hid in info["confirmed"]:
+                h = self.wm.belief.hypotheses.get(hid)
+                if h is not None:
+                    self._event(f"bear confirmed: #{hid} at ({h.position[0]:.1f}, {h.position[1]:.1f})")
 
     # ------------------------------------------------------------------ commands
     def command(self, cmd: dict) -> dict:
@@ -567,12 +586,16 @@ class AutonomyCore:
                 "shape": [nx, ny], "data": g}
 
     def objects(self) -> list[dict]:
-        """Object (bear) belief hypotheses (GCS interface v1). Empty without a detector."""
+        """Object (bear) belief hypotheses, with everything the belief map keeps about each one (GCS
+        interface v1: the operator's "registered / written down" view, vs the GT-only "should have seen"
+        layer the GCS computes itself). Empty until `on_detections` has fused at least one detection."""
         with self.lock:
             hyps = list(self.wm.belief.hypotheses.values())
         return [{"id": int(h.id), "class": h.class_name, "position": [round(float(v), 3) for v in h.position],
                  "confidence": round(float(h.confidence), 3), "confirmed": bool(h.confirmed),
-                 "n_detections": int(h.n_detections)} for h in hyps]
+                 "n_detections": int(h.n_detections), "n_close": int(h.n_close),
+                 "closest_view_m": None if not math.isfinite(h.closest_view) else round(float(h.closest_view), 2)}
+                for h in hyps]
 
     def map_grid(self, factor: int = 2) -> dict:
         """Occupancy for display: int8 grid (-1 unknown, 0 free, 100 occupied), row-major over (ix, iy)
