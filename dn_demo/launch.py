@@ -105,10 +105,15 @@ class Launcher:
             return ProcSpec("sim", cmd, env=isaac_env(), cwd=str(REPO), stop_timeout=25)
         node = {"bridge": "px4_bridge_node", "autonomy": "autonomy_node", "depth": "sim_depth_node"}[name]
         cmd = [self.py, "-m", f"dn_ros.nodes.{node}"]
+        ros_args = []
         if name == "autonomy" and self.args.avoidance != "vfh":
-            cmd += ["--ros-args", "-p", f"avoidance:={self.args.avoidance}"]
-        if name == "bridge" and inst > 0:            # PX4 instance i: /px4_i/fmu/..., MAV_SYS_ID i+1
-            cmd += ["--ros-args", "-p", f"fmu_prefix:=/px4_{inst}/fmu", "-p", f"target_system:={inst + 1}"]
+            ros_args += ["-p", f"avoidance:={self.args.avoidance}"]
+        if name in ("bridge", "autonomy") and inst > 0:       # PX4 instance i: /px4_i/fmu/...
+            ros_args += ["-p", f"fmu_prefix:=/px4_{inst}/fmu"]
+        if name == "bridge" and inst > 0:                      # MAV_SYS_ID of instance i = i + 1
+            ros_args += ["-p", f"target_system:={inst + 1}"]
+        if ros_args:
+            cmd += ["--ros-args", *ros_args]
         return ProcSpec(name, cmd, env=env, cwd=str(REPO), stop_timeout=5)
 
     # ------------------------------------------------------------------ lifecycle
