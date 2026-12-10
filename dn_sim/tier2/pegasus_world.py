@@ -85,9 +85,30 @@ def scene_usd(scene, out_dir: str | Path | None = None) -> Path:
     out = Path(out_dir or Path(os.environ.get("DN_RUNS_DIR", REPO_ROOT / "runs")) / "scenes" / "usd")
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"scene_{scene.seed}_{scene.split}_v3.usda"  # v2: default prim /World; v3: bear prims + semantics
-    if not path.exists():
-        build_usd_stage(scene_to_dict(scene), path)
+    # Always rebuild and replace the cached file when its content differs: a cache keyed only on the file
+    # name kept stale geometry (e.g. older bear placeholders) after export.py changed.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.usda")
+    build_usd_stage(scene_to_dict(scene), tmp)
+    if path.exists() and path.read_bytes() == tmp.read_bytes():
+        tmp.unlink()
+    else:
+        os.replace(tmp, path)
     return path
+
+
+def add_scene(scene, prim_path: str = "/World/DNScene"):
+    """Reference the scene USD into the current Kit stage and add the demo lighting (dome + sun) and a
+    safety ground plane. Used by make_world and by tools/render_bears.py (same code path as the demo)."""
+    stage = omni.usd.get_context().get_stage()
+    usd = scene_usd(scene)
+    add_reference_to_stage(str(usd), prim_path)
+    if not stage.GetPrimAtPath(f"{prim_path}/Scene/floor").IsValid():
+        raise RuntimeError(f"scene USD did not load: {usd}")
+    from isaacsim.core.api.objects import GroundPlane
+    GroundPlane("/World/ground", size=60.0, z_position=-0.002)          # safety net below the scene floor
+    UsdLux.DomeLight.Define(stage, "/World/DomeLight").CreateIntensityAttr(600.0)
+    UsdLux.DistantLight.Define(stage, "/World/Sun").CreateIntensityAttr(700.0)
+    return usd
 
 
 def make_world(scene=None, vehicle: str = "x500", *, px4_dir: str | None = None, vehicle_id: int = 0,
@@ -99,15 +120,14 @@ def make_world(scene=None, vehicle: str = "x500", *, px4_dir: str | None = None,
     pg = PegasusInterface()
     pg._world = World(**pg._world_settings)
     world = pg.world
-    stage = omni.usd.get_context().get_stage()
     if scene is not None:
-        add_reference_to_stage(str(scene_usd(scene)), "/World/DNScene")
-        if not stage.GetPrimAtPath("/World/DNScene/Scene/floor").IsValid():
-            raise RuntimeError(f"scene USD did not load: {scene_usd(scene)}")
-    from isaacsim.core.api.objects import GroundPlane
-    GroundPlane("/World/ground", size=60.0, z_position=-0.002)          # safety net below the scene floor
-    UsdLux.DomeLight.Define(stage, "/World/DomeLight").CreateIntensityAttr(600.0)
-    UsdLux.DistantLight.Define(stage, "/World/Sun").CreateIntensityAttr(700.0)
+        add_scene(scene)
+    else:
+        from isaacsim.core.api.objects import GroundPlane
+        stage = omni.usd.get_context().get_stage()
+        GroundPlane("/World/ground", size=60.0, z_position=-0.002)
+        UsdLux.DomeLight.Define(stage, "/World/DomeLight").CreateIntensityAttr(600.0)
+        UsdLux.DistantLight.Define(stage, "/World/Sun").CreateIntensityAttr(700.0)
     if start is None:
         start = takeoff_position(scene) if scene is not None else (0.0, 0.0)
     if start_yaw is None:

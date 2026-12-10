@@ -3,8 +3,9 @@ scene says they are: visible geometry, semantic label, size, resting on the floo
 
     python -m tools.bear_check --seed 3                     # pxr only (usd-core or Isaac's python), no Kit
     python -m tools.bear_check --seed 3 --usd runs/scenes/usd/scene_3_train_v3.usda   # an existing file
-    $ISAACSIM_PYTHON -m tools.bear_check --seed 3 --kit     # inside Kit: reference the scene like
-                                                            # dn_sim.tier2.pegasus_world.make_world does
+    $ISAACSIM_PYTHON -m tools.bear_check --seed 3 --kit     # inside Kit, live stage loaded like the demo
+                                                            # (dn_sim.tier2.pegasus_world.add_scene)
+    $ISAACSIM_PYTHON -m tools.render_bears --seed 3         # live check + RTX images (tools/render_bears.py)
 
 Exit code 0 = all bears OK, 1 = problems (listed), 2 = pxr / Kit not available.
 """
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -41,6 +43,19 @@ def main(argv=None) -> int:
     from dn_sim.scenes.usd_check import check_usd_bears
 
     sc = IndoorSceneGenerator().generate(a.seed, a.split)
+    if app is not None and not a.usd:
+        # the demo's code path: dn_sim.tier2.pegasus_world.add_scene (used by make_world) regenerates the
+        # cached scene USD under $DN_RUNS_DIR/scenes/usd and references it at /World/DNScene
+        import omni.usd
+
+        from dn_sim.tier2.pegasus_world import add_scene
+        omni.usd.get_context().new_stage()
+        path = add_scene(sc)
+        app.update()
+        stage = omni.usd.get_context().get_stage()
+        root = "/World/DNScene/Objects"
+        problems, rows = check_usd_bears(sc, stage, root=root)
+        return _report(a, sc, path, root, problems, rows, app)
     path = Path(a.usd) if a.usd else Path(tempfile.mkdtemp()) / f"scene_{sc.seed}_{sc.split}.usda"
     if not a.usd:
         build_usd_stage(scene_to_dict(sc), path)
@@ -58,6 +73,10 @@ def main(argv=None) -> int:
         stage = Usd.Stage.Open(str(path))
         root = "/World/Objects"
     problems, rows = check_usd_bears(sc, stage, root=root)
+    return _report(a, sc, path, root, problems, rows, app)
+
+
+def _report(a, sc, path, root, problems, rows, app) -> int:
     if a.json:
         print(json.dumps({"seed": sc.seed, "split": sc.split, "usd": str(path), "root": root,
                           "problems": problems, "bears": rows}, indent=1))
@@ -68,9 +87,14 @@ def main(argv=None) -> int:
                   f"pos err {r['origin_err']:.4f} m  bottom {r['bottom']:.3f} / support {r['support']:.3f}  "
                   f"extent {r['extent']}  visible {r['visible']}  label {r['label']}  collider {r['collider']}")
         print("OK" if not problems else "PROBLEMS:\n  " + "\n  ".join(problems))
+    rc = 0 if not problems else 1
     if app is not None:
-        app.close()
-    return 0 if not problems else 1
+        # SimulationApp.close() ends the process itself: buffered stdout was lost and the exit code was always
+        # 0. Flush and leave with our code (images / reports are already written).
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(rc)
+    return rc
 
 
 if __name__ == "__main__":
