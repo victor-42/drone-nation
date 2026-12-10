@@ -48,10 +48,26 @@ def geo_to_local_enu(lat, lon, alt, lat0, lon0, alt0) -> np.ndarray:
     return np.array([east, north, alt - alt0])
 
 
+SIH_POST_PARAMS = {
+    # Indoor drone: height from the downward range sensor (SIH simulates it exactly), not from the
+    # simulated baro whose random drift lets EKF2 believe it climbed 1.3 m while it rose 0.75 m.
+    "EKF2_HGT_REF": 2,
+    "EKF2_RNG_CTRL": 2,
+}
+
+
 def px4_command(instance: int, workdir: Path) -> tuple[list[str], dict]:
+    import shutil
+
     root = Path(os.environ.get("PX4_ROOT", Path.home() / "dn_stack" / "PX4-Autopilot"))
     build = root / "build" / "px4_sitl_default"
-    cmd = [str(build / "bin" / "px4"), str(build / "etc"), "-s", "etc/init.d-posix/rcS", "-i", str(instance),
+    etc = workdir / "px4_etc"                     # private copy (700 kB) with our airframe .post hook
+    if not etc.exists() and (build / "etc").is_dir():
+        shutil.copytree(build / "etc", etc, symlinks=True)
+    post = etc / "init.d-posix" / "airframes" / "10040_sihsim_quadx.post"
+    if post.parent.is_dir():
+        post.write_text("".join(f"param set {k} {v}\n" for k, v in SIH_POST_PARAMS.items()))
+    cmd = [str(build / "bin" / "px4"), str(etc), "-s", "etc/init.d-posix/rcS", "-i", str(instance),
            "-w", str(workdir), "-d"]
     env = dict(os.environ)
     env.update(PX4_SIM_MODEL="sihsim_quadx", PX4_SYS_AUTOSTART="10040", PX4_SIMULATOR="sihsim",
