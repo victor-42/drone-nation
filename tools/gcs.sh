@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Start the DroneNation desktop GCS (Rust/egui).
+# tools/demo.sh starts this automatically (--gcs desktop, the default) with the right profile/endpoints
+# for the scene it just launched; run this script directly only to reconnect, use another profile, or
+# replay a recording:
 #   tools/gcs.sh                      # profile "sim": PX4 SITL instance 0 + demo zenoh bridge + sim control
 #   tools/gcs.sh --profile sih        # GPU-free sim (tools/demo.sh --sim sih --instance 2 ..., docs/GCS.md)
 #   tools/gcs.sh --profile real       # the real drone (endpoints in ~/.config/dn-gcs/gcs.toml)
 #   tools/gcs.sh --replay ~/dn_runs/gcs/recordings/<session>
-# For the sim, start the demo WITHOUT its built-in web MAVLink link (PX4 talks to one GCS only):
-#   tools/demo.sh --no-gcs
+# PX4 talks to one GCS at a time, so running this next to the demo's own copy fails to bind the fixed
+# local port - stop that one first, or start the demo with --gcs none (QGroundControl) or --gcs web.
 # OpenGL: if the GPU driver cannot create a context (e.g. after a driver update without reboot:
 # "Driver/library version mismatch"), the GCS is restarted once with Mesa software rendering.
 # Force it with DN_GCS_GL=software, disable the fallback with DN_GCS_GL=native. See docs/GCS.md.

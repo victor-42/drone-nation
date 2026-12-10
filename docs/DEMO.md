@@ -12,18 +12,20 @@ On the GPU workstation (Ubuntu 22.04, ROS 2 Humble, `~/dn_stack` from `tools/set
 ```bash
 cd ~/IdeaProjects/drone-nation   # the workstation clone of main
 tools/setup_demo.sh          # once: px4_msgs release/1.14 workspace + demo venv (idempotent)
-tools/demo.sh                # scene seed 3, web GCS on http://127.0.0.1:8080
+tools/demo.sh                # scene seed 3, desktop GCS (tools/gcs.sh) pops up, web UI on http://127.0.0.1:8080
 tools/demo.sh --random --split test      # random held-out scene
 tools/demo.sh --seed 42 --avoidance policy:latest
-tools/demo.sh --host 0.0.0.0             # web GCS also reachable from the laptop (Tailscale: http://100.80.165.27:8080)
+tools/demo.sh --host 0.0.0.0 --gcs web   # pilot from the browser instead (Tailscale: http://100.80.165.27:8080)
 ```
 
 Stop: `Ctrl-C` in that terminal, the **Stop demo** button (Scene & sim tab), or `tools/demo_stop.sh`.
-All processes (Isaac, PX4, agent, nodes) are stopped; logs stay in `$DN_RUNS_DIR/demo/logs/`.
+All processes (Isaac, PX4, agent, nodes, desktop GCS) are stopped; logs stay in `$DN_RUNS_DIR/demo/logs/`.
 
 Options (`tools/demo.sh --help`): `--rtf 1` (the sim never runs faster than real time; 0 = unlimited),
 `--render-hz 30` (viewport frames per simulated second), `--camera follow|top|free`, `--headless`,
-`--no-gcs` (leave PX4's GCS link to QGroundControl), `--no-profile`, `--gcs-url`, `--port`,
+`--gcs desktop|web|none` (pilot link: the Rust desktop GCS - default, auto-built with `tools/setup_gcs.sh`
+and falls back to `web` if missing -, the browser's own MAVLink panel, or none for QGroundControl),
+`--no-profile`, `--gcs-url`, `--port`,
 `--vehicle aos7|x500|iris` (default aos7, ADR 0009), `--instance i` (PX4 SITL instance i next to another
 demo: XRCE udp 8888+i, topics /px4_i/fmu, GCS udp 18570+i; also set `ROS_DOMAIN_ID`, `--port`, `--demo-dir`).
 Scripted check: `$DN_PY -m tools.demo_check --url http://127.0.0.1:<port> [--timeout-scale N]` (N > 1 when the

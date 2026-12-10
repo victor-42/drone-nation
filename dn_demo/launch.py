@@ -56,6 +56,12 @@ def find_zenoh_bridge() -> str | None:
     return shutil.which("zenoh-bridge-ros2dds")
 
 
+def find_gcs_bin() -> str | None:
+    """The Rust desktop GCS binary ($DN_GCS_BIN or gcs/target/release/dn-gcs), built by tools/setup_gcs.sh."""
+    cand = os.environ.get("DN_GCS_BIN") or str(REPO / "gcs" / "target" / "release" / "dn-gcs")
+    return cand if os.access(cand, os.X_OK) else None
+
+
 def isaac_env() -> dict:
     """Environment for Isaac Sim: no ROS (Isaac's own ROS 2 bridge must not pick up the system Humble)."""
     env = {k: v for k, v in os.environ.items() if k not in ROS_VARS}
@@ -79,6 +85,7 @@ class Launcher:
         self.shutdown_requested = threading.Event()
         self.server = None
         self.zenoh_bin = None if getattr(args, "no_zenoh", True) else find_zenoh_bridge()
+        self.gcs_bin = find_gcs_bin()
 
     # ------------------------------------------------------------------ specs
     def spec(self, name: str, seed: int | None = None, split: str | None = None) -> ProcSpec:
@@ -95,6 +102,14 @@ class Launcher:
         if name == "zenoh":
             cmd = [self.zenoh_bin, "-c", str(REPO / "configs" / "zenoh" / "bridge.json5"), "-l", self.args.zenoh_listen]
             return ProcSpec("zenoh", cmd, env=env, stop_signal=signal.SIGTERM, stop_timeout=3)
+        if name == "gcs":
+            profile = "sih" if getattr(self.args, "sim", "isaac") == "sih" else "sim"
+            mavlink = f"{self.args.gcs_url}@{24570 + inst}"
+            zenoh = self.args.zenoh_listen if (self.zenoh_bin and not self.args.no_zenoh) else "none"
+            simctl = f"http://127.0.0.1:{self.args.port}"
+            cmd = [str(REPO / "tools" / "gcs.sh"), "--profile", profile, "--mavlink", mavlink,
+                   "--zenoh", zenoh, "--simctl", simctl]
+            return ProcSpec("gcs", cmd, env=env, cwd=str(REPO), stop_signal=signal.SIGTERM, stop_timeout=5)
         if name == "sim":
             cmd = [self.isaac_py, "-m", "dn_demo.sim_app", "--seed", str(seed), "--camera", self.args.camera,
                    "--rtf", str(self.args.rtf), "--render-hz", str(self.args.render_hz),
@@ -126,6 +141,8 @@ class Launcher:
             self.message = f"udp {xport} busy: using the XRCE-DDS agent that is already running"
             print(f"[launch] {self.message}", flush=True)
         self._start_zenoh()
+        if self.args.gcs == "desktop":
+            self.sup.start(self.spec("gcs"))
         self._start_scene(seed, split)
 
     def _start_zenoh(self):
@@ -200,7 +217,7 @@ class Launcher:
 
     def stop_all(self):
         self.state = "stopping"
-        for n in ("autonomy", "depth", "bridge", "sim", "zenoh", "xrce"):
+        for n in ("gcs", "autonomy", "depth", "bridge", "sim", "zenoh", "xrce"):
             self.sup.stop(n)
         self.state = "stopped"
 
@@ -225,8 +242,12 @@ def main(argv=None):
     ap.add_argument("--no-profile", action="store_true", help="do not write the indoor parameter profile on connect")
     ap.add_argument("--gcs-url", default="udpout:127.0.0.1:18570",
                     help="MAVLink GCS link of PX4 instance 0 (pymavlink URL)")
-    ap.add_argument("--no-gcs", action="store_true",
-                    help="do not open the MAVLink GCS link (the desktop GCS or QGC talks to PX4 instead)")
+    ap.add_argument("--gcs", choices=["desktop", "web", "none"], default="desktop",
+                    help="pilot MAVLink link: desktop = auto-start the Rust desktop GCS (tools/gcs.sh, "
+                         "gcs/target/release/dn-gcs; tools/setup_gcs.sh builds it - falls back to web if "
+                         "missing), web = the browser's built-in pilot panel, none = leave PX4's GCS slot "
+                         "free for QGroundControl")
+    ap.add_argument("--no-gcs", action="store_true", help="shorthand for --gcs none")
     ap.add_argument("--no-zenoh", action="store_true",
                     help="do not start zenoh-bridge-ros2dds (the desktop GCS's ROS link)")
     ap.add_argument("--zenoh-listen", default="tcp/127.0.0.1:7447",
@@ -256,9 +277,15 @@ def main(argv=None):
     from dn_demo.web.server import DemoContext, GroundTruthReceiver, create_app
 
     lc = Launcher(args)
+    if args.no_gcs:
+        args.gcs = "none"
+    if args.gcs == "desktop" and lc.gcs_bin is None:
+        print("[launch] gcs/target/release/dn-gcs not built (tools/setup_gcs.sh builds it): falling back "
+              "to the browser's built-in pilot link (--gcs web to always use it)", flush=True)
+        args.gcs = "web"
     gcs = None
     stop = threading.Event()
-    if not args.no_gcs:
+    if args.gcs == "web":
         from dn_demo.gcs_link import INDOOR_PROFILE, GcsLink
         gcs = GcsLink(args.gcs_url, auto_profile=None if args.no_profile else INDOOR_PROFILE)
         threading.Thread(target=gcs.run, args=(stop,), daemon=True).start()
@@ -276,8 +303,9 @@ def main(argv=None):
     def _term(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, _term)
-    print(f"[launch] scene seed {seed} ({split}); web GCS on http://{args.host}:{args.port}  (Ctrl-C to stop)",
-          flush=True)
+    pilot = {"desktop": "desktop GCS (tools/gcs.sh)", "web": "web GCS", "none": "no pilot link (QGroundControl)"}[args.gcs]
+    print(f"[launch] scene seed {seed} ({split}); pilot link: {pilot}; web UI on http://{args.host}:{args.port}  "
+          f"(Ctrl-C to stop)", flush=True)
     try:
         server.run()
     except KeyboardInterrupt:
