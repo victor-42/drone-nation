@@ -95,6 +95,16 @@ enum Cmd {
         /// stay in the air at the end (no land)
         #[arg(long)]
         no_land: bool,
+        /// fly the points as separate go-tos, one after the other, each sent after the previous arrival
+        /// (exactly one map click each: op goto without z) instead of a waypoint mission
+        #[arg(long)]
+        each: bool,
+        /// --each: hover this long at each reached target before the next go-to
+        #[arg(long, default_value_t = 3.0)]
+        hold_s: f64,
+        /// --each: max seconds per target
+        #[arg(long, default_value_t = 60.0)]
+        leg_timeout: f64,
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -185,6 +195,9 @@ fn main() -> Result<()> {
             timeout,
             rate_hz,
             no_land,
+            each,
+            hold_s,
+            leg_timeout,
             out,
         } => {
             let (cfg, _) = Config::load(cli.config.as_deref())?;
@@ -202,6 +215,9 @@ fn main() -> Result<()> {
                 scene_frame,
                 avoidance: avoidance.clone(),
                 timeout: *timeout,
+                each: *each,
+                hold_s: *hold_s,
+                leg_timeout: *leg_timeout,
             });
             f.no_land = *no_land;
             let mut steps = vec!["takeoff".to_string(), "goto".to_string()];
@@ -388,6 +404,9 @@ struct GotoSpec {
     scene_frame: bool,
     avoidance: String,
     timeout: f64,
+    each: bool,
+    hold_s: f64,
+    leg_timeout: f64,
 }
 
 // ---------------------------------------------------------------------------------------- flight
@@ -911,6 +930,13 @@ impl<'a> Flight<'a> {
                 json!({"error": "offboard hand-over failed", "mode_ok": ok_mode, "executive": exec_mode}),
             );
         }
+        // separate go-tos (one map click each), sent after the previous arrival
+        if spec.each {
+            let base = json!({"spawn": spawn, "home_enu": home, "home_shift": shift,
+                              "waypoints_scene": spec.points, "waypoints_local": local,
+                              "avoidance": spec.avoidance, "mode": "each"});
+            return self.goto_each(&spec, &local, base);
+        }
         // the waypoint mission (core, same as the map)
         let mut m = WaypointMission::new(local.clone());
         m.z = Some(self.alt as f64);
@@ -999,6 +1025,123 @@ impl<'a> Flight<'a> {
                    "start_local": p0, "end_local": p1, "end_error_local_m": err, "settle_s": settled_s,
                    "position_mode_after": took, "events": m.events}),
         )
+    }
+
+    /// `--each`: every point is its own autonomy go-to, sent like one map click (`cmd::goto(x, y, None)`
+    /// via `Session::ros_command`) after the previous one arrived and hovered `hold_s`. Per target:
+    /// send time, autonomy ack (status shows the goal), arrival (PX4 estimate within the autonomy's arrive
+    /// radius 0.35 m) and the autonomy's own "reached" (hold at the goal without goal), or give-up /
+    /// timeout / left Offboard. A go-to the autonomy does not show after 2 s is re-sent (counted).
+    fn goto_each(&mut self, spec: &GotoSpec, local: &[[f64; 2]], mut base: Value) -> bool {
+        const ARRIVE: f64 = 0.35;
+        let d2 = |a: [f64; 2], b: [f64; 2]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+        let near = |v: &Option<Vec<f64>>, p: [f64; 2], tol: f64| match v {
+            Some(g) if g.len() >= 2 => d2([g[0], g[1]], p) <= tol,
+            _ => false,
+        };
+        let mut targets = vec![];
+        let mut all = true;
+        for (i, g) in local.iter().enumerate() {
+            let g = *g;
+            let p0 = self.pos();
+            let t_sent = unix_now();
+            self.s.ros_command(&cmd::goto(g[0], g[1], None));
+            self.log(&format!(
+                "target {}: goto ({:.2}, {:.2}) local, {:.2} m",
+                i + 1,
+                g[0],
+                g[1],
+                d2([p0[0], p0[1]], g)
+            ));
+            let (mut t_ack, mut t_arr, mut t_reached) = (None, None, None);
+            let mut resends = 0;
+            let mut last_send = Instant::now();
+            let mut min_d = f64::INFINITY;
+            let mut outcome = "timeout";
+            let t = Instant::now();
+            while t.elapsed().as_secs_f64() < spec.leg_timeout {
+                let v = self.v();
+                if v.mode != "Offboard" {
+                    outcome = "left_offboard";
+                    break;
+                }
+                let now = unix_now();
+                let pos = v
+                    .position_enu
+                    .map(|p| [p[0] as f64, p[1] as f64])
+                    .unwrap_or([f64::NAN; 2]);
+                let d = d2(pos, g);
+                min_d = min_d.min(d);
+                if t_arr.is_none() && d <= ARRIVE {
+                    t_arr = Some(now);
+                }
+                let au = {
+                    let rn = self.s.ros_now();
+                    self.s.ros_state.lock().unwrap().autonomy_fresh(rn).cloned()
+                };
+                if let Some(a) = &au {
+                    if t_ack.is_none() && near(&a.goal, g, 0.05) {
+                        t_ack = Some(now);
+                    }
+                    if t_ack.is_some() && a.goal.is_none() && a.behaviour == "hold" {
+                        if near(&a.hold_point, g, 0.05) {
+                            t_reached = Some(now);
+                            outcome = "arrived";
+                        } else {
+                            outcome = "gave_up";
+                        }
+                        break;
+                    }
+                }
+                if t_ack.is_none() && last_send.elapsed().as_secs_f64() > 2.0 && resends < 3 {
+                    self.s.ros_command(&cmd::goto(g[0], g[1], None));
+                    resends += 1;
+                    last_send = Instant::now();
+                    self.log(&format!("target {}: not acknowledged, re-sent", i + 1));
+                }
+                self.s.mav.set_sticks(0.0, 0.0, 0.5, 0.0);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if outcome == "arrived" && t_arr.is_none() {
+                // the autonomy saw it inside its radius between our samples
+                t_arr = t_reached;
+            }
+            let ok = outcome == "arrived";
+            all &= ok;
+            self.log(&format!(
+                "target {}: {outcome} after {:.1} s (closest {min_d:.2} m)",
+                i + 1,
+                unix_now() - t_sent
+            ));
+            if !ok && outcome != "timeout" && outcome != "gave_up" {
+                targets.push(json!({"i": i, "target_local": g, "target_scene": spec.points[i], "t_sent": t_sent,
+                    "t_ack": t_ack, "resends": resends, "t_arrived": t_arr, "t_autonomy_reached": t_reached,
+                    "outcome": outcome, "start_local": p0, "closest_m": min_d}));
+                break;
+            }
+            if !ok {
+                // hold where we are (like the pilot pressing "hold") before the next target
+                self.s.ros_command(&cmd::set_behaviour("hold"));
+            }
+            // hover at the target (the autonomy holds at the goal)
+            let t_h = Instant::now();
+            while t_h.elapsed().as_secs_f64() < spec.hold_s {
+                self.s.mav.set_sticks(0.0, 0.0, 0.5, 0.0);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let p1 = self.pos();
+            targets.push(json!({"i": i, "target_local": g, "target_scene": spec.points[i], "t_sent": t_sent,
+                "t_ack": t_ack, "resends": resends, "t_arrived": t_arr, "t_autonomy_reached": t_reached,
+                "outcome": outcome, "start_local": p0, "end_local": p1, "closest_m": min_d,
+                "hover_error_local_m": d2([p1[0], p1[1]], g), "t_hover_end": unix_now()}));
+        }
+        let took = self.mode("Position", 5.0);
+        self.sticks_for(2.0, [0.0, 0.0, 0.5, 0.0]);
+        let n_ok = targets.iter().filter(|t| t["outcome"] == "arrived").count();
+        base["targets"] = json!(targets);
+        base["arrived"] = json!(n_ok);
+        base["position_mode_after"] = json!(took);
+        self.result("goto", all && took, base)
     }
 
     fn land(&mut self) -> bool {
