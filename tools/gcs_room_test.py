@@ -15,7 +15,7 @@ Metrics (all from the simulator ground truth, scene frame):
   success          final position in the target room and within --tol (0.5 m) of the target, and the flight
                    (GCS report) completed: landed and disarmed in the target room
   min_clearance_m  min over samples of (distance from the drone centre to the nearest cell that is occupied at
-                   cruise height in the GT height map) - robot radius 0.38 m; must be >= 0
+                   cruise height in the GT height map) - robot radius 0.24 m; must be >= 0
   time_s, path_length_m, final_error_m
 """
 from __future__ import annotations
@@ -31,7 +31,7 @@ from pathlib import Path
 
 import numpy as np
 
-ROBOT_RADIUS = 0.38
+ROBOT_RADIUS = 0.24   # AOS 7 EVO footprint (FlightEnvelope.robot_radius, ADR 0008)
 CRUISE_Z = 1.3
 
 

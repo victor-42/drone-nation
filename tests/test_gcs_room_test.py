@@ -75,8 +75,11 @@ def test_evaluate_success_and_failures(scene):
     short = tgt - 0.6 * (tgt - np.asarray(plan.waypoints[-2])) / np.linalg.norm(tgt - np.asarray(plan.waypoints[-2]))
     m = rt.evaluate(scene, _traj([spawn, *plan.waypoints[:-1], short]), plan.target, plan.target_room)
     assert not m["success"] and m["final_error_m"] == pytest.approx(0.6, abs=0.01)
-    # straight line through the wall: negative clearance -> fail even though the end is right
-    m = rt.evaluate(scene, _traj([spawn, plan.target]), plan.target, plan.target_room)
+    # a leg through a solid (here: out through the outer wall and back) has negative clearance -> fail even
+    # though the end is right (with the 0.24 m AOS 7 radius the straight spawn->target line of this scene fits
+    # through the door, so it no longer serves as the wall example)
+    outside = [-1.0, -1.0]
+    m = rt.evaluate(scene, _traj([spawn, outside, plan.target]), plan.target, plan.target_room)
     assert m["min_clearance_m"] < 0 and not m["success"]
     # not disarmed -> fail; no samples -> fail
     assert not rt.evaluate(scene, good, plan.target, plan.target_room, disarmed=False)["success"]

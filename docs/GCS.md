@@ -182,7 +182,7 @@ the same commands as the map:
 
 1. picks start (= the scene spawn) and a target in another room from the generated scene (ground truth is
    used **only** to choose and to evaluate): reachable through a door, >= 0.8 m body clearance, 3-7 m
-   reference path (`dn_core.planning` distance field on the `FlightEnvelope` free space, robot radius 0.38 m);
+   reference path (`dn_core.planning` distance field on the `FlightEnvelope` free space, robot radius 0.24 m = AOS 7);
 2. restarts the scene (POST `/simctl/v1/scene`) so the vehicle rests on the spawn;
 3. runs `dn-gcs-cli goto`: connect, pre-flight, arm + take-off 1.3 m, avoidance layer, Engage + Offboard,
    the `WaypointMission` (one go-to = `--method direct`, or door waypoints: 0.8 m in front of the door centre,
@@ -193,7 +193,7 @@ the same commands as the map:
    within 0.5 m of the target, min clearance >= 0, landed and disarmed; **nav_success** = the same with the
    hover position just before Land (excludes the landing drift of SIH); min clearance = min over samples of
    (distance from the drone centre to the nearest cell occupied at cruise height in the GT height map) -
-   0.38 m; also time, path length, final error, PX4-estimate-vs-GT error.
+   0.24 m; also time, path length, final error, PX4-estimate-vs-GT error.
 
 ```bash
 # PC, SIH demo running (see Start; here with zenoh on 7449)
