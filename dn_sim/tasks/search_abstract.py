@@ -572,11 +572,13 @@ class AbstractSearchEnv:
             frames = self.rig.capture(sc, self.position, self.yaw, stamp=self.time, rng=self.rng, t=t_act)
             for f in frames:
                 self.wm.integrate(f, rot_det, [], None)
+                self._log(("depth", f, rot_det))
             depth = frames[0]
         else:
             rot_depth = camera_rotation(self.yaw, c.depth.mount_pitch_deg)
             depth = self.camera.capture(sc, self.position, self.yaw, stamp=self.time, rng=self.rng, t=t_act)
             self.wm.integrate(depth, rot_depth, [], None)
+            self._log(("depth", depth, rot_depth))
         dets = self.detector.detect(sc, self.position, self.yaw, stamp=self.time, rng=self.rng)
         self._det_queue.append((self.time + c.detector.latency, self.position.copy(), rot_det, dets, depth))
         while self._det_queue and self._det_queue[0][0] <= self.time + 1e-9:
