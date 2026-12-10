@@ -125,7 +125,7 @@ def accuracy(model: CandidateScorer, data: dict) -> float:
 
 @dataclass
 class TrainScorerConfig:
-    env: SearchEnvConfig = field(default_factory=SearchEnvConfig)
+    env: SearchEnvConfig = field(default_factory=lambda: SearchEnvConfig(obs_version=1))   # v1 tokens
     teacher: str = "classical"
     train_episodes: int = 40
     val_episodes: int = 12

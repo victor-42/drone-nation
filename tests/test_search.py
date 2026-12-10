@@ -10,6 +10,7 @@ from tests.conftest import small_scene_config
 
 
 def _env(**kw):
+    kw.setdefault("obs_version", 1)      # this file tests the v1 candidate-token observation
     cfg = SearchEnvConfig(scene=small_scene_config(), time_budget=kw.pop("time_budget", 120.0), **kw)
     return AbstractSearchEnv(cfg)
 

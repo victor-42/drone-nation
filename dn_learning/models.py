@@ -170,3 +170,69 @@ class CandidateScorer(nn.Module):
             g = torch.cat([g, privileged if privileged is not None else torch.zeros(len(g), self.privileged_dim,
                                                                                      device=g.device)], -1)
         return logits, self.value_head(g).squeeze(-1)
+
+
+class MapEncoder(nn.Module):
+    """Egocentric map planes (B, C, M, M) -> feature map (B, F, M/4, M/4) + pooled vector (B, 2F)."""
+
+    def __init__(self, channels: int, feat: int = 32):
+        super().__init__()
+        self.c1 = nn.Conv2d(channels, 16, 5, stride=2, padding=2)
+        self.c2 = nn.Conv2d(16, feat, 3, stride=2, padding=1)
+        self.c3 = nn.Conv2d(feat, feat, 3, stride=1, padding=1)
+
+    def forward(self, x):
+        h = F.elu(self.c1(x))
+        h = F.elu(self.c2(h))
+        h = F.elu(self.c3(h)) + h
+        pooled = torch.cat([h.mean(dim=(2, 3)), h.amax(dim=(2, 3))], dim=-1)
+        return h, pooled
+
+
+class SearchV2Scorer(nn.Module):
+    """Search v2 actor (ADR 0012 §3): CNN over the egocentric belief/coverage/frontier/occupancy planes,
+    candidate tokens enriched with the CNN features sampled at the candidate's map position, a global
+    token (mission features + pooled map), transformer self-attention over [global, candidates] ->
+    one logit per candidate. The value head is the CRITIC: it may take privileged features
+    (`privileged_dim`, asymmetric PPO); it is not part of the exported actor."""
+
+    def __init__(self, schema, d_model: int = 64, n_heads: int = 4, n_layers: int = 2, map_feat: int = 32,
+                 privileged_dim: int = 0):
+        super().__init__()
+        self.schema = schema
+        self.enc = MapEncoder(schema.map_channels, map_feat)
+        self.tok = mlp([schema.token_dim + map_feat, d_model, d_model])
+        self.glob = mlp([schema.global_dim + 2 * map_feat, d_model, d_model])
+        layer = nn.TransformerEncoderLayer(d_model, n_heads, dim_feedforward=2 * d_model, dropout=0.0,
+                                           batch_first=True, norm_first=True)
+        self.encoder = nn.TransformerEncoder(layer, n_layers, enable_nested_tensor=False)
+        self.logit = mlp([d_model, d_model, 1])
+        self.privileged_dim = privileged_dim
+        self.value_head = mlp([d_model + 2 * map_feat + schema.global_dim + privileged_dim, 128, 64, 1])
+
+    def _trunk(self, map_planes, tokens, mask, glob):
+        fmap, pooled = self.enc(map_planes)
+        # token features 0/1 = (forward, left) / half window in [-1, 1]: rows = forward, cols = left
+        grid = torch.stack([tokens[..., 1], tokens[..., 0]], dim=-1)[:, :, None, :]      # (B, K, 1, 2) (x=col, y=row)
+        samp = F.grid_sample(fmap, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+        samp = samp[..., 0].transpose(1, 2)                                                # (B, K, F)
+        t = self.tok(torch.cat([tokens, samp], dim=-1))
+        g = self.glob(torch.cat([glob, pooled], dim=-1))
+        x = torch.cat([g[:, None], t], dim=1)
+        pad = torch.cat([torch.zeros_like(mask[:, :1]), ~mask], dim=1)
+        z = self.encoder(x, src_key_padding_mask=pad)
+        return z, pooled
+
+    def forward(self, map_planes, tokens, mask, glob):
+        """Actor: map (B,C,M,M), tokens (B,K,F), mask (B,K) bool, glob (B,G) -> logits (B,K) (-1e9 = invalid)."""
+        z, _ = self._trunk(map_planes, tokens, mask, glob)
+        return self.logit(z[:, 1:]).squeeze(-1).masked_fill(~mask, -1e9)
+
+    def forward_with_value(self, map_planes, tokens, mask, glob, privileged=None):
+        z, pooled = self._trunk(map_planes, tokens, mask, glob)
+        logits = self.logit(z[:, 1:]).squeeze(-1).masked_fill(~mask, -1e9)
+        parts = [z[:, 0], pooled, glob]
+        if self.privileged_dim:
+            parts.append(privileged if privileged is not None
+                         else torch.zeros(len(glob), self.privileged_dim, device=glob.device))
+        return logits, self.value_head(torch.cat(parts, -1)).squeeze(-1)
