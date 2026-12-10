@@ -206,8 +206,11 @@ def _spawn(scene):
 
 def run_cli(args, plan: Plan, out_dir: Path) -> dict:
     pts = plan.waypoints if args.method == "waypoints" else [plan.target]
-    cmd = [args.cli, "--profile", args.profile, "goto", "--frame", "scene", "--avoidance", args.avoidance,
-           "--alt", str(args.alt), "--timeout", str(args.timeout), "--out", str(out_dir / "cli_report.json")]
+    cmd = [args.cli, "--profile", args.profile]
+    if args.zenoh:
+        cmd += ["--zenoh", args.zenoh]
+    cmd += ["goto", "--frame", "scene", "--avoidance", args.avoidance,
+            "--alt", str(args.alt), "--timeout", str(args.timeout), "--out", str(out_dir / "cli_report.json")]
     for x, y in pts:
         cmd += ["--to", f"{x:.3f},{y:.3f}"]
     print("[room_test] " + " ".join(cmd), flush=True)
@@ -228,6 +231,27 @@ def evaluate_report(scene, plan: Plan, report: dict, tol: float) -> dict:
                  flight_ok=bool(report.get("ok")), landed=det.get("landed"), disarmed=det.get("disarmed"))
     m["gcs_ok"] = bool(report.get("ok"))
     m["goto"] = next((s.get("detail") for s in report.get("steps", []) if s.get("step") == "goto"), None)
+    # GT error while hovering at the target, just before the land command (excludes landing drift)
+    t_land = next((s["t"] for s in report.get("local", []) if s.get("mode") == "Land"), None)
+    gt = [s for s in report.get("gt", []) if t_land is None or s["t"] <= t_land]
+    if gt:
+        p = gt[-1]["p"]
+        m["hover_error_m"] = round(float(np.hypot(p[0] - plan.target[0], p[1] - plan.target[1])), 3)
+    # PX4 estimate (local + spawn - home shift) vs GT: estimator error over the flight
+    g = m["goto"] or {}
+    sp, sh = g.get("spawn"), g.get("home_shift") or [0.0, 0.0]
+    loc, gts = report.get("local", []), report.get("gt", [])
+    if sp and loc and gts:
+        tg = np.array([s["t"] for s in gts])
+        errs = []
+        for s in loc:
+            k = int(np.argmin(np.abs(tg - s["t"])))
+            if abs(tg[k] - s["t"]) < 0.1 and gts[k]["p"][2] > 0.3:
+                e = np.array(s["p"][:2]) - np.array(sh) + np.array(sp[:2]) - np.array(gts[k]["p"][:2])
+                errs.append(float(np.hypot(*e)))
+        if errs:
+            m["estimate_error_m"] = {"mean": round(float(np.mean(errs)), 3), "p95": round(float(np.percentile(errs, 95)), 3),
+                                     "max": round(float(np.max(errs)), 3)}
     return m
 
 
@@ -236,6 +260,7 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=3)
     ap.add_argument("--split", default="train")
     ap.add_argument("--profile", default="sih")
+    ap.add_argument("--zenoh", default=None, help="override the profile's Zenoh endpoint (e.g. tcp/127.0.0.1:7449)")
     ap.add_argument("--cli", default=str(Path(__file__).resolve().parent.parent / "gcs/target/release/dn-gcs-cli"))
     ap.add_argument("--method", choices=["direct", "waypoints"], default="direct",
                     help="direct = one autonomy go-to to the target; waypoints = door waypoints, then the target")
