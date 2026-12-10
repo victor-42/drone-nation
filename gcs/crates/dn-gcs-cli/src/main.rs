@@ -211,9 +211,17 @@ fn main() -> Result<()> {
             let ok = f.run(&steps);
             std::thread::sleep(Duration::from_secs(1)); // a little ground truth after touchdown
             let (local, gt) = traj.stop();
+            let texts: Vec<String> = s
+                .mav
+                .snapshot()
+                .status_text
+                .iter()
+                .map(|t| format!("[{}] {}", t.severity_name, t.text))
+                .collect();
             let report = json!({"ok": ok, "profile": s.profile_name, "mavlink": s.profile.mavlink, "alt": alt,
                                 "frame": frame, "to": pts, "avoidance": avoidance,
-                                "steps": f.results, "timeline": f.timeline, "local": local, "gt": gt,
+                                "steps": f.results, "timeline": f.timeline, "px4_messages": texts,
+                                "local": local, "gt": gt,
                                 "recording": s.recorder.as_ref().map(|r| r.dir.display().to_string())});
             let path = out
                 .clone()
