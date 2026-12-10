@@ -21,10 +21,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from dn_core.grid import GridSpec
+
+if TYPE_CHECKING:
+    from dn_core.voxel_world import VoxelWorld
 
 SPLITS = ("train", "val", "test")
 
@@ -220,6 +224,26 @@ class Scene:
     start_position: np.ndarray  # (3,)
     start_yaw: float
     dynamic_actors: list[DynamicActor] = field(default_factory=list)
+    # ---- sim-v2 (ADR 0013), None/empty for 2.5D scenes. `height` stays a valid 2.5D projection.
+    voxels: VoxelWorld | None = None        # true 3D occupancy (5 cm voxels)
+    parts: list = field(default_factory=list)          # 3D boxes (Part) the voxels were built from (render/USD)
+    material: np.ndarray | None = None      # (nx, ny) uint8 surface material: 0 normal, 1 dark, 2 reflective
+    room_types: list[str] = field(default_factory=list)
+    distractors: list[SceneObject] = field(default_factory=list)   # bear look-alikes (cushions, plush toys)
+    generator: str = "indoor_v1"
+
+    @property
+    def is_3d(self) -> bool:
+        return self.voxels is not None
+
+    def world(self) -> VoxelWorld:
+        """VoxelWorld of the scene (built from the height field for 2.5D scenes, cached)."""
+        if self.voxels is not None:
+            return self.voxels
+        if "_world_cache" not in self.__dict__:
+            from dn_core.voxel_world import VoxelWorld
+            self.__dict__["_world_cache"] = VoxelWorld.from_heightfield(self.height, self.spec, self.ceiling)
+        return self.__dict__["_world_cache"]
 
     def obstacle_mask(self, z_lo: float) -> np.ndarray:
         """Cells with something rising above z_lo (i.e. relevant at flight height >= z_lo)."""

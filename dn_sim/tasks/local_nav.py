@@ -41,7 +41,10 @@ from dn_core.planning.distance import DistanceField, clearance_map, grid_graph
 from dn_core.planning.envelope import FlightEnvelope
 from dn_core.schemas import LocalNavSchema
 from dn_core.sensor_rig import SensorRigConfig, mount_rotation, rig_config, rig_rays
+from dn_core.voxel_world import torch_band_mask, torch_solid
+from dn_sim.scenes.flat_v2 import FlatConfig, FlatSceneGenerator
 from dn_sim.scenes.indoor import IndoorSceneGenerator, SceneConfig, seeds_for_split
+from dn_sim.sensors.realism import SensorRealismConfig, VioDriftConfig
 from dn_sim.vehicle.airframe import VehicleConfig
 from dn_sim.vehicle.px4_like import PX4LikeQuad, ReducedVelocityModel
 from dn_sim.vehicle.torch_math import quat_rotate, quat_to_rotmat
@@ -72,6 +75,14 @@ class LocalNavConfig:
     split: str = "train"
     n_scenes: int = 8
     scene: SceneConfig = field(default_factory=lambda: SceneConfig(num_dynamic_actors=(0, 2)))
+    # sim-v2 (ADR 0013): world representation and scene generator. "2p5d" + "indoor_v1" is the legacy path
+    # (schema v2 checkpoints); "voxel" casts rays / checks collisions against 3D voxels (5 cm high, OR-pooled to
+    # map_resolution horizontally); "flat_v2" = generated multi-room flats (dn_sim.scenes.flat_v2, `flat`).
+    world: str = "2p5d"                   # 2p5d | voxel
+    scene_generator: str = "indoor_v1"    # indoor_v1 | flat_v2
+    flat: FlatConfig = field(default_factory=lambda: FlatConfig(num_dynamic_actors=(0, 2)))
+    realism: SensorRealismConfig = field(default_factory=SensorRealismConfig)
+    drift: VioDriftConfig = field(default_factory=VioDriftConfig)
     envelope: FlightEnvelope = field(default_factory=FlightEnvelope)
     schema: LocalNavSchema = field(default_factory=LocalNavSchema)
     rig: SensorRigConfig = field(default_factory=SensorRigConfig)   # range sensors (ADR 0008/0010)
@@ -129,6 +140,14 @@ class LocalNavEnv:
         self.schema = c.schema
         self.rng = np.random.default_rng(c.seed)
         self.tgen = torch.Generator(device=self.device).manual_seed(c.seed)
+        if c.world not in ("2p5d", "voxel") or c.scene_generator not in ("indoor_v1", "flat_v2"):
+            raise ValueError(f"world={c.world!r} scene_generator={c.scene_generator!r}")
+        self.voxel = c.world == "voxel"
+        if c.scene_generator == "flat_v2" and not self.voxel:
+            raise ValueError("flat_v2 scenes need world=voxel (overhangs, thin legs, door leaves)")
+        if (self.voxel or c.realism.enabled or c.drift.enabled) and self.schema.version < 3:
+            raise ValueError("sim-v2 world / sensor realism / VIO drift change the observation semantics: "
+                             "use LocalNavSchema version >= 3 (schema.version=3)")
         self._build_scenes()
         self._build_episode_pool()
         self._build_rig()
@@ -160,6 +179,8 @@ class LocalNavEnv:
         self.prev_ctg = torch.zeros(self.n, **self.kw)
         self.yaw_mode = torch.zeros(self.n, dtype=torch.long, device=self.device)
         self.yaw_param = torch.zeros(self.n, **self.kw)
+        self.drift_p = torch.zeros(self.n, 3, **self.kw)        # VIO drift (odometry frame = D_t(world))
+        self.drift_yaw = torch.zeros(self.n, **self.kw)
         self.ep_stats = {k: torch.zeros(self.n, **self.kw) for k in ("return", "length", "min_clear", "path")}
         self.reset_all()
 
@@ -170,10 +191,13 @@ class LocalNavEnv:
     # ------------------------------------------------------------------ scenes
     def _build_scenes(self):
         c = self.cfg
-        gen = IndoorSceneGenerator(c.scene)
         seeds = seeds_for_split(c.split, c.n_scenes, start=c.seed * 1000)
+        if c.scene_generator == "flat_v2":
+            gen = FlatSceneGenerator(c.flat)
+        else:
+            gen = IndoorSceneGenerator(c.scene)
         self.scenes = [gen.generate(s) for s in seeds]
-        f = int(round(c.map_resolution / c.scene.resolution))
+        f = int(round(c.map_resolution / self.scenes[0].spec.resolution))
         specs = [sc.spec.coarsen(f) for sc in self.scenes]
         nx = max(s.shape[0] for s in specs)
         ny = max(s.shape[1] for s in specs)
@@ -182,17 +206,47 @@ class LocalNavEnv:
         S = len(self.scenes)
         height = np.zeros((S, nx, ny), dtype=np.float32)
         clear = np.zeros((S, nx, ny), dtype=np.float32)
+        # voxel world at the scene's native resolution (5 cm): collisions / rays / materials; planning grids at
+        # map_resolution use the fine clearance min-pooled (conservative by < 1 fine cell)
+        self.vres = self.scenes[0].spec.resolution
+        vnx = max(sc.spec.shape[0] for sc in self.scenes)
+        vny = max(sc.spec.shape[1] for sc in self.scenes)
+        self.vshape = (vnx, vny) if self.voxel else (1, 1)
+        bits = np.full((S,) + self.vshape, np.int64((1 << 63) - 1), dtype=np.int64)    # outside the scene = solid
+        material = np.zeros((S,) + self.vshape, dtype=np.int64)
+        corner = np.zeros((S,) + self.vshape, dtype=bool)
         self.free_np = []      # inflated (radius + margin): where starts and goals are sampled
         self.nav_np = []       # collision-free (radius only): where cost-to-go is defined
+        env_ = c.envelope
+        band = (env_.obstacle_z, env_.cruise_z + env_.vertical_clearance)     # the flight slab
         for k, sc in enumerate(self.scenes):
             h = max_pool(sc.height, f, fill=sc.ceiling)
             hp = np.full((nx, ny), sc.ceiling, dtype=np.float32)
             hp[:h.shape[0], :h.shape[1]] = h
             height[k] = hp
-            clear[k] = clearance_map(c.envelope.blocking(hp), self.res)
-            self.free_np.append(clear[k] >= c.envelope.inflation_radius)
-            self.nav_np.append(clear[k] >= c.envelope.robot_radius)
+            if self.voxel:
+                vw = sc.world()
+                sx, sy = vw.bits.shape
+                bits[k, :sx, :sy] = vw.bits
+                fb = np.ones(self.vshape, dtype=bool)
+                fb[:sx, :sy] = vw.blocking(*band)
+                cf = clearance_map(fb, self.vres)
+                cfp = np.zeros((nx * f, ny * f), dtype=np.float32)
+                cfp[:min(nx * f, cf.shape[0]), :min(ny * f, cf.shape[1])] = cf[:nx * f, :ny * f]
+                clear[k] = -max_pool(-cfp, f, fill=0.0)
+                if sc.material is not None:
+                    material[k, :sx, :sy] = sc.material
+                r = max(1, int(round(c.realism.corner_dist / self.vres)))
+                corner[k] = ~fb & ndimage.binary_dilation(fb, structure=np.ones((2 * r + 1, 1), bool)) & \
+                    ndimage.binary_dilation(fb, structure=np.ones((1, 2 * r + 1), bool))
+            else:
+                clear[k] = clearance_map(env_.blocking(hp), self.res)
+            self.free_np.append(clear[k] >= env_.inflation_radius)
+            self.nav_np.append(clear[k] >= env_.robot_radius)
         self.height = torch.tensor(height, **self.kw)
+        self.bits = torch.tensor(bits, dtype=torch.int64, device=self.device)
+        self.material = torch.tensor(material, dtype=torch.int64, device=self.device)
+        self.corner = torch.tensor(corner, dtype=torch.bool, device=self.device)
         self.clear2d = torch.tensor(clear, **self.kw)
         self.ceiling = torch.tensor([sc.ceiling for sc in self.scenes], **self.kw)
         A = max(1, max(len(sc.dynamic_actors) for sc in self.scenes))
@@ -217,6 +271,10 @@ class LocalNavEnv:
         offs = [(i, j) for i in range(-rc, rc + 1) for j in range(-rc, rc + 1)
                 if (i * self.res) ** 2 + (j * self.res) ** 2 <= r * r]
         self.body_offsets = torch.tensor(offs, dtype=torch.long, device=self.device)
+        rv = int(math.ceil(r / self.vres))
+        voffs = [(i, j) for i in range(-rv, rv + 1) for j in range(-rv, rv + 1)
+                 if ((abs(i) - 0.5) * self.vres) ** 2 + ((abs(j) - 0.5) * self.vres) ** 2 <= r * r]   # cells touched
+        self.vbody_offsets = torch.tensor(voffs, dtype=torch.long, device=self.device)
 
     def _build_rig(self):
         """Zone-centre rays of the policy sensors (body frame) + per-ray / per-sensor properties."""
@@ -273,6 +331,14 @@ class LocalNavEnv:
         val = grid[scene, ix, iy]
         return torch.where(inb, val, torch.full_like(val, oob_value))
 
+    def _vlookup(self, grid: torch.Tensor, scene: torch.Tensor, xy: torch.Tensor, oob_value) -> torch.Tensor:
+        """Like _lookup on the fine voxel-resolution grids (material, corner)."""
+        ix = torch.floor(xy[..., 0] / self.vres).long()
+        iy = torch.floor(xy[..., 1] / self.vres).long()
+        inb = (ix >= 0) & (ix < self.vshape[0]) & (iy >= 0) & (iy < self.vshape[1])
+        val = grid[scene, ix.clamp(0, self.vshape[0] - 1), iy.clamp(0, self.vshape[1] - 1)]
+        return torch.where(inb, val, torch.full_like(val, oob_value))
+
     def actor_state(self, t: torch.Tensor, ids: torch.Tensor | None = None):
         """Positions (B,A,2), velocities (B,A,2), radius, height, active mask of dynamic actors.
         `t` must already be the time of the envs in `ids` (all envs if None)."""
@@ -300,9 +366,12 @@ class LocalNavEnv:
 
     def _raycast_core(self, origin, dirs, ts, sc, apos, arad, aheight, aon):
         pts = origin[:, None, None, :] + dirs[:, :, None, :] * ts[None, None, :, None]    # (B,R,S,3)
-        h = self._lookup(self.height, sc[:, None, None], pts[..., :2], 1e3)
         z = pts[..., 2]
-        solid = (z < h) | (z <= 0.0) | (z >= self.ceiling[sc][:, None, None])
+        if self.voxel:
+            solid = torch_solid(self.bits, sc[:, None, None], pts, self.vres, self.vshape, self.ceiling)
+        else:
+            h = self._lookup(self.height, sc[:, None, None], pts[..., :2], 1e3)
+            solid = (z < h) | (z <= 0.0) | (z >= self.ceiling[sc][:, None, None])
         for j in range(apos.shape[1]):
             d2 = ((pts[..., :2] - apos[:, None, None, j]) ** 2).sum(-1)
             solid = solid | ((d2 < arad[:, j, None, None] ** 2) & (z < aheight[:, j, None, None]) & aon[:, j, None, None])
@@ -473,6 +542,8 @@ class LocalNavEnv:
                            yaw=torch.as_tensor(spec["yaw0"], **self.kw), vel=vel0)
         self.goal[ids] = torch.as_tensor(spec["goal"], **self.kw)
         self.t[ids] = 0
+        self.drift_p[ids] = 0
+        self.drift_yaw[ids] = 0
         self.prev_action[ids] = 0
         self.mem_valid[ids] = False
         self.range_hist[ids] = 1.0
@@ -508,6 +579,7 @@ class LocalNavEnv:
         self.vehicle.step(v_w, yaw_sp, yaw_rate, c.control_dt)
         self.t += c.control_dt
         diverged = self._guard_vehicle_state(pos_before)
+        self._step_drift(c.control_dt)
 
         pos = self.vehicle.pos
         self.ep_stats["path"] += (pos - pos_before).norm(dim=1)
@@ -612,10 +684,23 @@ class LocalNavEnv:
         ix, iy, inb = self._cell(pos[:, :2])
         cx = (ix[:, None] + self.body_offsets[None, :, 0]).clamp(0, self.grid_shape[0] - 1)
         cy = (iy[:, None] + self.body_offsets[None, :, 1]).clamp(0, self.grid_shape[1] - 1)
-        h = self.height[self.scene_idx[:, None], cx, cy].max(1).values
         z_bottom = pos[:, 2] - c.body_half_height
-        pen_static = (h - z_bottom).clamp(min=0.0)
-        hit_static = h > z_bottom
+        if self.voxel:
+            # drone cylinder (robot_radius, +-body_half_height) vs 3D voxels at 5 cm; penetration ~ share of body
+            # cells hit x diameter
+            vx = torch.floor(pos[:, 0] / self.vres).long()
+            vy = torch.floor(pos[:, 1] / self.vres).long()
+            px = (vx[:, None] + self.vbody_offsets[None, :, 0]).clamp(0, self.vshape[0] - 1)
+            py = (vy[:, None] + self.vbody_offsets[None, :, 1]).clamp(0, self.vshape[1] - 1)
+            cols = self.bits[self.scene_idx[:, None], px, py]
+            band = torch_band_mask(z_bottom, pos[:, 2] + c.body_half_height)
+            occ = (cols & band[:, None]) != 0
+            hit_static = occ.any(1)
+            pen_static = occ.float().mean(1) * c.envelope.robot_radius * 2
+        else:
+            h = self.height[self.scene_idx[:, None], cx, cy].max(1).values
+            pen_static = (h - z_bottom).clamp(min=0.0)
+            hit_static = h > z_bottom
         ceil = self.ceiling[self.scene_idx]
         out_x = (pos[:, :2] < 0).any(1) | (pos[:, 0] >= self.grid_shape[0] * self.res) | \
             (pos[:, 1] >= self.grid_shape[1] * self.res)
@@ -664,13 +749,19 @@ class LocalNavEnv:
             ray_origin[:, a0:a1] = origins[:, k, None, :]
         hit = dist < self.ray_max - 1e-6
         dist = torch.where(hit, dist, self.ray_max.expand_as(dist))
+        d_true = dist
         dist, valid_ray = self._noisy(dist, hit, self.ray_sigma_base, self.ray_sigma_rel, self.ray_sigma_quad,
                                       self.ray_hole)
+        if self.cfg.realism.enabled:
+            dist, valid_ray, hit = self._realism(ids, ray_origin, dirs, d_true, hit, dist, valid_ray)
         valid = hit & (dist >= self.ray_min) & valid_ray
         self.meas_dist[ids], self.meas_hit[ids], self.meas_valid[ids] = dist, hit, valid_ray
         pts = ray_origin + dirs * dist[..., None]
+        # memory lives in the (drifting) odometry frame; clearing / binning use the estimated pose (== true pose
+        # without drift, bit-identical to the v2 path)
+        pts, pos_e, quat_e, yaw_e = self._to_odom(ids, pts, pos, quat)
         if not fresh:
-            self._clear_memory(ids, pos, quat, dist, valid_ray)
+            self._clear_memory(ids, pos_e, quat_e, dist, valid_ray)
             slot = self.mem_idx
         else:
             slot = (self.mem_idx - 1) % self.mem_frames
@@ -680,10 +771,9 @@ class LocalNavEnv:
             self.mem_idx = (self.mem_idx + 1) % self.mem_frames
         if len(ids) == self.n:
             rm = self._maybe_compiled("bin", self._bin_points)(self.mem_pts.reshape(self.n, -1, 3),
-                                                               self.mem_valid.reshape(self.n, -1), pos,
-                                                               self.vehicle.yaw)
+                                                               self.mem_valid.reshape(self.n, -1), pos_e, yaw_e)
         else:
-            rm = self._bin_memory(ids, pos, self.vehicle.yaw[ids])
+            rm = self._bin_memory(ids, pos_e, yaw_e)
         if fresh:
             self.range_hist[ids] = rm[:, None].expand(-1, self.schema.history, -1, -1)
         else:
@@ -691,6 +781,66 @@ class LocalNavEnv:
             self.range_hist[ids] = torch.cat([rm[:, None], hist[:, :-1]], dim=1)
         if self.aux_sensors:
             self._sense_aux(ids, pos, quat, t)
+
+    def _to_odom(self, ids, pts, pos, quat):
+        """Points (B,R,3) and pose of envs `ids` in the drifting VIO odometry frame D_t(world)
+        (D_t: yaw rotation by drift_yaw about the origin, then + drift_p). Identity without drift."""
+        yaw = self.vehicle.yaw[ids]
+        if not self.cfg.drift.enabled:
+            return pts, pos, quat, yaw
+        dy, dp = self.drift_yaw[ids], self.drift_p[ids]
+        c, s = torch.cos(dy), torch.sin(dy)
+
+        def rot(v):
+            x, y = v[..., 0], v[..., 1]
+            cc, ss = c.reshape(c.shape + (1,) * (v.dim() - 2)), s.reshape(s.shape + (1,) * (v.dim() - 2))
+            return torch.stack([cc * x - ss * y, ss * x + cc * y, v[..., 2]], -1)
+        pts_o = rot(pts) + dp.reshape(dp.shape[0], *([1] * (pts.dim() - 2)), 3)
+        pos_o = rot(pos) + dp
+        qz = torch.stack([torch.cos(dy / 2), torch.zeros_like(dy), torch.zeros_like(dy), torch.sin(dy / 2)], -1)
+        from dn_sim.vehicle.torch_math import quat_mul
+        return pts_o, pos_o, quat_mul(qz, quat), yaw + dy
+
+    def _goal_seen(self) -> torch.Tensor:
+        """Sub-goal as the actor sees it, in the true world frame: the goal was given in the odometry frame
+        at the episode start (D_0 = identity) and is read back through the current drift D_t^-1."""
+        if not self.cfg.drift.enabled:
+            return self.goal
+        g = self.goal - self.drift_p
+        c, s = torch.cos(-self.drift_yaw), torch.sin(-self.drift_yaw)
+        return torch.stack([c * g[:, 0] - s * g[:, 1], s * g[:, 0] + c * g[:, 1], g[:, 2]], 1)
+
+    def _step_drift(self, dt: float):
+        d = self.cfg.drift
+        if not d.enabled:
+            return
+        sq = math.sqrt(dt)
+        n = torch.randn(self.n, 4, generator=self.tgen, **self.kw)
+        self.drift_p[:, :2] += n[:, :2] * (d.pos_sigma * sq)
+        self.drift_p[:, 2] += n[:, 2] * (d.z_sigma * sq)
+        self.drift_yaw += n[:, 3] * (math.radians(d.yaw_sigma_deg) * sq)
+
+    def _realism(self, ids, ray_origin, dirs, d_true, hit, dist, valid_ray):
+        """ToF failure modes (dn_sim.sensors.realism): dark-surface dropouts, specular dropouts / ghost returns,
+        multipath bias near concave corners. Returns (dist, valid_ray, hit)."""
+        rc = self.cfg.realism
+        sc = self.scene_idx[ids][:, None]
+        hp = ray_origin + dirs * (d_true - 0.5 * self.cfg.ray_step).clamp_min(0.0)[..., None]   # last free sample
+        mat = self._vlookup(self.material, sc, hp[..., :2], 0)
+        cor = self._vlookup(self.corner, sc, hp[..., :2], False)
+        u = torch.rand(dist.shape, generator=self.tgen, **self.kw)
+        dark = hit & (mat == 1) & (d_true > rc.dark_range)
+        refl = hit & (mat == 2)
+        drop = (dark & (u < rc.dark_dropout)) | (refl & (u < rc.reflective_dropout))
+        ghost = refl & (u >= rc.reflective_dropout) & (u < rc.reflective_dropout + rc.reflective_ghost)
+        g = torch.rand(dist.shape, generator=self.tgen, **self.kw) * (rc.ghost_extra[1] - rc.ghost_extra[0]) + rc.ghost_extra[0]
+        dist = torch.where(ghost, dist + g, dist)
+        cm = hit & cor & (torch.rand(dist.shape, generator=self.tgen, **self.kw) < rc.corner_prob)
+        bias = (torch.randn(dist.shape, generator=self.tgen, **self.kw) * (rc.corner_sigma_base + rc.corner_sigma_rel * d_true)).abs()
+        dist = torch.where(cm, dist + bias, dist)
+        beyond = dist >= self.ray_max                       # ghost pushed past max range: no return
+        dist = torch.where(beyond, self.ray_max.expand_as(dist), dist)
+        return dist, valid_ray & ~drop, hit & ~beyond
 
     def _sense_aux(self, ids, pos, quat, t):
         """Up/down single-point ranges (TF-Luna / MTF-01): NaN where no valid return. Not in the policy obs."""
@@ -800,7 +950,7 @@ class LocalNavEnv:
         cy, sy = torch.cos(yaw), torch.sin(yaw)
         v = self.vehicle.vel
         vh = torch.stack([cy * v[:, 0] + sy * v[:, 1], -sy * v[:, 0] + cy * v[:, 1], v[:, 2]], 1)
-        g = self.goal - pos
+        g = self._goal_seen() - pos                     # actor: sub-goal through the (drifting) VIO frame
         gh = torch.stack([cy * g[:, 0] + sy * g[:, 1], -sy * g[:, 0] + cy * g[:, 1], g[:, 2]], 1)
         dist = gh.norm(dim=1, keepdim=True)
         gh_clip = gh * torch.clamp(sch.subgoal_clip / dist.clamp_min(1e-6), max=1.0)

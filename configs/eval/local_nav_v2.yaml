@@ -1,0 +1,19 @@
+# sim-v2 held-out local-nav suite (ADR 0014): same task as configs/train/local_nav_v2.yaml (final stage) on
+# test-split flats, nominal AOS 7 + PX4-like controller, hard collisions. Conditions: default test_conditions
+# (static / dynamic x face goal / face velocity / yaw mix); `scene.num_dynamic_actors` maps to flat.*.
+#   python -m dn_learning.eval_local_nav --config configs/eval/local_nav_v2.yaml --baselines vfh straight_shield
+env:
+  num_envs: 256
+  n_scenes: 32
+  split: test
+  vehicle_model: px4_like
+  collision_mode: hard
+  world: voxel
+  scene_generator: flat_v2
+  schema:
+    version: 3
+  realism:
+    enabled: true
+  drift:
+    enabled: true
+episodes: 256

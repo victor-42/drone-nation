@@ -282,10 +282,29 @@ class EvalSuiteConfig:
     conditions: list[EvalCondition] = field(default_factory=test_conditions)
 
 
+def translate_overrides(base: LocalNavConfig, overrides: dict) -> dict:
+    """Condition overrides are written for the v1 scene config (`scene.*`); on flat_v2 scenes (sim-v2) the same
+    knobs live under `flat.*` (people: num_dynamic_actors)."""
+    if base.scene_generator != "flat_v2":
+        return dict(overrides)
+    return {("flat." + k[len("scene."):] if k == "scene.num_dynamic_actors" else k): v for k, v in overrides.items()}
+
+
 def condition_env_config(base: LocalNavConfig, cond: EvalCondition) -> LocalNavConfig:
     d = to_dict(base)
-    ovs = [f"{k}={json.dumps(v)}" for k, v in cond.env_overrides.items()]
+    ovs = [f"{k}={json.dumps(v)}" for k, v in translate_overrides(base, cond.env_overrides).items()]
     return from_dict(LocalNavConfig, apply_overrides(d, ovs))
+
+
+def check_actor_schema(actor, env: LocalNavEnv):
+    """A learned policy must have been trained on the env's observation schema (e.g. v2 checkpoints are refused
+    on the sim-v2 env, schema v3)."""
+    inner = getattr(actor, "inner", actor)
+    pol = getattr(inner, "policy", None)
+    sch = getattr(pol, "schema", None)
+    if sch is not None and sch.fingerprint() != env.schema.fingerprint():
+        raise SchemaMismatch(f"{actor.name}: policy schema v{sch.version} ({sch.fingerprint()}) != env schema "
+                             f"v{env.schema.version} ({env.schema.fingerprint()})")
 
 
 def evaluate_suite(suite: EvalSuiteConfig, actors: list, log=print) -> dict:
@@ -295,6 +314,8 @@ def evaluate_suite(suite: EvalSuiteConfig, actors: list, log=print) -> dict:
               "conditions": {}}
     for cond in suite.conditions:
         env = LocalNavEnv(condition_env_config(suite.env, cond))
+        for actor in actors:
+            check_actor_schema(actor, env)
         plan = env.make_episode_plan(suite.episodes, suite.plan_seed)
         per_actor, raw = {}, {}
         for actor in actors:

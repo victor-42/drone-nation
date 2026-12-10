@@ -1,0 +1,44 @@
+{
+ "device": "cuda",
+ "num_envs": 4096,
+ "vehicle_model": "reduced",
+ "init_s": 16.206494092941284,
+ "steps": 100,
+ "step_s": 0.1170484709739685,
+ "env_steps_per_s": 34994.04960967792,
+ "resets_per_step": 12.11,
+ "rig": [
+  "front_tof",
+  "left_vl53",
+  "right_vl53",
+  "back_vl53"
+ ],
+ "rays": 384,
+ "peak_vram_gb": 1.33938944,
+ "breakdown_s_per_step": {
+  "_sense": 0.0655007791519165,
+  "_raycast": 0.04505177736282349,
+  "_obs": 0.021664953231811522,
+  "_sense_aux": 0.018528356552124023,
+  "_privileged_ranges": 0.009254469871520996,
+  "_reset": 0.006247923374176025,
+  "vehicle.step": 0.0056352877616882326,
+  "_clear_memory": 0.0050226163864135745,
+  "_ctg_now": 0.004214088916778564,
+  "_collision": 0.0040794754028320316,
+  "_bin_memory": 0.002421572208404541
+ },
+ "calls_per_step": {
+  "_raycast": 14.93,
+  "_privileged_ranges": 2.99,
+  "vehicle.step": 1.0,
+  "_collision": 1.0,
+  "_ctg_now": 3.98,
+  "_clear_memory": 1.0,
+  "_sense_aux": 1.99,
+  "_sense": 1.99,
+  "_obs": 1.99,
+  "_reset": 0.99,
+  "_bin_memory": 0.99
+ }
+}

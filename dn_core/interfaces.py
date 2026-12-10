@@ -130,6 +130,7 @@ class Detection(Stamped):
     position: np.ndarray | None = None       # (3,) world estimate (box centre + median depth)
     position_cov: np.ndarray | None = None   # (3,3)
     source: str = "unknown"
+    visible_fraction: float | None = None    # sim-v2: rendered share of the object not occluded (ADR 0012/0013)
 
 
 @dataclass
