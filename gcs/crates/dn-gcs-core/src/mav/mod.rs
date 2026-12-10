@@ -114,6 +114,22 @@ mod tests {
         }
         let y1 = b.core.state.position_enu.unwrap()[1];
         assert!(y1 - y0 > 1.0, "moved {:.2} m north", y1 - y0);
+        // fake PX4 leans into the motion: nose down (FRD pitch < 0), no roll; navball attitude set
+        let s = &b.core.state;
+        assert!(
+            s.pitch < -0.03 && s.roll.abs() < 0.01,
+            "{} {}",
+            s.pitch,
+            s.roll
+        );
+        let att = s.attitude().expect("attitude received");
+        assert!((att.pitch - s.pitch as f64).abs() < 1e-6);
+        // prograde (flying north, heading N) is at the centre-x, above the nose-down centre
+        let pg =
+            crate::navball::prograde_from_enu_velocity(s.velocity_enu.unwrap().map(|x| x as f64))
+                .unwrap();
+        let p = att.project_ned(pg);
+        assert!(p.x.abs() < 0.05 && p.y > 0.05, "{p:?}");
         // sticks time out to neutral
         b.run(1.0);
         assert_eq!(b.core.state.sticks, [0.0, 0.0, 0.5, 0.0]);

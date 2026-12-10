@@ -105,8 +105,14 @@ pub struct VehicleState {
     pub custom_mode: u32,
     pub system_status: String,
     pub landed_state: String,
+    /// MAVLink ATTITUDE (FRD/NED): roll right positive, radians
     pub roll: f32,
+    /// MAVLink ATTITUDE (FRD/NED): pitch nose-up positive, radians
     pub pitch: f32,
+    /// time of the last ATTITUDE message (None = never received; the navball shows "no attitude")
+    pub attitude_t: Option<f64>,
+    /// MAVLink ATTITUDE yaw (clockwise from north), radians
+    pub yaw_ned: f32,
     /// compass heading (0 = north, clockwise), degrees
     pub heading_deg: f32,
     /// ENU yaw (CCW from east), radians - the repo convention
@@ -162,6 +168,8 @@ impl Default for VehicleState {
             landed_state: String::new(),
             roll: 0.0,
             pitch: 0.0,
+            attitude_t: None,
+            yaw_ned: 0.0,
             heading_deg: 0.0,
             yaw_enu: 0.0,
             position_enu: None,
@@ -199,6 +207,11 @@ impl Default for VehicleState {
 }
 
 impl VehicleState {
+    /// Attitude for the navball (FRD/NED Euler angles), None until the first ATTITUDE message.
+    pub fn attitude(&self) -> Option<crate::navball::Attitude> {
+        self.attitude_t
+            .map(|_| crate::navball::Attitude::from_mavlink(self.roll, self.pitch, self.yaw_ned))
+    }
     /// Height above the home point (PX4's local z origin is the EKF origin, which can sit metres away
     /// from the take-off spot, e.g. baro drift before arming). Falls back to the local z without home.
     pub fn height(&self) -> Option<f32> {

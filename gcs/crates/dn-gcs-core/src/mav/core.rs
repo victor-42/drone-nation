@@ -209,6 +209,8 @@ impl MavCore {
             MavMessage::ATTITUDE(a) => {
                 st.roll = a.roll;
                 st.pitch = a.pitch;
+                st.yaw_ned = a.yaw;
+                st.attitude_t = Some(now);
                 st.heading_deg = a.yaw.to_degrees().rem_euclid(360.0);
                 st.yaw_enu = wrap_pi(std::f64::consts::FRAC_PI_2 - a.yaw as f64) as f32;
             }

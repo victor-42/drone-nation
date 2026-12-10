@@ -24,6 +24,10 @@ pub struct FakePx4 {
     pub pos_ned: [f32; 3],
     pub vel_ned: [f32; 3],
     pub yaw: f32,
+    /// tilt (FRD, rad): a multicopter leans into its horizontal motion (forward = nose down,
+    /// right = roll right); first-order smoothed, so the navball moves visibly with the fake PX4
+    pub roll: f32,
+    pub pitch: f32,
     pub landed: bool,
     pub takeoff_target: Option<f32>,
     pub offboard_available: bool,
@@ -57,6 +61,8 @@ impl Default for FakePx4 {
             pos_ned: [0.0; 3],
             vel_ned: [0.0; 3],
             yaw: 0.0,
+            roll: 0.0,
+            pitch: 0.0,
             landed: true,
             takeoff_target: None,
             offboard_available: false,
@@ -279,6 +285,15 @@ impl FakePx4 {
             self.pos_ned[2] = 0.0;
         }
         self.yaw = crate::util::wrap_pi((self.yaw + yaw_rate * dt) as f64) as f32;
+        {
+            // body-frame horizontal velocity -> lean angles (~17 deg at 3 m/s), 0.3 s time constant
+            let (c, s) = (self.yaw.cos(), self.yaw.sin());
+            let v_fwd = self.vel_ned[0] * c + self.vel_ned[1] * s;
+            let v_right = -self.vel_ned[0] * s + self.vel_ned[1] * c;
+            let a = (dt / 0.3).clamp(0.0, 1.0);
+            self.pitch += ((-0.1 * v_fwd).atan() - self.pitch) * a;
+            self.roll += ((0.1 * v_right).atan() - self.roll) * a;
+        }
         if now - self.last_hb >= 1.0 {
             self.last_hb = now;
             let mut base = MavModeFlag::MAV_MODE_FLAG_CUSTOM_MODE_ENABLED;
@@ -332,6 +347,8 @@ impl FakePx4 {
         if now - self.last_tel >= 0.05 {
             self.last_tel = now;
             self.out.push(MavMessage::ATTITUDE(ATTITUDE_DATA {
+                roll: self.roll,
+                pitch: self.pitch,
                 yaw: self.yaw,
                 ..Default::default()
             }));
