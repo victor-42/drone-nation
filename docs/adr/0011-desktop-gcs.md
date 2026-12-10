@@ -1,4 +1,4 @@
-# ADR 0008 – Desktop GCS (Rust/egui) with MAVLink, Zenoh and sim control
+# ADR 0011 – Desktop GCS (Rust/egui) with MAVLink, Zenoh and sim control
 
 **Context.** The demo's web GCS (ADR 0007) was enough to fly the sim, but Victor wants a ground station that
 works the same for the simulator and the real drone, runs natively on the workstation/laptop without a ROS

@@ -244,7 +244,7 @@ Base: `hw-sensors` + `main` (AOS 7 vehicle). Result files: `docs/results/sim_v2/
 
 ## Demo stack
 
-`tools/demo.sh` on the workstation: Isaac Sim GUI + Pegasus X500 + PX4 SITL + XRCE-DDS agent + ROS 2
+`tools/demo.sh` on the workstation: Isaac Sim GUI + Pegasus AOS 7 EVO (default; X500/Iris selectable) + PX4 SITL + XRCE-DDS agent + ROS 2
 bridge/autonomy/sim-depth nodes + a web GCS (MAVLink directly to PX4). Pilot flies manually, hands over
 to the autonomy by selecting Offboard, takes back by selecting any other mode; avoidance layers
 (VFH+, straight+shield, none, trained ONNX/.pt policies from the run registry) and behaviours (hold,

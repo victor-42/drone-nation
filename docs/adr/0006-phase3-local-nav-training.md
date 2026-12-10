@@ -79,3 +79,13 @@ flight restart (not bit-identical to an uninterrupted run). SIGTERM/SIGHUP stop 
 - Deploy the policy **behind the CBF shield**: in Tier 2 through PX4 the shield lifts the policy from
   0.789 to 0.922 of planned legs (it does not change Tier-1 success), so the shield belongs into
   training next (PLAN §3.2), together with a richer depth memory and a speed curriculum.
+
+## Amendment 2026-12-10: dynamic target lowered to 85 %
+
+Decision by Victor: the Tier-1 gate with moving people is lowered from >= 90 % to **>= 85 %** success on
+held-out scenes (the other gate items are unchanged: >= 95 % static, 1.5-2 m/s, beats the classical baselines,
+same policy >= 90 % in Tier 2 through PX4). Reason: with the AOS 7 + range-sensor rig, narrow doors
+(0.8-1.0 m) and furniture gaps (0.7-0.9 m), people blocking a door are the dominant failure; the policy reaches
+0.887 [0.844, 0.922] (`20261210-134340_p3a_main`, 256 test episodes), and a people/door fine-tune did not
+improve it. Results: docs/STATUS.md "Phase 3 - AOS 7 + sensor rig".
+

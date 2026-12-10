@@ -1,4 +1,4 @@
-# DroneNation demo: fly the X500 in Isaac Sim + PX4 like real hardware
+# DroneNation demo: fly the AOS 7 EVO in Isaac Sim + PX4 like real hardware
 
 One command starts Isaac Sim (GUI) with Pegasus and PX4 SITL in a generated indoor scene, the Micro
 XRCE-DDS agent, the ROS 2 autonomy nodes and a browser GCS. You fly the drone yourself over MAVLink and
@@ -10,7 +10,7 @@ switched while it flies. Design and pitfalls: [ADR 0007](adr/0007-demo-stack.md)
 On the GPU workstation (Ubuntu 22.04, ROS 2 Humble, `~/dn_stack` from `tools/setup_workstation.sh`):
 
 ```bash
-cd ~/dn_work/demo            # or any clone of the repo (branch demo)
+cd ~/IdeaProjects/drone-nation   # the workstation clone of main
 tools/setup_demo.sh          # once: px4_msgs release/1.14 workspace + demo venv (idempotent)
 tools/demo.sh                # scene seed 3, web GCS on http://127.0.0.1:8080
 tools/demo.sh --random --split test      # random held-out scene

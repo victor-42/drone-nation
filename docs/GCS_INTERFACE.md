@@ -1,6 +1,6 @@
 # GCS ⇄ drone interface (version 1)
 
-The desktop GCS (`gcs/`, [GCS.md](GCS.md), [ADR 0008](adr/0008-desktop-gcs.md)) talks to the vehicle over two
+The desktop GCS (`gcs/`, [GCS.md](GCS.md), [ADR 0011](adr/0011-desktop-gcs.md)) talks to the vehicle over two
 independent links plus, in simulation only, a third control API:
 
 | link | transport | purpose | flight-critical |

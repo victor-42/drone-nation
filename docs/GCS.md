@@ -3,7 +3,7 @@
 The DroneNation ground control station: one native program for the simulator and the real drone, with
 two independent links (MAVLink straight to PX4 for the pilot, a Zenoh link to the ROS 2 autonomy) plus the
 sim-only control API. Interface: [GCS_INTERFACE.md](GCS_INTERFACE.md); decision record:
-[ADR 0008](adr/0008-desktop-gcs.md).
+[ADR 0011](adr/0011-desktop-gcs.md).
 
 ```
 gcs/crates/dn-gcs-core   GUI-free core: MAVLink link + vehicle state, ROS/Zenoh link, sim control client,
