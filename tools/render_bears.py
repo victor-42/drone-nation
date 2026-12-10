@@ -209,6 +209,11 @@ if __name__ == "__main__":
     rc = 1
     try:
         rc = main()
-    finally:
-        app.close()
-    sys.exit(rc)
+    except Exception:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+    # SimulationApp.close() ends the process itself (exit code 0, unflushed stdout lost): flush and leave
+    # with our own code instead (images and bears.json are already written)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(rc)

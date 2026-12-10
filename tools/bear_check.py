@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -86,9 +87,14 @@ def _report(a, sc, path, root, problems, rows, app) -> int:
                   f"pos err {r['origin_err']:.4f} m  bottom {r['bottom']:.3f} / support {r['support']:.3f}  "
                   f"extent {r['extent']}  visible {r['visible']}  label {r['label']}  collider {r['collider']}")
         print("OK" if not problems else "PROBLEMS:\n  " + "\n  ".join(problems))
+    rc = 0 if not problems else 1
     if app is not None:
-        app.close()
-    return 0 if not problems else 1
+        # SimulationApp.close() ends the process itself: buffered stdout was lost and the exit code was always
+        # 0. Flush and leave with our code (images / reports are already written).
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(rc)
+    return rc
 
 
 if __name__ == "__main__":
