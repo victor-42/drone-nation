@@ -956,12 +956,27 @@ impl<'a> Flight<'a> {
         }
         let fly_s = t_start.elapsed().as_secs_f64();
         let done = m.state == MissionState::Done;
-        // settle at the target for a moment, then the pilot takes over (Position)
+        // settle: the autonomy holds at the goal (hold point = goal); wait until the vehicle is there and
+        // slow (it can pass the arrive radius at speed), max 12 s, then the pilot takes over (Position)
+        let last = *local.last().unwrap();
+        let mut settled_s = 0.0;
         if done {
-            self.sticks_for(3.0, [0.0, 0.0, 0.5, 0.0]);
+            let t = Instant::now();
+            let mut calm = 0;
+            while t.elapsed().as_secs_f64() < 12.0 && calm < 10 {
+                let v = self.v();
+                let p = v.position_enu.unwrap_or([f32::NAN; 3]);
+                let s = v.velocity_enu.unwrap_or([f32::NAN; 3]);
+                let d = ((p[0] as f64 - last[0]).powi(2) + (p[1] as f64 - last[1]).powi(2)).sqrt();
+                let sp = ((s[0] * s[0] + s[1] * s[1]) as f64).sqrt();
+                calm = if d < 0.15 && sp < 0.15 { calm + 1 } else { 0 };
+                self.s.mav.set_sticks(0.0, 0.0, 0.5, 0.0);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            settled_s = t.elapsed().as_secs_f64();
+            self.log(&format!("settled at the goal after {settled_s:.1} s"));
         }
         let p1 = self.pos();
-        let last = *local.last().unwrap();
         let err = ((p1[0] - last[0]).powi(2) + (p1[1] - last[1]).powi(2)).sqrt();
         let took = self.mode("Position", 5.0);
         self.sticks_for(2.0, [0.0, 0.0, 0.5, 0.0]);
@@ -973,7 +988,7 @@ impl<'a> Flight<'a> {
                    "waypoints_scene": spec.points,
                    "waypoints_local": local, "avoidance": spec.avoidance, "fly_s": fly_s,
                    "reached_at_s": m.reached_at.iter().map(|t| t - m.events.first().map(|e| e.0).unwrap_or(0.0)).collect::<Vec<_>>(),
-                   "start_local": p0, "end_local": p1, "end_error_local_m": err,
+                   "start_local": p0, "end_local": p1, "end_error_local_m": err, "settle_s": settled_s,
                    "position_mode_after": took, "events": m.events}),
         )
     }

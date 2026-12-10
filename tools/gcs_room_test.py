@@ -231,12 +231,22 @@ def evaluate_report(scene, plan: Plan, report: dict, tol: float) -> dict:
                  flight_ok=bool(report.get("ok")), landed=det.get("landed"), disarmed=det.get("disarmed"))
     m["gcs_ok"] = bool(report.get("ok"))
     m["goto"] = next((s.get("detail") for s in report.get("steps", []) if s.get("step") == "goto"), None)
-    # GT error while hovering at the target, just before the land command (excludes landing drift)
-    t_land = next((s["t"] for s in report.get("local", []) if s.get("mode") == "Land"), None)
+    # navigation phase = Offboard (autonomy go-to) until the land command; hover = GT just before Land
+    loc = report.get("local", [])
+    t_off = next((s["t"] for s in loc if s.get("mode") == "Offboard"), None)
+    t_land = next((s["t"] for s in loc if s.get("mode") == "Land"), None)
     gt = [s for s in report.get("gt", []) if t_land is None or s["t"] <= t_land]
     if gt:
         p = gt[-1]["p"]
+        m["hover_position"] = [round(float(v), 3) for v in p]
         m["hover_error_m"] = round(float(np.hypot(p[0] - plan.target[0], p[1] - plan.target[1])), 3)
+        m["nav_success"] = bool(m["hover_error_m"] <= tol and m["min_clearance_m"] >= 0
+                                and m["landed_disarmed_in_target_room"] and m["gcs_ok"])
+    if t_off is not None and t_land is not None:
+        nav = np.array([s["p"][:2] for s in report.get("gt", []) if t_off <= s["t"] <= t_land])
+        m["nav_path_length_m"] = round(path_length(nav), 3)
+        if m["goto"] and m["goto"].get("reached_at_s"):
+            m["nav_time_s"] = round(float(m["goto"]["reached_at_s"][-1]), 2)
     # PX4 estimate (local + spawn - home shift) vs GT: estimator error over the flight
     g = m["goto"] or {}
     sp, sh = g.get("spawn"), g.get("home_shift") or [0.0, 0.0]
@@ -297,8 +307,10 @@ def main(argv=None) -> int:
               "cli_report": args.report or str(out_dir / "cli_report.json"), "stamp": time.time()}
     (out_dir / "result.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result, indent=2))
-    print(f"[room_test] {'PASS' if metrics['success'] else 'FAIL'} -> {out_dir / 'result.json'}", flush=True)
-    return 0 if metrics["success"] else 1
+    print(f"[room_test] {'PASS' if metrics['success'] else 'FAIL'} (strict: landed within {args.tol} m); "
+          f"navigation {'PASS' if metrics.get('nav_success') else 'FAIL'} (hover within {args.tol} m, landed in "
+          f"the target room) -> {out_dir / 'result.json'}", flush=True)
+    return 0 if metrics["success"] else (2 if metrics.get("nav_success") else 1)
 
 
 if __name__ == "__main__":
