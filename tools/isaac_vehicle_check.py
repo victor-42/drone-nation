@@ -26,7 +26,9 @@ parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
 parser.add_argument("--num_envs", type=int, default=1024)
 parser.add_argument("--only", choices=["all", "throughput", "hover", "steps"], default="all")
 parser.add_argument("--steps", type=int, default=300, help="env steps for the throughput run")
-parser.add_argument("--airframe", choices=["x500", "iris", "pegasus_x500"], default="x500")
+parser.add_argument("--airframe", choices=["aos7", "x500", "iris", "pegasus_x500"], default="aos7",
+                    help="aos7 = default VehicleConfig (AOS 7 EVO + aos7_gains); x500 = Gazebo x500 class defaults "
+                         "+ PX4 defaults; iris / pegasus_x500 = Tier-2 presets + PX4 defaults")
 parser.add_argument("--delay", type=float, default=None,
                     help="setpoint delay [s]; default = vehicle config (0.04 s, ROS 2 path). MAVLink SITL: 0")
 parser.add_argument("--tier2", default=None, help="pegasus_sysid JSON: also compare Isaac directly with Tier 2")
@@ -39,7 +41,7 @@ import torch  # noqa: E402
 
 from dn_core.config import REPO_ROOT  # noqa: E402
 from dn_sim.isaac.quad_isaac import DNQuadEnv, DNQuadEnvCfg, hover_command  # noqa: E402
-from dn_sim.vehicle.airframe import VehicleConfig, pegasus_iris, pegasus_x500  # noqa: E402
+from dn_sim.vehicle.airframe import AirframeParams, PX4Gains, VehicleConfig, pegasus_iris, pegasus_x500  # noqa: E402
 from dn_sim.vehicle.px4_like import PX4LikeQuad  # noqa: E402
 from dn_sim.vehicle.sysid import compare_fits, fit_fopdt, record_step_response, step_metrics  # noqa: E402
 
@@ -105,16 +107,26 @@ def step_responses(env: DNQuadEnv) -> dict:
 
 
 def main():
-    vc = VehicleConfig(airframe={"iris": pegasus_iris, "pegasus_x500": pegasus_x500}[args.airframe]()) \
-        if args.airframe != "x500" else VehicleConfig()
+    if args.airframe == "aos7":
+        vc = VehicleConfig()
+    else:
+        af = {"iris": pegasus_iris, "pegasus_x500": pegasus_x500, "x500": AirframeParams}[args.airframe]()
+        vc = VehicleConfig(airframe=af, gains=PX4Gains())
     vc.randomization.enabled = False
+    if args.delay is None and args.tier2:
+        # Tier 2 (pegasus_sysid) sends setpoints over MAVLink in lock-step: ~0 transport delay, the same
+        # Tier-1 setting tools/sysid_compare uses (--delay 0.0). The 0.04 s ROS 2 default would add 40 ms.
+        args.delay = 0.0
+        print("[isaac_vehicle_check] --tier2 given: setpoint delay 0 (MAVLink SITL)", flush=True)
     if args.delay is not None:
         vc.command_delay_s = args.delay
     cfg = DNQuadEnvCfg()
     cfg.scene.num_envs = args.num_envs
     cfg.sim.device = args.device if getattr(args, "device", None) else "cuda:0"
     env = DNQuadEnv(cfg, vehicle=vc)
-    report = {"isaac_sim_version": _isaac_version(), "args": vars(args)}
+    report = {"isaac_sim_version": _isaac_version(), "args": vars(args), "airframe": vc.airframe.__dict__,
+              "gains": vc.gains.__dict__, "actuator_delay_s": vc.actuator_delay_s,
+              "command_delay_s": vc.command_delay_s}
     if args.only in ("all", "throughput"):
         report["throughput"] = throughput(env, args.steps)
         print("throughput", json.dumps(report["throughput"]), flush=True)

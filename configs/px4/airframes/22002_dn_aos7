@@ -1,0 +1,94 @@
+#!/bin/sh
+#
+# @name DroneNation AOS 7 EVO (Pegasus / MAVLink HIL simulator; hardware: Pixhawk 6C Mini)
+#
+# @type Quadrotor x
+#
+# iFlight AOS 7 EVO V1.2, XING 2806.5 1300KV, GemFan 7040, 6S, ~1.0 kg take-off mass (estimate), T/W ~6
+# (ADR 0008/0009). PX4 talks to Pegasus via simulator_mavlink like the Iris. Installed into PX4's ROMFS
+# by tools/setup_workstation.sh (step px4). Start with PX4_SIM_MODEL=dn_aos7.
+#
+# Every controller value here equals dn_sim/vehicle/airframe.py::vehicle_aos7() (aos7_evo + aos7_gains),
+# i.e. Tier 1 (PX4-like model) and PX4 run identical settings - enforced by tests/test_px4_airframe.py.
+# Tuning method and step-response targets: ADR 0009, tools/tune_px4_gains.py. Re-tune on the real build
+# (PX4 autotune MC_AT_* or manual, from flight logs) once it is measured.
+
+. ${R}etc/init.d/rc.mc_defaults
+
+# ---- control allocation: true X, 293 mm motor diagonal (FRD positions), PX4 quad-X motor order
+param set-default CA_AIRFRAME 0
+param set-default CA_ROTOR_COUNT 4
+
+param set-default CA_ROTOR0_PX 0.1036
+param set-default CA_ROTOR0_PY 0.1036
+param set-default CA_ROTOR0_KM 0.012
+
+param set-default CA_ROTOR1_PX -0.1036
+param set-default CA_ROTOR1_PY -0.1036
+param set-default CA_ROTOR1_KM 0.012
+
+param set-default CA_ROTOR2_PX 0.1036
+param set-default CA_ROTOR2_PY -0.1036
+param set-default CA_ROTOR2_KM -0.012
+
+param set-default CA_ROTOR3_PX -0.1036
+param set-default CA_ROTOR3_PY 0.1036
+param set-default CA_ROTOR3_KM -0.012
+
+param set-default PWM_MAIN_FUNC1 101
+param set-default PWM_MAIN_FUNC2 102
+param set-default PWM_MAIN_FUNC3 103
+param set-default PWM_MAIN_FUNC4 104
+
+# thrust: rotor speed affine in the output (omega = 200 + 2400 u), no PX4 thrust linearisation in v1
+param set-default THR_MDL_FAC 0.0
+param set-default MPC_THR_HOVER 0.35
+param set-default MPC_THR_MIN 0.08
+param set-default MPC_THR_MAX 1.0
+
+# ---- rate controller (normalised torque per rad/s; ~6x the X500's authority -> ~1/6 of the defaults)
+param set-default MC_ROLLRATE_P 0.025
+param set-default MC_ROLLRATE_I 0.035
+param set-default MC_ROLLRATE_D 0.0008
+param set-default MC_PITCHRATE_P 0.025
+param set-default MC_PITCHRATE_I 0.035
+param set-default MC_PITCHRATE_D 0.0008
+param set-default MC_YAWRATE_P 0.2
+param set-default MC_YAWRATE_I 0.1
+param set-default MC_YAWRATE_D 0.0
+param set-default MC_RR_INT_LIM 0.3
+param set-default MC_PR_INT_LIM 0.3
+param set-default MC_YR_INT_LIM 0.3
+param set-default MC_ROLLRATE_MAX 220.0
+param set-default MC_PITCHRATE_MAX 220.0
+param set-default MC_YAWRATE_MAX 200.0
+
+# ---- attitude controller
+param set-default MC_ROLL_P 6.5
+param set-default MC_PITCH_P 6.5
+param set-default MC_YAW_P 3.5
+param set-default MC_YAW_WEIGHT 0.4
+
+# ---- velocity controller
+param set-default MPC_XY_VEL_P_ACC 3.0
+param set-default MPC_XY_VEL_I_ACC 0.4
+param set-default MPC_XY_VEL_D_ACC 0.1
+param set-default MPC_Z_VEL_P_ACC 3.5
+param set-default MPC_Z_VEL_I_ACC 2.0
+param set-default MPC_Z_VEL_D_ACC 0.0
+
+# ---- indoor limits
+param set-default MPC_TILTMAX_AIR 35.0
+param set-default MPC_MAN_TILT_MAX 30.0
+param set-default MPC_XY_VEL_MAX 3.0
+param set-default MPC_Z_VEL_MAX_UP 1.0
+param set-default MPC_Z_VEL_MAX_DN 1.0
+# smoothing of position/auto modes (not used by offboard velocity setpoints)
+param set-default MPC_ACC_HOR 3.0
+param set-default MPC_ACC_HOR_MAX 3.0
+param set-default MPC_XY_CRUISE 2.0
+param set-default MPC_VEL_MANUAL 2.0
+param set-default MPC_Z_V_AUTO_UP 1.0
+param set-default MPC_Z_V_AUTO_DN 0.7
+param set-default MPC_TKO_SPEED 1.0
+param set-default MPC_LAND_SPEED 0.5

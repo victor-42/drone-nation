@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 
-from dn_demo.session import choose_scene, demo_dir, read_session, write_session
+from dn_demo.session import choose_scene, demo_dir, gt_ports, read_session, write_session
 from dn_demo.supervisor import ProcSpec, Supervisor
 
 REPO = Path(__file__).resolve().parent.parent
@@ -62,12 +62,14 @@ class Launcher:
     # ------------------------------------------------------------------ specs
     def spec(self, name: str, seed: int | None = None, split: str | None = None) -> ProcSpec:
         env = dict(os.environ)
+        inst = int(getattr(self.args, "instance", 0) or 0)
         if name == "xrce":
-            return ProcSpec("xrce", ["MicroXRCEAgent", "udp4", "-p", "8888"], env=env, stop_signal=signal.SIGTERM,
-                            stop_timeout=3)
+            return ProcSpec("xrce", ["MicroXRCEAgent", "udp4", "-p", str(8888 + inst)], env=env,
+                            stop_signal=signal.SIGTERM, stop_timeout=3)
         if name == "sim":
             cmd = [self.isaac_py, "-m", "dn_demo.sim_app", "--seed", str(seed), "--camera", self.args.camera,
-                   "--rtf", str(self.args.rtf), "--render-hz", str(self.args.render_hz)]
+                   "--rtf", str(self.args.rtf), "--render-hz", str(self.args.render_hz),
+                   "--vehicle", getattr(self.args, "vehicle", "aos7"), "--instance", str(inst)]
             if split:
                 cmd += ["--split", split]
             if self.args.headless:
@@ -75,16 +77,24 @@ class Launcher:
             return ProcSpec("sim", cmd, env=isaac_env(), cwd=str(REPO), stop_timeout=25)
         node = {"bridge": "px4_bridge_node", "autonomy": "autonomy_node", "depth": "sim_depth_node"}[name]
         cmd = [self.py, "-m", f"dn_ros.nodes.{node}"]
+        ros_args = []
         if name == "autonomy" and self.args.avoidance != "vfh":
-            cmd += ["--ros-args", "-p", f"avoidance:={self.args.avoidance}"]
+            ros_args += ["-p", f"avoidance:={self.args.avoidance}"]
+        if name in ("bridge", "autonomy") and inst > 0:       # PX4 instance i: /px4_i/fmu/...
+            ros_args += ["-p", f"fmu_prefix:=/px4_{inst}/fmu"]
+        if name == "bridge" and inst > 0:                      # MAV_SYS_ID of instance i = i + 1
+            ros_args += ["-p", f"target_system:={inst + 1}"]
+        if ros_args:
+            cmd += ["--ros-args", *ros_args]
         return ProcSpec(name, cmd, env=env, cwd=str(REPO), stop_timeout=5)
 
     # ------------------------------------------------------------------ lifecycle
     def start(self, seed: int, split: str | None):
-        if udp_port_free(8888):
+        xport = 8888 + int(getattr(self.args, "instance", 0) or 0)
+        if udp_port_free(xport):
             self.sup.start(self.spec("xrce"))
         else:
-            self.message = "udp 8888 busy: using the XRCE-DDS agent that is already running"
+            self.message = f"udp {xport} busy: using the XRCE-DDS agent that is already running"
             print(f"[launch] {self.message}", flush=True)
         self._start_scene(seed, split)
 
@@ -169,7 +179,21 @@ def main(argv=None):
     ap.add_argument("--gcs-url", default="udpout:127.0.0.1:18570",
                     help="MAVLink GCS link of PX4 instance 0 (pymavlink URL)")
     ap.add_argument("--no-gcs", action="store_true", help="do not open the MAVLink GCS link (e.g. QGC owns 14550)")
+    ap.add_argument("--vehicle", choices=["aos7", "x500", "iris"], default="aos7",
+                    help="Pegasus vehicle preset (aos7 = AOS 7 EVO on airframe 22002_dn_aos7, ADR 0009)")
+    ap.add_argument("--instance", type=int, default=0,
+                    help="PX4 SITL instance i (MAVLink GCS udp 18570+i, XRCE udp 8888+i, topics /px4_i/fmu); "
+                         "i > 0 runs next to another demo - also set ROS_DOMAIN_ID and --demo-dir/--port")
+    ap.add_argument("--demo-dir", default=None,
+                    help="session file + logs directory (default $DN_RUNS_DIR/demo; $DN_DEMO_DIR)")
     args = ap.parse_args(argv)
+    if args.demo_dir:
+        os.environ["DN_DEMO_DIR"] = str(Path(args.demo_dir).expanduser())
+    if args.instance > 0:
+        os.environ.setdefault("DN_GT_PORTS", f"{14660 + 10 * args.instance},{14661 + 10 * args.instance}")
+        os.environ.setdefault("PX4_UXRCE_DDS_PORT", str(8888 + args.instance))   # PX4 client -> our agent
+        if args.gcs_url == "udpout:127.0.0.1:18570":
+            args.gcs_url = f"udpout:127.0.0.1:{18570 + args.instance}"
     seed, split = choose_scene(None if args.random else (3 if args.seed is None else args.seed), args.split)
 
     import uvicorn
@@ -189,7 +213,7 @@ def main(argv=None):
         autonomy = AutonomyClient()
     except ImportError as err:
         print(f"[launch] autonomy console disabled (no ROS 2 python: {err})", flush=True)
-    ctx = DemoContext(gcs=gcs, autonomy=autonomy, launcher=lc, gt=GroundTruthReceiver())
+    ctx = DemoContext(gcs=gcs, autonomy=autonomy, launcher=lc, gt=GroundTruthReceiver(port=gt_ports()[1]))
     lc.start(seed, split)
     server = uvicorn.Server(uvicorn.Config(create_app(ctx), host=args.host, port=args.port, log_level="warning"))
     lc.server = server

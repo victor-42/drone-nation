@@ -2,8 +2,10 @@
 
     python -m tools.sysid_compare runs/sysid/pegasus_sysid_<time>.json [--delay 0.0]
 
-Tier 2 data comes from tools/pegasus_sysid (Iris, offboard velocity steps from hover). Tier 1 is
-dn_sim.vehicle.px4_like with the same airframe (airframe.pegasus_iris) and the same step sequence; its
+Tier 2 data comes from tools/pegasus_sysid (offboard velocity steps from hover; the report says which
+vehicle). Tier 1 is dn_sim.vehicle.px4_like with the same airframe and the PX4 gains that airframe's PX4
+file sets (aos7: pegasus_aos7 + aos7_gains = 22002_dn_aos7; x500: pegasus_x500 + PX4 defaults; iris:
+pegasus_iris + PX4 defaults) and the same step sequence; its
 PhysX-integrated variant in Isaac Lab matches the CPU integration to < 0.5 % (tools/isaac_vehicle_check),
 so the CPU model is used here. FOPDT fits per axis, compared with sysid.compare_fits (default
 tolerances: tau within 30 %, dead time within 30 ms). Writes <input>_compare.json.
@@ -17,7 +19,14 @@ from pathlib import Path
 
 import numpy as np
 
-from dn_sim.vehicle.airframe import VehicleConfig, pegasus_iris, pegasus_x500
+from dn_sim.vehicle.airframe import (
+    PX4Gains,
+    VehicleConfig,
+    aos7_gains,
+    pegasus_aos7,
+    pegasus_iris,
+    pegasus_x500,
+)
 from dn_sim.vehicle.px4_like import PX4LikeQuad
 from dn_sim.vehicle.sysid import compare_fits, fit_fopdt, record_step_response, step_metrics
 
@@ -42,6 +51,13 @@ def tier2_segments(report: dict) -> dict:
     return out
 
 
+def tier1_vehicle(name: str) -> VehicleConfig:
+    """Tier-1 counterpart of a Tier-2 (Pegasus + PX4 airframe) vehicle."""
+    if name == "aos7":
+        return VehicleConfig(airframe=pegasus_aos7(), gains=aos7_gains())
+    return VehicleConfig(airframe={"x500": pegasus_x500, "iris": pegasus_iris}[name](), gains=PX4Gains())
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("report")
@@ -54,8 +70,7 @@ def main(argv=None):
     seg = tier2_segments(report)
     dt = float(report["physics_dt"])
 
-    af = pegasus_x500() if report.get("vehicle") == "x500" else pegasus_iris()
-    vc = VehicleConfig(airframe=af)
+    vc = tier1_vehicle(report.get("vehicle", "iris"))
     vc.command_delay_s = args.delay
     vc.actuator_delay_s = args.actuator_delay
     vc.randomization.enabled = False
@@ -77,7 +92,8 @@ def main(argv=None):
     print("phase-1 sysID gate:", "PASS" if gate else "FAIL")
     out = Path(args.report).with_name(Path(args.report).stem + "_compare.json")
     out.write_text(json.dumps({"compare": cmp, "metrics": metrics, "gate": gate, "tier1_delay": args.delay,
-                               "airframe": asdict(vc.airframe)}, indent=1, default=str))
+                               "actuator_delay": args.actuator_delay, "vehicle": report.get("vehicle"),
+                               "airframe": asdict(vc.airframe), "gains": asdict(vc.gains)}, indent=1, default=str))
     print("written", out)
     return gate
 

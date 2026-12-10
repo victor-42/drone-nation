@@ -1,8 +1,9 @@
-"""Tier 2 end-to-end smoke test of the shared basis: generated scene + X500 + PX4 SITL in Pegasus,
+"""Tier 2 end-to-end smoke test of the shared basis: generated scene + AOS 7 EVO (default; or X500 / Iris)
++ PX4 SITL in Pegasus,
 range rig (Tier-1 sensor-rig model at the true pose, ADR 0010) -> LocalObstacleMemory -> LocalNavObsBuilder -> policy
 runtime (VFH+ baseline or an ONNX policy) -> velocity setpoint over MAVLink offboard.
 
-    $ISAACSIM_PYTHON -m tools.tier2_smoke --headless --seed 3 [--policy latest]
+    $ISAACSIM_PYTHON -m tools.tier2_smoke --headless --seed 3 [--vehicle aos7] [--vehicle_id 2] [--policy latest]
 
 Climbs to cruise height, hovers, then flies to a sub-goal ~4 m away along free space.
 Writes $DN_RUNS_DIR/tier2/smoke_<time>.json (trajectory, min clearance to the scene, result).
@@ -19,7 +20,8 @@ from pathlib import Path
 parser = argparse.ArgumentParser()
 parser.add_argument("--headless", action="store_true")
 parser.add_argument("--seed", type=int, default=3)
-parser.add_argument("--vehicle", choices=["x500", "iris"], default="x500")
+parser.add_argument("--vehicle", choices=["aos7", "x500", "iris"], default="aos7")
+parser.add_argument("--vehicle_id", type=int, default=0, help="PX4 SITL instance (offboard udp 14540+id)")
 parser.add_argument("--policy", default="vfh", help="vfh | straight_shield | <onnx path or run id>")
 parser.add_argument("--max_wall_s", type=float, default=600.0)
 parser.add_argument("--empty", action="store_true", help="debug: no scene, start at origin")
@@ -60,7 +62,7 @@ def main():
     scene = IndoorSceneGenerator().generate(args.seed)
     env = FlightEnvelope()
     goal = pick_subgoal(scene, env)
-    world, vehicle = make_world(None if args.empty else scene, args.vehicle,
+    world, vehicle = make_world(None if args.empty else scene, args.vehicle, vehicle_id=args.vehicle_id,
                                 start=(0.0, 0.0) if args.empty else None)
     world.reset()
     dt = world.get_physics_dt()
@@ -72,7 +74,7 @@ def main():
         runtime = OnnxPolicyRuntime(find_policy(args.policy))
     rig = tier1_range_rig()                       # the Tier-1 sensor rig (ADR 0010) at the true pose
     mem = LocalObstacleMemory.for_rig(builder.schema.range_map, rig.sensors)
-    ob = Offboard()
+    ob = Offboard(url=f"udpin:0.0.0.0:{14540 + args.vehicle_id}", target_system=args.vehicle_id + 1)
     timeline = omni.timeline.get_timeline_interface()
     timeline.play()
     wall0, step, phase, t_phase = time.time(), 0, "connect", 0.0
@@ -134,7 +136,7 @@ def main():
     edt = distance_transform_edt(~occ) * scene.spec.resolution
     tr = np.array(traj) if traj else np.zeros((0, 4))
     cl = [float(edt[tuple(scene.spec.clip(scene.spec.world_to_cell(p[None, 1:3]))[0])]) for p in tr] if len(tr) else []
-    rep = {"seed": args.seed, "vehicle": args.vehicle, "policy": args.policy, "phase": phase, "result": result,
+    rep = {"seed": args.seed, "vehicle": args.vehicle, "vehicle_id": args.vehicle_id, "policy": args.policy, "phase": phase, "result": result,
            "goal": goal.tolist(), "start": scene.start_position.tolist(), "fly_time": float(tr[-1, 0] - tr[0, 0]) if len(tr) else None,
            "min_clearance_m": min(cl) if cl else None, "final_dist": float(np.linalg.norm(goal[:2] - tr[-1, 1:3])) if len(tr) else None,
            "traj": tr.tolist(), "status_text": ob.status_text[-20:], "wall_s": time.time() - wall0}
