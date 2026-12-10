@@ -25,6 +25,8 @@ class _Actor(torch.nn.Module):
 
 
 def export_scorer_onnx(model, path: str | Path, opset: int = 17) -> Path:
+    import copy
+    model = copy.deepcopy(model).cpu().eval()
     model.eval()
     s = model.schema
     path = Path(path)

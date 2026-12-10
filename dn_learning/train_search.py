@@ -178,7 +178,7 @@ def run_jobs(jobs: list[dict], workers: int) -> list[dict]:
 
 def model_bytes(model) -> bytes:
     buf = io.BytesIO()
-    torch.save(model.state_dict(), buf)
+    torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, buf)
     return buf.getvalue()
 
 
@@ -357,6 +357,7 @@ def main(argv=None):
     ap.add_argument("--config", default=None)
     ap.add_argument("--name", default="search_v2")
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--device", default="cpu", help="device for BC / PPO updates (env workers are CPU)")
     ap.add_argument("--resume", default=None, help="run dir: continue PPO from its last checkpoint")
     ap.add_argument("overrides", nargs="*")
     args = ap.parse_args(argv)
@@ -368,7 +369,7 @@ def main(argv=None):
                for s in ("room", "flat", "large")}
     env0 = _env_for("flat", cfg.env_overrides)
     schema: SearchV2Schema = env0.schema
-    model = SearchV2Scorer(schema, d_model=cfg.d_model, privileged_dim=PRIVILEGED_DIM)
+    model = SearchV2Scorer(schema, d_model=cfg.d_model, privileged_dim=PRIVILEGED_DIM).to(args.device)
     opt = torch.optim.Adam(model.parameters(), lr=cfg.ppo.lr)
     it0, step = 0, 0
     best = {"value": math.inf, "iteration": None}
@@ -431,7 +432,7 @@ def main(argv=None):
             logger.write_json("eval/teacher_train.json", {"summary": teacher_summ})
             print(f"teacher data: {len(data['action'])} decisions from {len(eps)} episodes in "
                   f"{time.time() - t0:.0f}s; teacher {json.dumps(teacher_summ)}", flush=True)
-            step = train_bc(model, data, cfg.bc, logger, step, val=val)
+            step = train_bc(model, data, cfg.bc, logger, step, device=args.device, val=val)
             for r in range(cfg.bc.dagger_rounds):
                 beta = cfg.bc.dagger_beta[min(r, len(cfg.bc.dagger_beta) - 1)]
                 jobs = [{"stage": s, "env_overrides": cfg.env_overrides, "seed": sd, "policy": model_bytes(model),
@@ -447,7 +448,7 @@ def main(argv=None):
                 print(f"dagger round {r} beta {beta}: {json.dumps(summ)}", flush=True)
                 newd = stack_episodes(new)
                 data = {k: np.concatenate([data[k], newd[k]]) for k in data}
-                step = train_bc(model, data, cfg.bc, logger, step, val=val)
+                step = train_bc(model, data, cfg.bc, logger, step, device=args.device, val=val)
             del data
             save("bc_final", 0)
             from dn_learning.export_search import export_scorer_onnx
@@ -476,7 +477,7 @@ def main(argv=None):
                                             cfg.seed * 10_000_000 + 20_000_000 + it * 10_000)]
             eps = run_jobs(jobs, args.workers)
             # value targets need the critic's values at collection time (stored per decision)
-            stats = ppo_update(model, opt, eps, p)
+            stats = ppo_update(model, opt, eps, p, device=args.device)
             summ = summarize_metrics([e["metrics"] for e in eps], budgets)
             row = {"phase": "ppo", "iteration": it, "stage": stage, "wall_s": time.time() - t0,
                    "train_median_time_to_all": summ["median_time_to_all"],
