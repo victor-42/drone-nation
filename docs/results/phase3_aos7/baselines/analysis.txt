@@ -1,0 +1,32 @@
+== static_face  n=256 door=81 narrow=138 wide=118
+  vfh                          succ 0.949 [0.922, 0.977] coll 0.008 [0.000, 0.020] tout 0.043 speed(succ) 1.13 m/s
+                               door 0.914 [0.852, 0.963] narrow 0.928 [0.884, 0.964] wide 0.975 [0.949, 1.000]
+  straight_shield              succ 0.863 [0.820, 0.902] coll 0.055 [0.031, 0.082] tout 0.082 speed(succ) 1.14 m/s
+                               door 0.580 [0.469, 0.691] narrow 0.746 [0.674, 0.819] wide 1.000 [1.000, 1.000]
+  straight_shield - vfh: all -0.086 [-0.133, -0.043] door -0.333 [-0.444, -0.234] narrow -0.181 [-0.254, -0.101] wide 0.025 [0.000, 0.051]
+  A-ref straight_shield (ref all 0.781 [0.730, 0.832]): all 0.082 [0.051, 0.117] door 0.247 [0.160, 0.346] narrow 0.145 [0.087, 0.210] wide 0.008 [0.000, 0.025]
+  A-ref vfh (ref all 0.836 [0.785, 0.879]): all 0.113 [0.070, 0.160] door 0.407 [0.296, 0.519] narrow 0.225 [0.145, 0.304] wide -0.017 [-0.051, 0.017]
+== dynamic_face  n=256 door=81 narrow=138 wide=118
+  vfh                          succ 0.859 [0.816, 0.898] coll 0.113 [0.078, 0.156] tout 0.027 speed(succ) 1.11 m/s
+                               door 0.864 [0.790, 0.926] narrow 0.855 [0.797, 0.906] wide 0.864 [0.805, 0.924]
+  straight_shield              succ 0.766 [0.711, 0.816] coll 0.152 [0.109, 0.199] tout 0.086 speed(succ) 1.13 m/s
+                               door 0.494 [0.383, 0.593] narrow 0.667 [0.587, 0.746] wide 0.881 [0.822, 0.932]
+  straight_shield - vfh: all -0.094 [-0.145, -0.043] door -0.370 [-0.481, -0.259] narrow -0.188 [-0.268, -0.109] wide 0.017 [-0.017, 0.051]
+  A-ref straight_shield (ref all 0.680 [0.621, 0.734]): all 0.086 [0.051, 0.121] door 0.198 [0.111, 0.284] narrow 0.116 [0.058, 0.174] wide 0.051 [0.017, 0.093]
+  A-ref vfh (ref all 0.742 [0.688, 0.793]): all 0.117 [0.070, 0.168] door 0.346 [0.247, 0.457] narrow 0.181 [0.109, 0.254] wide 0.042 [-0.008, 0.093]
+== static_mixyaw  n=256 door=81 narrow=138 wide=118
+  vfh                          succ 0.926 [0.895, 0.957] coll 0.035 [0.016, 0.059] tout 0.039 speed(succ) 1.13 m/s
+                               door 0.802 [0.716, 0.889] narrow 0.862 [0.804, 0.913] wide 1.000 [1.000, 1.000]
+  straight_shield              succ 0.852 [0.809, 0.895] coll 0.062 [0.035, 0.094] tout 0.086 speed(succ) 1.14 m/s
+                               door 0.556 [0.444, 0.655] narrow 0.725 [0.645, 0.797] wide 1.000 [1.000, 1.000]
+  straight_shield - vfh: all -0.074 [-0.113, -0.035] door -0.247 [-0.358, -0.148] narrow -0.138 [-0.203, -0.065] wide 0.000 [0.000, 0.000]
+  A-ref straight_shield (ref all 0.773 [0.723, 0.824]): all 0.078 [0.047, 0.113] door 0.247 [0.160, 0.346] narrow 0.138 [0.080, 0.203] wide 0.008 [0.000, 0.025]
+  A-ref vfh (ref all 0.832 [0.785, 0.875]): all 0.094 [0.055, 0.133] door 0.309 [0.198, 0.420] narrow 0.167 [0.094, 0.239] wide 0.008 [0.000, 0.025]
+== dynamic_mixyaw  n=256 door=81 narrow=138 wide=118
+  vfh                          succ 0.832 [0.781, 0.875] coll 0.133 [0.094, 0.180] tout 0.035 speed(succ) 1.12 m/s
+                               door 0.741 [0.642, 0.827] narrow 0.790 [0.725, 0.855] wide 0.881 [0.822, 0.932]
+  straight_shield              succ 0.766 [0.711, 0.816] coll 0.156 [0.113, 0.203] tout 0.082 speed(succ) 1.12 m/s
+                               door 0.481 [0.370, 0.593] narrow 0.667 [0.587, 0.746] wide 0.881 [0.822, 0.932]
+  straight_shield - vfh: all -0.066 [-0.105, -0.027] door -0.259 [-0.358, -0.160] narrow -0.123 [-0.196, -0.051] wide 0.000 [-0.025, 0.025]
+  A-ref straight_shield (ref all 0.684 [0.625, 0.738]): all 0.082 [0.051, 0.117] door 0.185 [0.111, 0.272] narrow 0.123 [0.072, 0.181] wide 0.034 [0.008, 0.068]
+  A-ref vfh (ref all 0.734 [0.680, 0.789]): all 0.098 [0.059, 0.141] door 0.272 [0.160, 0.383] narrow 0.152 [0.087, 0.225] wide 0.034 [0.008, 0.068]

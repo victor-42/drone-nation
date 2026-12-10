@@ -112,13 +112,21 @@ class LocalNavConfig:
     goals_per_scene: int = 32
     start_candidates: int = 256
     pool_max_dist: float = 8.0
+    # curriculum weight for hard routes (phase3-aos7, ADR 0016): this fraction of sampled episodes must start
+    # in another room than its goal (route through a 0.8-1.0 m door) or on a route whose widest option is
+    # narrower than HARD_ROUTE_WIDTH (door or furniture gap). 0 = uniform (no extra RNG draws: plans unchanged).
+    hard_route_prob: float = 0.0
     cuda_graph: bool = True               # px4_like on cuda: replay the physics sub-steps as a CUDA graph
 
 
 # Config fields that may change while the env is running (curriculum stages). Everything else is
 # baked into buffers at construction time and must not be overridden per stage.
 RUNTIME_MUTABLE = ("collision_mode", "reward", "yaw_mode_probs", "yaw_face_velocity_prob", "subgoal_dist", "reset_noise_vel", "episode_s",
-                   "reach_radius", "risk_dist")
+                   "reach_radius", "risk_dist", "hard_route_prob")
+
+# a route is 'narrow' if start and goal are not connected through cells with clearance >= HARD_ROUTE_WIDTH / 2
+# (same definition as the evaluation tag dn_learning.eval_local_nav.NARROW_WIDTH)
+HARD_ROUTE_WIDTH = 1.0
 
 
 class LocalNavEnv:
@@ -391,9 +399,13 @@ class LocalNavEnv:
         goal_cells = np.zeros((S * K, 2), dtype=np.int64)
         start_cells = np.zeros((S * K, M, 2), dtype=np.int64)
         start_dist = np.full((S * K, M), np.inf, dtype=np.float32)
+        start_hard = np.zeros((S * K, M), dtype=bool)
         count = np.zeros(S * K, dtype=np.int64)
+        clear_np = self.clear2d.cpu().numpy()
         for s in range(S):
             free, nav = self.free_np[s], self.nav_np[s]
+            room = self._room_grid(s)
+            wide_lab = ndimage.label(clear_np[s] >= HARD_ROUTE_WIDTH / 2 - 1e-6)[0]
             cells = np.argwhere(free)
             goals = cells[rng.integers(len(cells), size=K)]
             g_free = grid_graph(free, self.res)
@@ -411,11 +423,29 @@ class LocalNavEnv:
                 count[p] = len(cand)
                 start_cells[p, :len(cand)] = cand
                 start_dist[p, :len(cand)] = d_free[k][cand[:, 0], cand[:, 1]]
+                g = goals[k]
+                rs, rg = room[cand[:, 0], cand[:, 1]], room[g[0], g[1]]
+                door = (rs >= 0) & (rg >= 0) & (rs != rg)
+                lg = wide_lab[g[0], g[1]]
+                narrow = (lg == 0) | (wide_lab[cand[:, 0], cand[:, 1]] != lg)
+                start_hard[p, :len(cand)] = door | narrow
         self.ctg_pool = torch.tensor(ctg, **self.kw)
         self.pool_goal = goal_cells
         self.pool_start = start_cells
         self.pool_start_dist = start_dist
+        self.pool_start_hard = start_hard
         self.pool_count = count
+
+    def _room_grid(self, s: int) -> np.ndarray:
+        """Room id (-1 = wall/outside) of every env-grid cell centre of scene s."""
+        sc = self.scenes[s]
+        nx, ny = self.grid_shape
+        ii, jj = np.meshgrid(np.arange(nx), np.arange(ny), indexing="ij")
+        xy = np.stack([(ii + 0.5) * self.res, (jj + 0.5) * self.res], -1)
+        ij = sc.spec.world_to_cell(xy)
+        ok = sc.spec.in_bounds(ij)
+        ijc = sc.spec.clip(ij)
+        return np.where(ok, sc.room_id[ijc[..., 0], ijc[..., 1]], -1).astype(np.int64)
 
     def _fill_unreachable(self, d: np.ndarray) -> np.ndarray:
         """Dijkstra cost-to-go over the *collision-free* mask (not the inflated one), so there is no
@@ -437,14 +467,20 @@ class LocalNavEnv:
         pool = np.zeros(k, dtype=np.int64)
         start = np.zeros((k, 2), dtype=np.int64)
         todo = np.arange(k)
-        for _ in range(200):
+        # hard-route focus (no extra draws when off, so existing episode plans stay identical)
+        want_hard = rng.random(k) < c.hard_route_prob if c.hard_route_prob > 0 else np.zeros(k, dtype=bool)
+        for it in range(200):
             if len(todo) == 0:
                 break
+            if it == 100:             # fallback: a scene/split without such routes in range -> uniform
+                want_hard[:] = False
             p = rng.integers(S, size=len(todo)) * K + rng.integers(K, size=len(todo))
             cnt = self.pool_count[p]
             j = rng.integers(0, 1 << 30, size=(len(todo), 16)) % np.maximum(cnt, 1)[:, None]
             dist = self.pool_start_dist[p[:, None], j]
             ok = (dist >= d0) & (dist <= d1) & (cnt[:, None] > 0)
+            if want_hard.any():
+                ok &= ~want_hard[todo][:, None] | self.pool_start_hard[p[:, None], j]
             has = ok.any(1)
             first = ok.argmax(1)
             sel = todo[has]
@@ -542,11 +578,14 @@ class LocalNavEnv:
         pos_before = self.vehicle.pos.clone()
         self.vehicle.step(v_w, yaw_sp, yaw_rate, c.control_dt)
         self.t += c.control_dt
+        diverged = self._guard_vehicle_state(pos_before)
         self._step_drift(c.control_dt)
 
         pos = self.vehicle.pos
         self.ep_stats["path"] += (pos - pos_before).norm(dim=1)
         coll, penetration, out_of_bounds = self._collision(pos)
+        coll = coll | diverged
+        out_of_bounds = out_of_bounds | diverged
         clear = self._lookup(self.clear2d, self.scene_idx, pos[:, :2], 0.0) - c.envelope.robot_radius
         apos, _, arad, _, aon = self.actor_state(self.t)
         actor_d = torch.where(aon, (apos - pos[:, None, :2]).norm(dim=-1) - arad,
@@ -602,6 +641,28 @@ class LocalNavEnv:
             self._reset(ids)
             self._sense(ids, fresh=True)
         return self._obs(), reward, done, extras
+
+    def _guard_vehicle_state(self, pos_before: torch.Tensor) -> torch.Tensor:
+        """Envs whose vehicle state became non-finite or ran away (|v| > 20 m/s, |omega| > 100 rad/s: a
+        numerically diverged randomised airframe) end the episode as a crash. Their state is replaced by a
+        finite hover state at the previous position before sensing, so no NaN reaches the (unchecked, compiled)
+        sensing kernels - a NaN index there was an illegal memory access (Xid 13) in phase3-aos7. No host sync."""
+        v = self.vehicle
+        ok = torch.isfinite(v.pos).all(1) & torch.isfinite(v.vel).all(1) & (v.vel.norm(dim=1) < 20.0)
+        if hasattr(v, "omega"):
+            ok = ok & torch.isfinite(v.omega).all(1) & (v.omega.norm(dim=1) < 100.0)
+        if hasattr(v, "quat"):
+            ok = ok & torch.isfinite(v.quat).all(1)
+        bad = ~ok
+        v.pos.copy_(torch.where(bad[:, None], pos_before, v.pos))
+        v.vel.copy_(torch.where(bad[:, None], torch.zeros_like(v.vel), v.vel))
+        if hasattr(v, "omega"):
+            v.omega.copy_(torch.where(bad[:, None], torch.zeros_like(v.omega), v.omega))
+        if hasattr(v, "quat"):
+            q0 = torch.zeros_like(v.quat)
+            q0[:, 0] = 1.0
+            v.quat.copy_(torch.where(bad[:, None], q0, v.quat))
+        return bad
 
     def _yaw_command(self, v_cmd_w: torch.Tensor | None = None):
         """Yaw setpoint / rate per yaw mode: 0 face goal, 1 fixed, 2 spin (rate), 3 face the commanded
@@ -824,8 +885,9 @@ class LocalNavEnv:
             y = ox * Rk[:, None, 0, 1] + oy * Rk[:, None, 1, 1] + oz * Rk[:, None, 2, 1]
             z = ox * Rk[:, None, 0, 2] + oy * Rk[:, None, 1, 2] + oz * Rk[:, None, 2, 2]
             ha, hv = math.radians(s.hfov_deg) / 2, math.radians(s.vfov_deg) / 2
-            fa = torch.floor((ha - torch.atan2(y, x)) * (s.n_az / (2 * ha)))
-            fe = torch.floor((hv - torch.atan2(z, torch.sqrt(x * x + y * y))) * (s.n_el / (2 * hv)))
+            fa = torch.nan_to_num(torch.floor((ha - torch.atan2(y, x)) * (s.n_az / (2 * ha))), nan=-1.0)
+            fe = torch.nan_to_num(torch.floor((hv - torch.atan2(z, torch.sqrt(x * x + y * y))) * (s.n_el / (2 * hv))),
+                                  nan=-1.0)
             inside = (x > 0) & (fa >= 0) & (fa < s.n_az) & (fe >= 0) & (fe < s.n_el)
             ray = (self.sensor_start[k] + fe.clamp(0, s.n_el - 1) * s.n_az + fa.clamp(0, s.n_az - 1)).long()
             see = see | (inside & (torch.gather(ray_d, 1, ray) > torch.sqrt(x * x + y * y + z * z) + tol))
@@ -838,6 +900,13 @@ class LocalNavEnv:
             return fn
         cache = self.__dict__.setdefault("_compiled", {})
         if name not in cache:
+            # dynamo caches per code object: 4 rig sensors (different ray counts) x the training env x the
+            # validation envs (other batch sizes) x curriculum rebuilds exceed the default limit of 8 graphs,
+            # after which the training env silently fell back to eager (~2x slower; phase3-aos7)
+            import torch._dynamo.config as dcfg
+            for key in ("recompile_limit", "cache_size_limit"):
+                if hasattr(dcfg, key) and getattr(dcfg, key) < 64:
+                    setattr(dcfg, key, 64)
             cache[name] = torch.compile(fn, dynamic=False)
         return cache[name]
 

@@ -1,0 +1,69 @@
+# phase3-aos7: local-nav policy for the AOS 7 EVO + range-sensor rig (schema v2), ADR 0016.
+#   $ISAACSIM_PYTHON -m dn_learning.train_local_nav --config configs/train/local_nav_aos7.yaml --name p3a_main
+# = the phase-3 recipe of configs/train/local_nav_gpu.yaml (ADR 0006) with
+#   - the AOS 7 EVO vehicle (VehicleConfig defaults: aos7_evo + aos7_gains, ADR 0009) instead of the X500,
+#     wider domain randomisation (all AOS 7 physics are estimates until the build is measured),
+#   - the sensor rig (LocalNavConfig.rig defaults: front ToF + 3x VL53L5CX, ADR 0010),
+#   - a hard-route curriculum weight: doors cause most failures (VFH+ 0.47-0.52 success on door routes,
+#     docs/results/hw_sensors), so from the furniture stage on 30 % of the episodes start in another room
+#     than the goal or need a passage < 1.0 m (hard_route_prob), and a final 'doors_dynamic' stage uses 50 %,
+#   - a slightly larger time penalty (-0.01) as a speed incentive (phase-3 policy flew 1.37 m/s; gate 1.5-2).
+# Dense-penalty rule (ADR 0006 §5): (0.2*0.35 + 0.02 + 0.01) / (1 - 0.99) ~ 10 << crash 25.
+env:
+  num_envs: 4096
+  n_scenes: 128
+  device: cuda
+  vehicle_model: reduced
+  vehicle:
+    # DR ranges = the ones the AOS 7 tune was verified on (ADR 0009 gain robustness, 64 randomised vehicles).
+    # A wider set (mass 0.8-1.25, inertia 0.7-1.3, motor lag 0.5-1.5) produced PX4-like runaways (one of 512
+    # vehicles climbed at 17 m/s under random setpoints) and was dropped at iteration 400 (ADR 0016).
+    randomization:
+      enabled: true
+      mass_scale: [0.85, 1.15]
+      inertia_scale: [0.8, 1.2]
+      motor_tau_scale: [0.7, 1.3]
+      hover_thrust_error: [-0.05, 0.05]
+      command_delay_s: [0.02, 0.08]
+      drag_scale: [0.5, 2.0]
+  scene:
+    num_dynamic_actors: [0, 0]
+  reward:
+    collision: -25.0
+    clearance: -0.2
+    smooth: -0.02
+    time: -0.01
+    actor_clearance: -0.5
+ppo:
+  rollout_steps: 32
+  minibatches: 4
+  epochs: 4
+hidden: 128
+checkpoint_every: 50
+seed: 0
+validation:
+  every: 25
+  episodes: 128
+  num_envs: 128
+  n_scenes: 16
+  # validate on the uniform episode distribution (the test-split eval is uniform too)
+  env_overrides: {hard_route_prob: 0.0}
+stages:
+  - name: empty_soft
+    iterations: 60
+    env_overrides: {collision_mode: soft, scene.furniture_per_room: [0, 0]}
+  - name: empty_hard
+    iterations: 60
+    env_overrides: {collision_mode: hard}
+  - name: furniture
+    iterations: 250
+    env_overrides: {scene.furniture_per_room: [2, 5], hard_route_prob: 0.3}
+  - name: px4_static
+    iterations: 250
+    env_overrides: {vehicle_model: px4_like}
+  - name: px4_dynamic
+    iterations: 350
+    env_overrides: {scene.num_dynamic_actors: [0, 3]}
+  - name: doors_dynamic
+    iterations: 250
+    env_overrides: {hard_route_prob: 0.5}

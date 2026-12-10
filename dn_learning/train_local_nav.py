@@ -162,6 +162,9 @@ class Validator:
         base = _with_overrides(target_env, v.env_overrides)
         base.split, base.num_envs, base.n_scenes, base.collision_mode = v.split, v.num_envs, v.n_scenes, "hard"
         base.seed = v.plan_seed
+        # small batches: eager sensing is cheap, and fewer torch.compile'd env instances per process
+        # (phase3-aos7 GPU faults, ADR 0016)
+        base.compile_sensing = False
         for cond in v.conditions:
             from dn_learning.eval_local_nav import translate_overrides
             ecfg = _with_overrides(base, translate_overrides(base, cond.env_overrides))
@@ -196,12 +199,29 @@ def _latest_resumable(run_dir: Path) -> Path | None:
     return cks[-1] if cks else None
 
 
+# settings that may be changed when resuming (prefixes). Run-time only (graph / compile / bookkeeping), plus the
+# vehicle randomisation ranges - the latter changes the task from the resume point on and is logged in
+# resume_overrides.txt so it can be reported.
+RESUME_SAFE_OVERRIDES = ("env.cuda_graph", "env.compile_sensing", "checkpoint_every", "validation.every",
+                         "env.vehicle.randomization.")
+
+
 def train(cfg: TrainLocalNavConfig | None = None, name: str = "local_nav", runs_root=None,
-          resume: str | Path | None = None, log=print) -> tuple[RunLogger, list[dict]]:
+          resume: str | Path | None = None, log=print,
+          resume_overrides: list[str] | None = None) -> tuple[RunLogger, list[dict]]:
     blob = None
     if resume is not None:
         run_dir = _resolve_run_dir(str(resume))
         cfg = from_dict(TrainLocalNavConfig, load_yaml(run_dir / "config.yaml"))
+        if resume_overrides:
+            # e.g. env.cuda_graph=false after a GPU fault: only settings that do not change the task / curriculum
+            bad = [o for o in resume_overrides
+                   if not o.split("=", 1)[0].startswith(RESUME_SAFE_OVERRIDES)]
+            if bad:
+                raise ValueError(f"resume override(s) {bad} not allowed (allowed: {RESUME_SAFE_OVERRIDES})")
+            cfg = from_dict(TrainLocalNavConfig, apply_overrides(to_dict(cfg), list(resume_overrides)))
+            with open(run_dir / "resume_overrides.txt", "a") as fh:
+                fh.write(f"{_dt.datetime.now().isoformat(timespec='seconds')} {' '.join(resume_overrides)}\n")
         ck = _latest_resumable(run_dir)
         if ck is None:
             raise FileNotFoundError(f"{run_dir}: no ckpt/it*.pt to resume from")
@@ -394,7 +414,8 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGHUP, _term)
     if args.resume:
-        logger, history = train(resume=args.resume, log=lambda m: print(m, flush=True))
+        logger, history = train(resume=args.resume, log=lambda m: print(m, flush=True),
+                                resume_overrides=args.overrides)
     else:
         cfg = load_config(TrainLocalNavConfig, args.config, args.overrides)
         logger, history = train(cfg, args.name, log=lambda m: print(m, flush=True))

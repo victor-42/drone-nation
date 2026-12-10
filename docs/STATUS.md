@@ -1,7 +1,7 @@
 # Status of the v1 draft
 
-*Last updated 2026-12-10 (branch `sim-v2` = `hw-sensors` + `hw-vehicle` (main); sections "Sensor rig" (ADR 0010),
-AOS 7 vehicle model (ADR 0009), "Sim v2" (ADR 0013/0014)). Phase-3 numbers below were measured with the old camera and are kept for reference.*
+*Last updated 2026-12-10: AOS 7 vehicle (ADR 0009), sensor rig (ADR 0010), Sim v2 (ADR 0013/0014), phase 3 on the AOS 7 + rig (section "Phase 3 - AOS 7"). Older phase-3 numbers (old camera / X500) are kept for reference.*
+
 
 ## What exists and is verified (CPU, no Isaac / ROS / PX4)
 

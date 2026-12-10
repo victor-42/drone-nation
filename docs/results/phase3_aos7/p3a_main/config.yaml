@@ -1,0 +1,422 @@
+env:
+  num_envs: 4096
+  device: cuda
+  seed: 0
+  split: train
+  n_scenes: 128
+  scene:
+    size_x:
+    - 10.0
+    - 16.0
+    size_y:
+    - 8.0
+    - 13.0
+    resolution: 0.05
+    ceiling:
+    - 2.6
+    - 3.0
+    wall_thickness: 0.1
+    min_room_size: 3.0
+    max_rooms: 6
+    door_width:
+    - 0.8
+    - 1.0
+    extra_door_prob: 0.3
+    door_keepout: 1.0
+    furniture_gap:
+    - 0.7
+    - 0.9
+    wall_furniture_gap: 0.5
+    furniture_wall_margin:
+    - 0.7
+    - 0.9
+    furniture_per_room:
+    - 2
+    - 5
+    num_objects:
+    - 3
+    - 5
+    object_class: teddy_bear
+    object_size:
+    - 0.2
+    - 0.45
+    object_min_separation: 1.5
+    p_on_furniture: 0.45
+    p_beside_furniture: 0.4
+    p_open_floor: 0.15
+    max_support_height: 1.4
+    cruise_z: 1.3
+    start_clearance: 0.8
+    num_dynamic_actors:
+    - 0
+    - 0
+    max_attempts: 50
+  envelope:
+    cruise_z: 1.3
+    robot_radius: 0.24
+    safety_margin: 0.1
+    vertical_clearance: 0.35
+  schema:
+    name: local_nav
+    version: 2
+    range_map:
+      n_az: 36
+      n_el: 4
+      el_min_deg: -32.5
+      el_max_deg: 22.5
+      max_range: 5.0
+      memory_s: 1.5
+    history: 3
+    v_max_xy: 2.0
+    v_max_z: 0.8
+    subgoal_clip: 5.0
+    proprio_fields:
+    - vel_heading_x
+    - vel_heading_y
+    - vel_z
+    - gravity_body_x
+    - gravity_body_y
+    - gravity_body_z
+    - subgoal_heading_x
+    - subgoal_heading_y
+    - subgoal_dz
+    - subgoal_dist
+    - yaw_rate
+    - prev_action_vx
+    - prev_action_vy
+    - prev_action_vz
+    action_fields:
+    - vx_heading
+    - vy_heading
+    - vz
+  rig:
+    sensors:
+    - name: front_tof
+      yaw_deg: 0.0
+      pitch_deg: -10.0
+      hfov_deg: 60.0
+      vfov_deg: 45.0
+      n_az: 16
+      n_el: 12
+      min_range: 0.15
+      max_range: 4.0
+      sigma_base: 0.01
+      sigma_rel: 0.01
+      hole_prob: 0.03
+      rate_hz: 30.0
+      position:
+      - 0.09
+      - 0.0
+      - 0.0
+      sigma_quad: 0.0
+    - name: left_vl53
+      yaw_deg: 90.0
+      pitch_deg: 0.0
+      hfov_deg: 45.0
+      vfov_deg: 45.0
+      n_az: 8
+      n_el: 8
+      min_range: 0.03
+      max_range: 4.0
+      sigma_base: 0.015
+      sigma_rel: 0.02
+      hole_prob: 0.03
+      rate_hz: 15.0
+      position:
+      - 0.0
+      - 0.06
+      - 0.0
+      sigma_quad: 0.0
+    - name: right_vl53
+      yaw_deg: -90.0
+      pitch_deg: 0.0
+      hfov_deg: 45.0
+      vfov_deg: 45.0
+      n_az: 8
+      n_el: 8
+      min_range: 0.03
+      max_range: 4.0
+      sigma_base: 0.015
+      sigma_rel: 0.02
+      hole_prob: 0.03
+      rate_hz: 15.0
+      position:
+      - 0.0
+      - -0.06
+      - 0.0
+      sigma_quad: 0.0
+    - name: back_vl53
+      yaw_deg: 180.0
+      pitch_deg: 0.0
+      hfov_deg: 45.0
+      vfov_deg: 45.0
+      n_az: 8
+      n_el: 8
+      min_range: 0.03
+      max_range: 4.0
+      sigma_base: 0.015
+      sigma_rel: 0.02
+      hole_prob: 0.03
+      rate_hz: 15.0
+      position:
+      - -0.08
+      - 0.0
+      - 0.0
+      sigma_quad: 0.0
+    - name: up_tfluna
+      yaw_deg: 0.0
+      pitch_deg: 90.0
+      hfov_deg: 2.0
+      vfov_deg: 2.0
+      n_az: 1
+      n_el: 1
+      min_range: 0.2
+      max_range: 8.0
+      sigma_base: 0.02
+      sigma_rel: 0.01
+      hole_prob: 0.01
+      rate_hz: 100.0
+      position:
+      - 0.0
+      - 0.0
+      - 0.0
+      sigma_quad: 0.0
+    - name: down_mtf01
+      yaw_deg: 0.0
+      pitch_deg: -90.0
+      hfov_deg: 6.0
+      vfov_deg: 6.0
+      n_az: 1
+      n_el: 1
+      min_range: 0.02
+      max_range: 8.0
+      sigma_base: 0.02
+      sigma_rel: 0.01
+      hole_prob: 0.01
+      rate_hz: 100.0
+      position:
+      - 0.0
+      - 0.0
+      - 0.0
+      sigma_quad: 0.0
+    for_local_nav:
+    - front_tof
+    - left_vl53
+    - right_vl53
+    - back_vl53
+  rig_preset: ''
+  ray_step: 0.05
+  sense_aux: true
+  compile_sensing: true
+  reward:
+    progress: 1.0
+    reach: 10.0
+    collision: -25.0
+    soft_penetration: -2.0
+    clearance: -0.2
+    clearance_target: 0.35
+    smooth: -0.02
+    time: -0.01
+    actor_clearance: -0.5
+    actor_clearance_target: 0.8
+  vehicle_model: reduced
+  vehicle:
+    airframe:
+      name: aos7_evo
+      mass: 1.0
+      inertia:
+      - 0.003
+      - 0.0034
+      - 0.0058
+      rotor_xy:
+      - - 0.10359114344382919
+        - -0.10359114344382919
+      - - -0.10359114344382919
+        - 0.10359114344382919
+      - - 0.10359114344382919
+        - 0.10359114344382919
+      - - -0.10359114344382919
+        - -0.10359114344382919
+      rotor_dir:
+      - 1.0
+      - 1.0
+      - -1.0
+      - -1.0
+      motor_constant: 2.2189349112426035e-06
+      moment_constant: 0.012
+      max_rot_velocity: 2600.0
+      motor_tau_up: 0.02
+      motor_tau_down: 0.035
+      thrust_model_factor: 0.0
+      drag_linear:
+      - 0.05
+      - 0.05
+      - 0.08
+      drag_quadratic:
+      - 0.03
+      - 0.03
+      - 0.05
+      angular_drag:
+      - 0.0006
+      - 0.0006
+      - 0.0012
+      radius: 0.24
+      esc_omega_scale: 2400.0
+      esc_omega_offset: 200.0
+      alloc_moment_constant: 0.012
+      alloc_rotor_xy: null
+    gains:
+      vel_xy_p: 3.0
+      vel_xy_i: 0.4
+      vel_xy_d: 0.1
+      vel_z_p: 3.5
+      vel_z_i: 2.0
+      vel_z_d: 0.0
+      tilt_max_deg: 35.0
+      thr_min: 0.08
+      thr_max: 1.0
+      vel_xy_max: 3.0
+      vel_z_max_up: 1.0
+      vel_z_max_down: 1.0
+      att_roll_p: 6.5
+      att_pitch_p: 6.5
+      att_yaw_p: 3.5
+      yaw_weight: 0.4
+      rate_max_rp_deg: 220.0
+      rate_max_yaw_deg: 200.0
+      rate_rp_p: 0.025
+      rate_rp_i: 0.035
+      rate_rp_d: 0.0008
+      rate_yaw_p: 0.2
+      rate_yaw_i: 0.1
+      rate_yaw_d: 0.0
+      rate_i_lim: 0.3
+    randomization:
+      enabled: true
+      mass_scale:
+      - 0.8
+      - 1.25
+      inertia_scale:
+      - 0.7
+      - 1.3
+      motor_tau_scale:
+      - 0.5
+      - 1.5
+      hover_thrust_error:
+      - -0.05
+      - 0.05
+      command_delay_s:
+      - 0.02
+      - 0.08
+      drag_scale:
+      - 0.5
+      - 2.0
+    physics_dt: 0.002
+    velocity_loop_decimation: 2
+    command_delay_s: 0.04
+    actuator_delay_s: 0.02
+  map_resolution: 0.1
+  control_dt: 0.05
+  episode_s: 20.0
+  subgoal_dist:
+  - 1.5
+  - 5.0
+  reach_radius: 0.3
+  z_limits:
+  - 0.5
+  - 2.2
+  body_half_height: 0.12
+  collision_mode: hard
+  yaw_mode_probs:
+  - 0.5
+  - 0.3
+  - 0.2
+  yaw_face_velocity_prob: 0.0
+  risk_dist: 1.0
+  reset_noise_vel: 0.3
+  goals_per_scene: 32
+  start_candidates: 256
+  pool_max_dist: 8.0
+  hard_route_prob: 0.0
+  cuda_graph: true
+ppo:
+  rollout_steps: 32
+  epochs: 4
+  minibatches: 4
+  gamma: 0.99
+  lam: 0.95
+  clip: 0.2
+  value_clip: 0.2
+  value_coef: 1.0
+  entropy_coef: 0.002
+  risk_coef: 0.1
+  lr: 0.0003
+  max_grad_norm: 1.0
+  desired_kl: 0.01
+  lr_min: 1.0e-05
+  lr_max: 0.001
+guard:
+  min_log_std: -3.5
+  max_value_loss: 10000.0
+  patience: 5
+  min_explained_variance: -1.0
+stages:
+- name: empty_soft
+  iterations: 60
+  env_overrides:
+    collision_mode: soft
+    scene.furniture_per_room:
+    - 0
+    - 0
+- name: empty_hard
+  iterations: 60
+  env_overrides:
+    collision_mode: hard
+- name: furniture
+  iterations: 250
+  env_overrides:
+    scene.furniture_per_room:
+    - 2
+    - 5
+    hard_route_prob: 0.3
+- name: px4_static
+  iterations: 250
+  env_overrides:
+    vehicle_model: px4_like
+- name: px4_dynamic
+  iterations: 350
+  env_overrides:
+    scene.num_dynamic_actors:
+    - 0
+    - 3
+- name: doors_dynamic
+  iterations: 250
+  env_overrides:
+    hard_route_prob: 0.5
+iterations: 0
+hidden: 128
+checkpoint_every: 50
+seed: 0
+validation:
+  every: 25
+  episodes: 128
+  num_envs: 128
+  split: val
+  n_scenes: 16
+  plan_seed: 1
+  metric: success
+  env_overrides:
+    hard_route_prob: 0.0
+  conditions:
+  - name: static
+    env_overrides:
+      scene.num_dynamic_actors:
+      - 0
+      - 0
+  - name: dynamic
+    env_overrides:
+      scene.num_dynamic_actors:
+      - 1
+      - 3
+export_onnx: true
+init_from: ''

@@ -1,0 +1,154 @@
+[
+ {
+  "name": "empty_soft",
+  "index": 0,
+  "start_iter": 0,
+  "end_iter": 60,
+  "iterations": 60,
+  "overrides": {
+   "collision_mode": "soft",
+   "scene.furniture_per_room": [
+    0,
+    0
+   ]
+  },
+  "cumulative_overrides": {
+   "collision_mode": "soft",
+   "scene.furniture_per_room": [
+    0,
+    0
+   ]
+  },
+  "rebuild": true,
+  "env_seed": 0,
+  "started": "2026-12-10T13:46:18",
+  "finished": "2026-12-10T13:54:29"
+ },
+ {
+  "name": "empty_hard",
+  "index": 1,
+  "start_iter": 60,
+  "end_iter": 120,
+  "iterations": 60,
+  "overrides": {
+   "collision_mode": "hard"
+  },
+  "cumulative_overrides": {
+   "collision_mode": "hard",
+   "scene.furniture_per_room": [
+    0,
+    0
+   ]
+  },
+  "rebuild": false,
+  "env_seed": 0,
+  "started": "2026-12-10T13:54:29",
+  "finished": "2026-12-10T14:02:37"
+ },
+ {
+  "name": "furniture",
+  "index": 2,
+  "start_iter": 120,
+  "end_iter": 370,
+  "iterations": 250,
+  "overrides": {
+   "scene.furniture_per_room": [
+    2,
+    5
+   ],
+   "hard_route_prob": 0.3
+  },
+  "cumulative_overrides": {
+   "collision_mode": "hard",
+   "scene.furniture_per_room": [
+    2,
+    5
+   ],
+   "hard_route_prob": 0.3
+  },
+  "rebuild": true,
+  "env_seed": 101,
+  "started": "2026-12-10T14:03:53",
+  "finished": "2026-12-10T14:31:33"
+ },
+ {
+  "name": "px4_static",
+  "index": 3,
+  "start_iter": 370,
+  "end_iter": 620,
+  "iterations": 250,
+  "overrides": {
+   "vehicle_model": "px4_like"
+  },
+  "cumulative_overrides": {
+   "collision_mode": "hard",
+   "scene.furniture_per_room": [
+    2,
+    5
+   ],
+   "hard_route_prob": 0.3,
+   "vehicle_model": "px4_like"
+  },
+  "rebuild": true,
+  "env_seed": 202,
+  "started": "2026-12-10T14:32:33",
+  "finished": "2026-12-10T15:57:09"
+ },
+ {
+  "name": "px4_dynamic",
+  "index": 4,
+  "start_iter": 620,
+  "end_iter": 970,
+  "iterations": 350,
+  "overrides": {
+   "scene.num_dynamic_actors": [
+    0,
+    3
+   ]
+  },
+  "cumulative_overrides": {
+   "collision_mode": "hard",
+   "scene.furniture_per_room": [
+    2,
+    5
+   ],
+   "hard_route_prob": 0.3,
+   "vehicle_model": "px4_like",
+   "scene.num_dynamic_actors": [
+    0,
+    3
+   ]
+  },
+  "rebuild": true,
+  "env_seed": 303,
+  "started": "2026-12-10T15:58:07",
+  "finished": "2026-12-10T16:30:16"
+ },
+ {
+  "name": "doors_dynamic",
+  "index": 5,
+  "start_iter": 970,
+  "end_iter": 1220,
+  "iterations": 250,
+  "overrides": {
+   "hard_route_prob": 0.5
+  },
+  "cumulative_overrides": {
+   "collision_mode": "hard",
+   "scene.furniture_per_room": [
+    2,
+    5
+   ],
+   "hard_route_prob": 0.5,
+   "vehicle_model": "px4_like",
+   "scene.num_dynamic_actors": [
+    0,
+    3
+   ]
+  },
+  "rebuild": false,
+  "env_seed": 303,
+  "started": "2026-12-10T16:30:16",
+  "finished": "2026-12-10T16:48:03"
+ }
+]

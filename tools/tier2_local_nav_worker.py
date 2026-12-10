@@ -38,6 +38,8 @@ parser.add_argument("--yaw", choices=["face_goal", "face_velocity"], default="fa
 parser.add_argument("--leg_timeout_s", type=float, default=20.0)
 parser.add_argument("--reach_radius", type=float, default=0.3)
 parser.add_argument("--vehicle_id", type=int, default=1)
+parser.add_argument("--vehicle", choices=["aos7", "x500", "iris"], default="aos7",
+                    help="Pegasus vehicle + PX4 airframe (aos7 = 22002_dn_aos7, ADR 0009; phase 3 flew x500)")
 parser.add_argument("--takeoff_clearance", type=float, default=1.0, help="m to anything on the floor")
 parser.add_argument("--max_wall_s", type=float, default=900.0)
 parser.add_argument("--out", required=True)
@@ -114,7 +116,7 @@ def main():
         cells = scene.spec.clip(ij[None] + offs)
         return bool(scene.height[cells[:, 0], cells[:, 1]].max() > p[2] - BODY_HALF_HEIGHT)
 
-    world, vehicle = make_world(scene, "x500", vehicle_id=args.vehicle_id, start=start_xy)
+    world, vehicle = make_world(scene, args.vehicle, vehicle_id=args.vehicle_id, start=start_xy)
     world.reset()
     dt = world.get_physics_dt()
     builder = LocalNavObsBuilder()
@@ -219,7 +221,7 @@ def main():
             last_send = t
     timeline.stop()
     rep = {"seed": args.seed, "split": args.split, "policy": args.policy, "shield": args.shield, "yaw": args.yaw,
-           "vehicle": "x500",
+           "vehicle": args.vehicle,
            "shield_intervention_rate": (runtime.interventions / max(1, runtime.steps)) if args.shield else None,
            "vehicle_id": args.vehicle_id, "legs_planned": legs, "legs": results, "abort": abort,
            "phase": phase, "wall_s": time.time() - wall0, "sim_s": step * dt, "status_text": ob.status_text[-20:]}
