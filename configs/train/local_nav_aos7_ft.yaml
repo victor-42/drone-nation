@@ -1,0 +1,51 @@
+# phase3-aos7 improvement iteration (ADR 0016): fine-tune of p3a_main best.pt on the final task with the
+# failure modes of its test eval emphasised - people (dynamic 0.887 vs static 0.965; on wide routes dynamic
+# 0.898 vs 0.992 static) and doors (0.75-0.86 with people). Recipe of configs/train/local_nav_gpu_ft.yaml
+# (no entropy bonus, lower LR, crash -40) + always 1-3 walking people + 50 % door / narrow routes.
+#   $ISAACSIM_PYTHON -m dn_learning.train_local_nav --config configs/train/local_nav_aos7_ft.yaml --name p3a_ft \
+#       init_from=<p3a_main run id>:best
+env:
+  num_envs: 4096
+  n_scenes: 128
+  device: cuda
+  vehicle_model: px4_like
+  collision_mode: hard
+  hard_route_prob: 0.5
+  vehicle:
+    randomization:
+      enabled: true
+      mass_scale: [0.85, 1.15]
+      inertia_scale: [0.8, 1.2]
+      motor_tau_scale: [0.7, 1.3]
+      hover_thrust_error: [-0.05, 0.05]
+      command_delay_s: [0.02, 0.08]
+      drag_scale: [0.5, 2.0]
+  scene:
+    furniture_per_room: [2, 5]
+    num_dynamic_actors: [1, 3]
+  reward:
+    collision: -40.0
+    clearance: -0.2
+    smooth: -0.02
+    time: -0.01
+    actor_clearance: -0.5
+ppo:
+  rollout_steps: 32
+  minibatches: 4
+  epochs: 4
+  entropy_coef: 0.0
+  lr: 3.0e-4
+  lr_max: 3.0e-4
+hidden: 128
+checkpoint_every: 25
+seed: 7
+validation:
+  every: 25
+  episodes: 128
+  num_envs: 128
+  n_scenes: 16
+  env_overrides: {hard_route_prob: 0.0}
+stages:
+  - name: ft_people_doors
+    iterations: 300
+    env_overrides: {}
