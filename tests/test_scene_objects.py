@@ -69,8 +69,8 @@ def test_seed3_train_bears(scenes):
     assert sc.split == "train"
     # pinned to the AOS 7 scene generator (doors 0.8-1.0 m, furniture gaps 0.7-0.9 m, ADR 0008/0010)
     assert [o.id for o in sc.objects] == [0, 1, 2]
-    assert [o.room for o in sc.objects] == [1, 1, 2]
-    assert [o.placement for o in sc.objects] == ["beside_furniture", "beside_furniture", "open_floor"]
+    assert [o.room for o in sc.objects] == [1, 2, 0]
+    assert [o.placement for o in sc.objects] == ["beside_furniture", "open_floor", "beside_furniture"]
     check_scene_objects(sc)
 
 
@@ -79,10 +79,37 @@ def test_scene_objects_valid(scenes, seed):
     check_scene_objects(scenes[seed])
 
 
+@pytest.mark.parametrize("seed", SEEDS)
+def test_no_bear_overlaps_the_takeoff_spot(scenes, seed):
+    """A bear used to be able to land on top of the take-off point: PhysX would "find" it (and crash the
+    airframe into it) the instant the sim armed. `IndoorSceneGenerator._relocate_bears_near_start` must
+    keep every bear at least `start_object_clearance` away."""
+    sc = scenes[seed]
+    clearance = IndoorSceneGenerator().cfg.start_object_clearance
+    for o in sc.objects:
+        d = float(np.linalg.norm(o.position[:2] - sc.start_position[:2]))
+        assert d >= clearance - 1e-9, f"seed {seed} bear {o.id} is {d:.2f} m from the take-off spot"
+
+
+def test_bears_spread_across_rooms_not_one_or_two(scenes):
+    """Bears used to cluster wherever furniture happened to concentrate (furniture is picked from the
+    whole scene, not room by room). Across a batch of multi-room scenes, most of a scene's rooms should
+    get at least one bear."""
+    fracs = []
+    for seed in SEEDS:
+        sc = scenes[seed]
+        if len(sc.rooms) < 3 or len(sc.objects) < 3:
+            continue
+        used = len({o.room for o in sc.objects})
+        fracs.append(used / min(len(sc.rooms), len(sc.objects)))
+    assert fracs, "no multi-room scene with >= 3 bears in the sample"
+    assert np.mean(fracs) > 0.85, f"bears still cluster into too few rooms on average: {np.mean(fracs):.2f}"
+
+
 def test_scene_dict_has_objects(scenes):
     d = scene_to_dict(scenes[3])
     assert len(d["objects"]) == 3
-    o = d["objects"][2]
+    o = d["objects"][1]
     assert o["class"] == "teddy_bear" and o["placement"] == "open_floor" and len(o["position"]) == 3
 
 

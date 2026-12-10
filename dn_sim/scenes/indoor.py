@@ -113,6 +113,12 @@ class SceneConfig:
     max_support_height: float = 1.4   # v1: no bears on top of wardrobes/tall shelves (camera cannot look up; ADR 0003)
     cruise_z: float = 1.3
     start_clearance: float = 0.8
+    # a bear must not overlap the take-off spot (it used to: PhysX then "finds" it immediately on arming,
+    # which also crashes the airframe into it). One that lands too close is moved behind the vehicle
+    # instead - still near, but outside the front camera's cone until it turns around.
+    start_object_clearance: float = 0.6
+    behind_start_distance: tuple[float, float] = (1.0, 1.8)
+    behind_start_half_angle_deg: float = 60.0    # how far off dead-behind (opposite the take-off yaw) is OK
     num_dynamic_actors: tuple[int, int] = (0, 0)
     max_attempts: int = 50
 
@@ -340,6 +346,7 @@ class IndoorSceneGenerator:
 
         objects = self._place_objects(rng, rooms, boxes, height, spec, room_id)
         start, yaw = self._place_start(rng, height, spec, rooms)
+        objects = self._relocate_bears_near_start(rng, objects, start, yaw, height, spec, room_id)
         actors = self._place_actors(rng, rooms, height, spec, start)
         return Scene(seed, split, spec, height, ceiling, room_id, rooms, doors, boxes, objects,
                      start, yaw, actors)
@@ -511,31 +518,65 @@ class IndoorSceneGenerator:
         y0 = float(rng.uniform(room.y0 + m, room.y1 - m - ly))
         return Box(x0, y0, x0 + lx, y0 + ly, h, kind.name, room.id)
 
+    @staticmethod
+    def _valid_object_footprint(pos, size, room, height, spec, room_id, objects, min_sep) -> bool:
+        """Shared footprint check for a candidate bear: in bounds, nothing taller than its bottom under
+        the whole footprint (floor/furniture-top support, no overlap with furniture), inside `room` (if
+        given), and `min_sep` away from every already-placed bear. Used by both `_place_objects` and
+        `_relocate_bears_near_start`."""
+        half = size / 2
+        corners = np.array([[pos[0] + dx, pos[1] + dy] for dx in (-half, 0, half) for dy in (-half, 0, half)])
+        ij = spec.world_to_cell(corners)
+        if not spec.in_bounds(ij).all():
+            return False
+        if (height[ij[:, 0], ij[:, 1]] > pos[2] - half + 1e-3).any():
+            return False
+        # every cell under the footprint: the 9 samples above can step over a 2-cell wall when the object
+        # is wider than the wall, and `beside_furniture` can land behind the room's wall
+        i0, j0 = ij.min(axis=0)
+        i1, j1 = ij.max(axis=0)
+        if (height[i0:i1 + 1, j0:j1 + 1] > pos[2] - half + 1e-3).any():
+            return False
+        if room_id is not None and room is not None and (room_id[i0:i1 + 1, j0:j1 + 1] != room).any():
+            return False
+        return all(np.linalg.norm(o.position[:2] - pos[:2]) >= min_sep for o in objects)
+
     def _place_objects(self, rng, rooms, boxes, height, spec, room_id=None):
         c = self.cfg
         n = int(rng.integers(c.num_objects[0], c.num_objects[1] + 1))
         p = np.array([c.p_on_furniture, c.p_beside_furniture, c.p_open_floor], dtype=float)
-        p /= p.sum()
-        supports = [b for b in boxes if next(k for k in CATALOG if k.name == b.kind).supports_objects
-                    and b.z1 <= c.max_support_height]
         objects: list[SceneObject] = []
-        for _ in range(n * 60):
-            if len(objects) >= n:
-                break
+        # spread bears across rooms instead of wherever furniture happens to concentrate: shuffle the
+        # room order once and cycle through it, restricting furniture candidates to the room being
+        # filled (a room with no qualifying furniture just falls back towards open_floor).
+        room_order = [int(i) for i in rng.permutation(len(rooms))]
+        k = 0
+        while len(objects) < n and k < n * 60:
+            room = rooms[room_order[k % len(room_order)]]
+            k += 1
+            if room.x1 - room.x0 < 1.0 or room.y1 - room.y0 < 1.0:
+                continue
+            supports = [b for b in boxes if b.room == room.id
+                       and next(kk for kk in CATALOG if kk.name == b.kind).supports_objects
+                       and b.z1 <= c.max_support_height]
+            room_boxes = [b for b in boxes if b.room == room.id]
+            w = {"on_furniture": p[0] if supports else 0.0, "beside_furniture": p[1] if room_boxes else 0.0,
+                "open_floor": p[2]}
+            tot = sum(w.values())
+            if tot <= 0:
+                continue
+            names = list(w)
+            mode = names[int(rng.choice(len(names), p=[w[nm] / tot for nm in names]))]
             size = float(rng.uniform(*c.object_size))
-            mode = ("on_furniture", "beside_furniture", "open_floor")[int(rng.choice(3, p=p))]
-            pos = None
-            room = -1
-            if mode == "on_furniture" and supports:
+            if mode == "on_furniture":
                 b = supports[int(rng.integers(len(supports)))]
                 if b.x1 - b.x0 < size or b.y1 - b.y0 < size:
                     continue
                 x = float(rng.uniform(b.x0 + size / 2, b.x1 - size / 2))
                 y = float(rng.uniform(b.y0 + size / 2, b.y1 - size / 2))
                 pos = np.array([x, y, b.z1 + size / 2])
-                room = b.room
-            elif mode == "beside_furniture" and boxes:
-                b = boxes[int(rng.integers(len(boxes)))]
+            elif mode == "beside_furniture":
+                b = room_boxes[int(rng.integers(len(room_boxes)))]
                 side = int(rng.integers(4))
                 off = size / 2 + float(rng.uniform(0.03, 0.25))
                 if side == 0:
@@ -547,37 +588,45 @@ class IndoorSceneGenerator:
                 else:
                     x, y = b.x1 + off, float(rng.uniform(b.y0, b.y1))
                 pos = np.array([x, y, size / 2])
-                room = b.room
-            elif mode == "open_floor":
-                r = rooms[int(rng.integers(len(rooms)))]
-                if r.x1 - r.x0 < 1.0 or r.y1 - r.y0 < 1.0:
-                    continue
-                pos = np.array([float(rng.uniform(r.x0 + 0.4, r.x1 - 0.4)),
-                                float(rng.uniform(r.y0 + 0.4, r.y1 - 0.4)), size / 2])
-                room = r.id
-            if pos is None:
-                continue
-            # footprint must not be inside a solid taller than the object's bottom
-            half = size / 2
-            corners = np.array([[pos[0] + dx, pos[1] + dy] for dx in (-half, 0, half) for dy in (-half, 0, half)])
-            ij = spec.world_to_cell(corners)
-            if not spec.in_bounds(ij).all():
-                continue
-            if (height[ij[:, 0], ij[:, 1]] > pos[2] - half + 1e-3).any():
-                continue
-            # every cell under the footprint: the 9 samples above can step over a 2-cell wall when the
-            # object is wider than the wall, and `beside_furniture` can land behind the room's wall
-            i0, j0 = ij.min(axis=0)
-            i1, j1 = ij.max(axis=0)
-            if (height[i0:i1 + 1, j0:j1 + 1] > pos[2] - half + 1e-3).any():
-                continue
-            if room_id is not None and (room_id[i0:i1 + 1, j0:j1 + 1] != room).any():
-                continue
-            if any(np.linalg.norm(o.position[:2] - pos[:2]) < c.object_min_separation for o in objects):
-                continue
-            objects.append(SceneObject(len(objects), c.object_class, pos, size, mode, room))
+            else:
+                pos = np.array([float(rng.uniform(room.x0 + 0.4, room.x1 - 0.4)),
+                                float(rng.uniform(room.y0 + 0.4, room.y1 - 0.4)), size / 2])
+            if self._valid_object_footprint(pos, size, room.id, height, spec, room_id, objects,
+                                            c.object_min_separation):
+                objects.append(SceneObject(len(objects), c.object_class, pos, size, mode, room.id))
         if len(objects) < c.num_objects[0]:
             raise SceneGenerationError(f"could only place {len(objects)} objects")
+        return objects
+
+    def _relocate_bears_near_start(self, rng, objects, start, start_yaw, height, spec, room_id):
+        """A bear inside `start_object_clearance` of the take-off point used to let PhysX "find" it - and
+        crash the airframe into it - the instant the sim armed. Move it directly behind the vehicle
+        instead: still near, but outside the front camera's cone (`behind_start_half_angle_deg` either
+        side of dead-behind) until the drone turns around."""
+        c = self.cfg
+        room0 = int(room_id[tuple(spec.world_to_cell(np.asarray(start[:2], dtype=float)))]) \
+            if room_id is not None else None
+        for idx, o in enumerate(objects):
+            if np.linalg.norm(o.position[:2] - start[:2]) >= c.start_object_clearance:
+                continue
+            others = objects[:idx] + objects[idx + 1:]
+            back, half = start_yaw + math.pi, math.radians(c.behind_start_half_angle_deg)
+            for ang_half, (lo, hi), room in ((half, c.behind_start_distance, room0),
+                                             (math.pi, (c.start_object_clearance, c.start_object_clearance + 0.6),
+                                              o.room)):
+                placed = False
+                for _ in range(60):
+                    ang = back + float(rng.uniform(-ang_half, ang_half))
+                    dist = float(rng.uniform(lo, hi))
+                    pos = np.array([start[0] + dist * math.cos(ang), start[1] + dist * math.sin(ang), o.size / 2])
+                    if self._valid_object_footprint(pos, o.size, room, height, spec, room_id, others,
+                                                    c.object_min_separation):
+                        objects[idx] = SceneObject(o.id, o.class_name, pos, o.size, "open_floor",
+                                                   room if room is not None else o.room)
+                        placed = True
+                        break
+                if placed:
+                    break
         return objects
 
     def _place_start(self, rng, height, spec, rooms):
