@@ -55,6 +55,21 @@ def plan_window(spec: GridSpec, a, b, margin: float):
     return (i0, i1, j0, j1), sub
 
 
+def segment_free(free: np.ndarray, spec: GridSpec, a, b, *, skip: float = 0.0, step: float = 0.05) -> bool:
+    """True if the straight segment a -> b stays in `free` cells (outside the grid counts as free - the
+    planner treats unknown as free), ignoring the first `skip` m (the drone itself may already be inside the
+    inflated obstacle margin)."""
+    a, b = np.asarray(a, float)[:2], np.asarray(b, float)[:2]
+    d = float(np.linalg.norm(b - a))
+    if d <= skip:
+        return True
+    s = np.arange(skip, d + 1e-9, step)
+    pts = a[None] + (b - a)[None] * (s / d)[:, None]
+    ij = spec.world_to_cell(pts)
+    inb = spec.in_bounds(ij)
+    return bool(free[ij[inb, 0], ij[inb, 1]].all())
+
+
 def body_rotation(q_wxyz) -> np.ndarray:
     """3x3 body->world rotation of a unit quaternion (w, x, y, z)."""
     w, x, y, z = (float(v) for v in q_wxyz)
@@ -68,6 +83,7 @@ class AutonomyConfig:
     cruise_z: float = 1.3
     map_half_extent: float = 20.0
     subgoal_dist: float = 3.0
+    subgoal_min: float = 0.6          # line-of-sight sub-goal: never closer than this along the path
     arrive_radius: float = 0.35
     hold_kp: float = 0.8
     hold_vmax: float = 0.6
@@ -142,6 +158,7 @@ class AutonomyCore:
             self.planner = ClassicalPlanner()
             self.rng = np.random.default_rng(0)
             self.builder.reset()
+            self._plan_free = (None, None)       # planner free space of the last plan (sub-goal line of sight)
 
     def on_state(self, st: StateEstimate):
         with self.lock:
@@ -358,20 +375,30 @@ class AutonomyCore:
             d = float(np.linalg.norm(g))
             xy = pos[:2] + g * min(1.0, self.cfg.subgoal_dist / max(d, 1e-6))
             return np.array([xy[0], xy[1], z])
-        # closest point on the path, then walk subgoal_dist further along it
+        # closest point on the path, then walk up to subgoal_dist further along it - but only as far as the
+        # straight line from the drone stays in the planner's free space (no corner cutting at doors and
+        # furniture: the local layer flies straight at the sub-goal)
         seg = np.diff(path, axis=0)
         L = np.maximum(np.linalg.norm(seg, axis=1), 1e-9)
         t = np.clip(np.einsum("ij,ij->i", pos[None, :2] - path[:-1], seg) / L ** 2, 0, 1)
         proj = path[:-1] + seg * t[:, None]
         k = int(np.argmin(np.linalg.norm(proj - pos[None, :2], axis=1)))
-        s = float(t[k] * L[k]) + self.cfg.subgoal_dist
         cum = np.concatenate([[0.0], np.cumsum(L[k:])])
-        j = int(np.searchsorted(cum, s, side="right")) - 1
-        if j >= len(L) - k:
-            xy = path[-1]
-        else:
-            frac = (s - cum[j]) / L[k + j]
-            xy = path[k + j] + seg[k + j] * frac
+
+        def along(ahead: float) -> np.ndarray:
+            s = float(t[k] * L[k]) + ahead
+            j = int(np.searchsorted(cum, s, side="right")) - 1
+            if j >= len(L) - k:
+                return path[-1]
+            return path[k + j] + seg[k + j] * ((s - cum[j]) / L[k + j])
+
+        xy = along(self.cfg.subgoal_dist)
+        free, spec = self._plan_free
+        if free is not None and spec is not None:
+            ahead = self.cfg.subgoal_dist
+            while ahead > self.cfg.subgoal_min and not segment_free(free, spec, pos[:2], xy, skip=0.35):
+                ahead -= 0.1
+                xy = along(ahead)
         return np.array([xy[0], xy[1], z])
 
     # ------------------------------------------------------------------ planning (slow)
@@ -420,6 +447,7 @@ class AutonomyCore:
         with self.lock:
             if self.goal is not None and np.allclose(self.goal, goal):
                 self.path = path
+            self._plan_free = (free, spec)
             self.last_plan_ms = 1000 * (time.perf_counter() - t0)
 
     def _global_path(self, free: np.ndarray, spec, start_xy, goal_xy) -> np.ndarray | None:

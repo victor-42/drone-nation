@@ -127,8 +127,11 @@ def at_time(samples: list[dict], t: float) -> dict | None:
 
 
 def target_metrics(gt: list[dict], *, target, t_sent: float, t_arrived: float | None, t_end: float,
-                   dist_map=None, spec=None, avoidance: str = "vfh", est_at_arrival=None, est_at_end=None) -> dict:
-    """Metrics of one go-to from the GT samples ({"t", "p", "v"} in the scene frame)."""
+                   dist_map=None, spec=None, avoidance: str = "vfh", est_at_arrival=None, est_at_end=None,
+                   est_track: list[tuple[float, list]] | None = None) -> dict:
+    """Metrics of one go-to from the GT samples ({"t", "p", "v"} in the scene frame). `est_track` = the
+    vehicle's own position estimate [(t, [x, y]), ...] in the scene frame: its clearance on the GT map
+    separates the autonomy's behaviour from the SIH estimator error."""
     target = np.asarray(target, float)[:2]
     t1 = t_arrived if t_arrived is not None else t_end
     seg = [s for s in gt if t_sent <= s["t"] <= t1]
@@ -151,6 +154,10 @@ def target_metrics(gt: list[dict], *, target, t_sent: float, t_arrived: float | 
         k = int(np.argmin(clr))
         m["min_clearance_m"] = round(float(clr[k]), 3)
         m["min_clearance_at"] = [round(float(v), 2) for v in ph[k]]
+        est = [p for t_, p in (est_track or []) if t_sent <= t_ <= t_end]
+        if est:
+            ce = sample_clearance(dist_map, spec, np.asarray(est, float)[:, :2])
+            m["min_clearance_est_m"] = round(float(ce.min()), 3)
     if t_arrived is not None:
         g = at_time(gt, t_arrived) or seg[-1]
         m["gt_error_at_arrival_m"] = round(float(np.linalg.norm(np.asarray(g["p"][:2]) - target)), 3)
@@ -190,6 +197,7 @@ def evaluate_cli_report(scene, report: dict, avoidance: str) -> dict:
     g = next((s.get("detail") for s in report.get("steps", []) if s.get("step") == "goto"), None) or {}
     spawn, shift = g.get("spawn") or [0, 0], g.get("home_shift") or [0, 0]
     dist = centre_distance_map(scene.height, scene.spec.resolution)
+    est_track = [(s["t"], local_to_scene(s["p"], spawn, shift)) for s in loc]
     res = []
     for tg in g.get("targets", []):
         t_arr = tg.get("t_arrived") if tg.get("outcome") == "arrived" else None
@@ -198,7 +206,7 @@ def evaluate_cli_report(scene, report: dict, avoidance: str) -> dict:
         m = target_metrics(gt, target=tg["target_scene"], t_sent=tg["t_sent"], t_arrived=t_arr, t_end=t_end,
                            dist_map=dist, spec=scene.spec, avoidance=avoidance,
                            est_at_arrival=local_to_scene(ea["p"], spawn, shift) if ea else None,
-                           est_at_end=local_to_scene(ee["p"], spawn, shift) if ee else None)
+                           est_at_end=local_to_scene(ee["p"], spawn, shift) if ee else None, est_track=est_track)
         s0 = at_time(gt, tg["t_sent"])
         m.update({"i": tg["i"], "outcome": tg.get("outcome"), "resends": tg.get("resends"),
                   "ack_s": None if tg.get("t_ack") is None else round(tg["t_ack"] - tg["t_sent"], 2),
@@ -261,8 +269,10 @@ def evaluate_gui(scene, rec_dir: Path, gt_log: Path, avoidance: str, clicks: lis
     home = read_tlog_home(rec_dir / "mavlink.tlog") or [0.0, 0.0]
     spawn = _spawn(scene)
     dist = centre_distance_map(scene.height, scene.spec.resolution)
+    est_track = [(s["t"], local_to_scene(s["position"], spawn, home)) for s in st if s.get("position")]
     res = []
-    for i, gg in enumerate(gui_gotos(st)):
+    gotos = gui_gotos(st)
+    for i, gg in enumerate(gotos):
         tgt = local_to_scene(gg["goal"], spawn, home)
         # the click time (XTest) if given, else the first status showing the goal
         t_sent = gg["t_ack"]
@@ -271,12 +281,12 @@ def evaluate_gui(scene, rec_dir: Path, gt_log: Path, avoidance: str, clicks: lis
             if before and gg["t_ack"] - before[-1] < 3.0:
                 t_sent = before[-1]
         t_arr = gg.get("t_reached") if gg.get("outcome") == "arrived" else None
-        later = [g2["t_ack"] for g2 in gui_gotos(st)[i + 1:]]
+        later = [g2["t_ack"] for g2 in gotos[i + 1:]]
         t_end = min([(t_arr or t_sent) + 3.0] + later)
         pa = gg.get("position_at_reached")
         m = target_metrics(gt, target=tgt, t_sent=t_sent, t_arrived=t_arr, t_end=t_end, dist_map=dist,
                            spec=scene.spec, avoidance=avoidance,
-                           est_at_arrival=local_to_scene(pa, spawn, home) if pa else None)
+                           est_at_arrival=local_to_scene(pa, spawn, home) if pa else None, est_track=est_track)
         m.update({"i": i, "outcome": gg.get("outcome"), "goal_local": [round(v, 3) for v in gg["goal"]],
                   "ack_s": round(gg["t_ack"] - t_sent, 2)})
         res.append(m)
@@ -325,13 +335,14 @@ def run_cli(args, targets, out_dir: Path) -> dict:
 
 
 def table(summary: dict) -> str:
-    rows = ["| # | target (scene) | arrived | time s | straight m | path m | avg m/s | max stuck s | min clr m "
+    rows = ["| # | target (scene) | arrived | time s | straight m | path m | avg m/s | max stuck s | min clr GT / est m "
             "| err est / GT m | pass |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in summary["targets"]:
-        rows.append("| {} | ({:.2f}, {:.2f}) | {} | {} | {} | {} | {} | {} | {} | {} / {} | {} |".format(
+        rows.append("| {} | ({:.2f}, {:.2f}) | {} | {} | {} | {} | {} | {} | {} / {} | {} / {} | {} |".format(
             r["i"] + 1, r["target"][0], r["target"][1], "yes" if r.get("arrived") else "NO", r.get("time_s"),
             r.get("straight_m"), r.get("path_m"), r.get("avg_speed_mps"), r.get("max_stuck_s"),
-            r.get("min_clearance_m"), r.get("est_error_at_arrival_m"), r.get("gt_error_at_arrival_m"),
+            r.get("min_clearance_m"), r.get("min_clearance_est_m"), r.get("est_error_at_arrival_m"),
+            r.get("gt_error_at_arrival_m"),
             "PASS" if r.get("pass") else "FAIL " + "; ".join(r.get("fail_reasons", []))))
     return "\n".join(rows)
 

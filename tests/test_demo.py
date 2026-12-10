@@ -240,6 +240,26 @@ def _fly(core, scene, offset, steps, clock, dt=0.05, start=None, plan_every=10, 
     return pos, min_clear, np.array(traj)
 
 
+def test_subgoal_keeps_line_of_sight_around_a_corner():
+    from dn_core.grid import GridSpec
+    from dn_demo.autonomy import AutonomyCore, segment_free
+    spec = GridSpec((-5.0, -5.0), 0.1, (100, 100))
+    free = np.ones(spec.shape, bool)
+    free[50:74, 30:50] = False               # block x 0..2.4, y -2..0 (already inflated, as the planner's mask)
+    core = AutonomyCore()
+    core.goal = np.array([1.0, -3.0, 1.3])
+    # path around the block's east side
+    core.path = np.array([[-1.0, 1.0], [2.5, 1.0], [2.5, -3.0], [1.0, -3.0]])
+    pos = np.array([1.5, 1.0, 1.3])
+    core._plan_free = (None, None)
+    far = core._current_subgoal(pos)
+    assert not segment_free(free, spec, pos, far)          # 3 m look-ahead cuts the corner through the block
+    core._plan_free = (free, spec)
+    sub = core._current_subgoal(pos)
+    assert segment_free(free, spec, pos, sub, skip=0.35)
+    assert np.linalg.norm(sub[:2] - pos[:2]) >= 0.6 - 1e-6
+
+
 def test_plan_window_and_windowed_global_path():
     from dn_core.grid import GridSpec
     from dn_demo.autonomy import AutonomyConfig, AutonomyCore, plan_window
