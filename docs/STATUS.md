@@ -296,12 +296,20 @@ land); room test (`tools.gcs_room_test`) 4/4 PASS (2 door-waypoint missions, 2 d
 GUI screenshot checked (links green, navball, floor plan, trained AOS 7 policies listed). GPU-free backend: PX4 SIH
 (`tools/demo.sh --sim sih --instance 2`, generic quad, no scene collisions - link/UI tests only).
 
-## Search v2 (ADR 0012) - code merged, gate NOT evaluated
+## Search v2 (ADR 0012) - code merged, gate evaluated: NOT passed
 
 Belief grid + detector-model interface, placement priors, v2 observation (egocentric maps + candidate tokens),
-`SearchV2Scorer` (CNN + attention, privileged critic), BC/DAgger/PPO trainer, ONNX runtime. One training run on the
-PC (`~/dn_runs/search_v2/20261210-115638_v2_main_2391bc2f90c4`, best val median time-to-all 125.75 s). The gate
-comparison against classical / oracle / random (paired CIs) and the ablations were not run.
+`SearchV2Scorer` (CNN + attention, privileged critic), BC/DAgger/PPO trainer, ONNX runtime. First training run
+(`~/dn_runs/search_v2/20261210-115638_v2_main_2391bc2f90c4`, best val median time-to-all 125.75 s) never had its
+gate run. **Retrained 2026-12-11** after the cone+occlusion detector and bear-placement fixes
+(`20261210-232951_v2_main_crashfix_8d63e3aa6231`, best val median time-to-all **80.5 s**) and gate-evaluated
+(`tools.run_baselines --stage large --split test --episodes 200 --gate learned`, 200 test seeds, paired vs
+classical): found fraction 0.942 vs classical 0.939, all-found rate 0.765 vs 0.725, but median time-to-all
+313.75 s vs classical's 289.125 s - **gate (>= 20 % lower median time-to-all, resolved CI) NOT passed**
+(median_reduction -0.085, CI [-0.244, +0.058] - a statistical tie, not a resolved loss or win). False confirms
+equal (0 for both), path length and nav aborts both slightly better for the learned planner. Ablations
+(`v2_abl_coverage`, `v2_abl_noprior`) were never progressed past iteration 0 and were not rerun. Details:
+ADR 0012 §7.
 
 ## Scaffolds / not run yet
 

@@ -1,7 +1,8 @@
 # ADR 0012: Search model v2 (belief map, priors, learned scorer)
 
-*Status: accepted for phase 5 (branch `search-v2`), 2026-12-10. Results: section 7 and docs/STATUS.md
-("Phase 5").*
+*Status: accepted for phase 5 (branch `search-v2`), 2026-12-10. A retrained v2 scorer was gate-evaluated
+on 2026-12-11: gate NOT passed (statistical tie with classical on time-to-all, not a 20 % win). Results:
+section 7 and docs/STATUS.md ("Search v2").*
 
 ## Context
 
@@ -115,6 +116,39 @@ cell) so occlusion enters p_d instead of the 2.5D "surface hit = visible" rule.
 | prior | observed surface heights only | ScenePriorSpec places bears (sim) |
 | detector | `DetectionModel` config; detections with 0.3 s latency | noisy-GT detector (sim) |
 The observation-replay test enforces the actor column.
+
+### 7. Results and gate (2026-12-11)
+Retrained (`20261210-232951_v2_main_crashfix_8d63e3aa6231`, same BC->DAgger->PPO pipeline, run after the
+cone+occlusion detector and bear-placement fixes - `6e20f00`, `c3c3bbd`) to pick up those changes: best
+val median time-to-all (censored) **80.5 s** at PPO it 25 (room->flat->large curriculum), finished cleanly
+(no crashes, unlike the avoidance GPU job the same night). That is well below the prior run's 125.75 s on
+the same metric, though the two runs are not on identical code/scenes so the improvement isn't attributable
+to one change.
+
+Phase-5 gate (`tools.run_baselines --stage large --split test --episodes 200 --gate learned`, exported
+`exports/best.onnx`, paired against classical on the same 200 seeds):
+
+| planner | found fraction | all found | median time-to-all (censored, s) |
+|---|---|---|---|
+| oracle (privileged) | 1.000 [1.00, 1.00] | 1.00 [1.00, 1.00] | 44.5 |
+| **learned** | 0.942 [0.924, 0.959] | 0.765 [0.705, 0.82] | 313.75 |
+| classical | 0.939 [0.922, 0.954] | 0.725 [0.66, 0.79] | 289.125 |
+| random | 0.820 [0.795, 0.844] | 0.39 [0.325, 0.46] | 480.0 |
+
+`GATE {"median_reduction": [-0.085, -0.244, +0.058], "false_confirm_diff": [0,0,0], "passed_time": false,
+"passed_false_confirms": true, "passed": false}`. **Gate (>= 20 % lower median time-to-all vs classical,
+resolved CI): NOT passed** - the point estimate is a median time-to-all *2 % slower* than classical (not
+20 % faster), and the CI [-24 %, +6 %] straddles zero, so the result is a statistical tie, not a resolved
+loss either. On the other measures the learned planner is at least as good as classical on this run: found
+fraction and all-found rate are both slightly higher (0.765 vs 0.725), path length is shorter (175 m vs
+192 m), nav aborts are fewer (11.5 vs 12.5), and false confirms are equal (0 for both) - it isn't failing
+to find bears or confirming false ones, it is simply not *faster* by the required margin. Report:
+`~/dn_runs/search_v2/eval/gate_crashfix_test_large.json`.
+
+Next steps to close the gap: more PPO iterations (this run did only 30 total, well short of what the
+avoidance policies use), a value-function / advantage check given `explained_variance` was still
+climbing (0.52->0.69) rather than plateaued, and/or comparing the single-step scorer's candidate choices
+against the teacher's regret directly rather than only the end-to-end time-to-all metric.
 
 ## Consequences
 - Baseline numbers are not comparable with STATUS 'phase 2' baselines: latency 0.3 s, speed 1.25 m/s,
