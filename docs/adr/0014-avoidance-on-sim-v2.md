@@ -1,7 +1,8 @@
 # ADR 0014: Avoidance on sim v2 - baselines, refused checkpoints, training status
 
-*Status: baselines measured, policy training NOT done (paused by the manager agent), branch `sim-v2`,
-2026-12-10. Report: `docs/results/sim_v2/eval/baselines_v2_test.json`.*
+*Status: baselines measured; a first v2 policy (fine-tune) is trained and evaluated but does not yet beat
+VFH+ with a resolved CI (see below), 2026-12-11. Report: `docs/results/sim_v2/eval/baselines_v2_test.json`,
+`~/dn_runs/sim_v2/eval/policy_v2_test_20261211-012904.json`.*
 
 ## Setup
 - Suite `configs/eval/local_nav_v2.yaml`: 32 test-split flats (flat_v2, held-out furniture kinds), voxel world,
@@ -54,3 +55,48 @@ classical baseline. A learned policy has not been trained on v2:
 - Avoidance policies on v2 are judged on the same suite and episode plans; door routes are reported.
 - A schema-version warm start is allowed for fine-tuning only (layout must match exactly); deployable
   checks (ONNX runtime, eval) stay strict.
+
+## Training-sim crash physics re-verified (2026-12-10)
+Before fine-tuning, re-checked that the hard-collision training env (not the Pegasus/Isaac-GUI demo
+renderer, which is a separate code path fixed in `f192d92`/`eb57c6f`) still ends an episode on contact
+instead of letting the drone slide/bounce through: `dn_sim/tasks/local_nav.py::step` sets
+`terminated = coll | reached` in `collision_mode="hard"` and applies `r.collision` once, no push-back.
+Confirmed by the existing suite, unchanged: `test_env_hover_is_safe_and_wall_ram_collides`,
+`test_voxel_collision_allows_flying_under_a_table`, `test_diverged_vehicle_is_a_crash_and_state_stays_finite`
+(80 tests, all green). No code change was needed here - the earlier "stop bouncing" fix was about the
+Pegasus demo's PhysX contact handling, a different path from the RL env's height/voxel collision rule.
+
+## Avoidance v2 fine-tune: first result - gate NOT passed (2026-12-11)
+Ran the prepared fine-tune (`configs/train/local_nav_v2_ft.yaml`, init from
+`20261210-134340_p3a_main_a4139e3b4fa1:best`, 750 iterations: clutter-reduced -> PX4-like -> people).
+Run `20261210-232920_v2_ft_crashfix_6911e01243e1` on the GPU workstation, finished (`best.pt` it 625,
+val/success 0.719; `final.onnx`/`best.onnx` exported). The job hit the GPU three times during training
+(`RuntimeError: CUDA error: unspecified launch failure`, `NVRM: Xid 32` in the kernel log each time -
+a GPU-channel fault, not a crash-physics / code bug) and was resumed from its last checkpoint each time
+via `--resume`; final iteration 750/750 completed cleanly. The host had a live Isaac-Sim demo session
+(`px4_bridge_node`/`sim_depth_node`) running on the same GPU for at least the first fault - worth avoiding
+that combination, or expecting occasional Xid 32 faults and resuming, on future long runs here.
+
+Gate eval (`tools/pc/simv2_eval.sh policy <run>:best --conditions static_face dynamic_face --episodes 256`,
+same suite/plans as the baselines above, paired):
+
+| condition | policy | policy + shield | VFH+ | policy - VFH+ (paired) | policy+shield - VFH+ (paired) |
+|---|---|---|---|---|---|
+| static, success | 0.805 [0.758, 0.852] | 0.820 [0.770, 0.863] | 0.871 [0.828, 0.910] | -0.066 [-0.117, -0.016] | -0.051 [-0.094, -0.012] |
+| dynamic, success | 0.727 [0.672, 0.777] | 0.742 [0.688, 0.793] | 0.762 [0.707, 0.812] | -0.035 [-0.086, +0.016] | -0.020 [-0.070, +0.031] |
+
+- Speed (successful episodes): policy 1.44 m/s static / 1.43 dynamic, policy+shield 1.18 / 1.15, VFH+ 1.03 /
+  1.02 - the policy still flies markedly faster than VFH+, it just doesn't reach the same success rate yet.
+- Door routes (109/256, static): policy 0.606, +shield 0.661, VFH+ 0.716 - doors remain the hardest routes
+  and the biggest gap to VFH+.
+- Report: `~/dn_runs/sim_v2/eval/policy_v2_test_20261211-012904.json`.
+
+**Gate (beats VFH+ with a resolved paired CI): NOT passed.** VFH+ is *ahead* of the policy on static with a
+resolved margin (CI entirely negative, i.e. in VFH's favour); dynamic is a statistical tie (CI straddles 0)
+in both the shielded and unshielded case. As anticipated when this fine-tune was prepared ("the env is now
+much harder with the new crash physics - this is going to take some work"), 750 iterations of fine-tuning
+from a 2.5D/old-physics checkpoint onto the fully-3D voxel world + real wall/prop destruction was not
+enough to beat the classical baseline; it is a usable checkpoint (not worse than the from-scratch v2 run,
+which has no policy yet at all) but not a finish line. Next step: either a longer fine-tune (the curriculum
+budget here, 750 it, is much shorter than phase3-aos7's 1220 it main run) or resuming the paused
+from-scratch `v2_main` run once the manager agent's hold is lifted.

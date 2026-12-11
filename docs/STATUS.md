@@ -269,9 +269,14 @@ Base: `hw-sensors` + `main` (AOS 7 vehicle). Result files: `docs/results/sim_v2/
 - **Avoidance on v2** (ADR 0014; 32 test flats, AOS 7 PX4-like, realism + drift, 256 paired episodes):
   VFH+ static **0.855** [0.809, 0.895], with people 0.758 [0.699, 0.809] at ~1.0 m/s; straight+shield 0.727 /
   0.633; VFH - straight +0.129 [0.082, 0.180] / +0.125 [0.078, 0.176]. Door routes (109/256): VFH+ 0.688 /
-  0.642. Phase-3 and AOS 7 smoke checkpoints are refused (schema). **No v2 policy yet**: the from-scratch run
-  was paused by the manager agent; fine-tune from phase3-aos7 prepared (`configs/train/local_nav_v2_ft.yaml`).
-  Phase-3 gate on v2: not evaluated for a policy; VFH+ is below all targets.
+  0.642. Phase-3 and AOS 7 smoke checkpoints are refused (schema).
+  **First v2 policy (2026-12-11, `20261210-232920_v2_ft_crashfix_6911e01243e1`, 750-iteration fine-tune
+  from phase3-aos7)**: static 0.805 (+shield 0.820) vs VFH+ 0.871 - policy - VFH+ **-0.066 [-0.117, -0.016]**
+  (resolved *against* the policy); dynamic 0.727/0.742 vs VFH+ 0.762, diff -0.035/-0.020 (CI includes 0, not
+  resolved). Faster than VFH+ (1.44/1.18 m/s vs 1.03 m/s) but not yet as reliable - doors are the weak point
+  (static door routes: policy 0.606 vs VFH+ 0.716). **Gate (beats VFH+ with a resolved CI): not passed** -
+  expected for a 750-it fine-tune onto the much harder 3D/hard-collision env (ADR 0014); next step is a
+  longer fine-tune or the paused from-scratch `v2_main` run.
 
 ## Demo stack
 
